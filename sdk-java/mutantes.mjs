@@ -120,7 +120,7 @@ if (elegidos.length === 0) {
   process.exit(2);
 }
 
-function mvn(dir, pruebas) {
+function mvn(dir, pruebas, limite = LIMITE_S) {
   const a = ["-B", "-q", ...(process.env.MVN_OFFLINE ? ["-o"] : []), "test", `-Dtest=${pruebas.join(",")}`,
     "-Djunit.jupiter.execution.timeout.default=25s", "-DfailIfNoTests=true"];
   // `timeout` mata el GRUPO de procesos (mvn y el JVM de surefire): una librería que se cuelga no se deja interrumpir (jnats ignora
@@ -128,12 +128,14 @@ function mvn(dir, pruebas) {
   const win = process.platform === "win32";
   const r = win
     ? spawnSync("mvn", a, { cwd: dir, encoding: "utf8", shell: true })
-    : spawnSync("timeout", ["-k", "5", String(LIMITE_S), "mvn", ...a], { cwd: dir, encoding: "utf8" });
+    : spawnSync("timeout", ["-k", "5", String(limite), "mvn", ...a], { cwd: dir, encoding: "utf8" });
   r.colgado = !win && r.status === 124;
   return r;
 }
 
-const LIMITE_S = 150;
+// Segundos por ejecución: lo que tarda una prueba de integración con carga, y el límite de una librería que se cuelga (`cuelga: true`).
+const LIMITE_S = 600;
+const LIMITE_CUELGUE_S = 150;
 
 // Foto del código al ARRANCAR: cada mutante parte de ella y no de `src/` en vivo, así que se puede seguir editando mientras corre.
 const BASE = join(COPIAS, "_base");
@@ -155,7 +157,7 @@ function copia(id) {
 const todas = [...new Set(elegidos.flatMap((m) => m.pruebas))];
 console.log(`· control: ${todas.length} prueba(s) SIN mutar deben pasar`);
 const dc = copia("_control");
-const rc = mvn(dc, todas);
+const rc = mvn(dc, todas, 1500);
 if (rc.status !== 0) {
   console.error(`✗ las pruebas fallan sin mutar; no demuestran nada:\n${(rc.stdout + rc.stderr).split("\n").filter((l) => !/Picked up|SLF4J/.test(l)).slice(0, 40).join("\n")}`);
   process.exit(2);
@@ -174,7 +176,7 @@ for (const m of elegidos) {
     continue;
   }
   writeFileSync(ruta, texto.replace(m.de, () => m.a));
-  const r = mvn(dir, m.pruebas);
+  const r = mvn(dir, m.pruebas, m.cuelga ? LIMITE_CUELGUE_S : LIMITE_S);
   const salida = r.stdout + r.stderr;
   if (/COMPILATION ERROR/.test(salida)) {
     console.error(`✗ ${m.id}: el mutante no compila (no demuestra nada)`);
@@ -184,7 +186,7 @@ for (const m of elegidos) {
   } else if (m.cuelga && r.colgado) {
     // Una librería que se cuelga ante lo que esperar no arregla no falla una aserción: no termina. El síntoma ES el cuelgue
     // (JUnit interrumpe el hilo y jnats lo ignora), y `timeout` lo mata.
-    console.log(`✓ ${m.id.padEnd(34)} detectado por ${m.pruebas.join(", ")} (no termina: se mata a los ${LIMITE_S} s)`);
+    console.log(`✓ ${m.id.padEnd(34)} detectado por ${m.pruebas.join(", ")} (no termina: se mata a los ${LIMITE_CUELGUE_S} s)`);
   } else if (r.status === 0) {
     console.error(`✗ ${m.id}: NO DETECTADO — ${m.que}. Las pruebas ${m.pruebas.join(", ")} pasan con el SDK estropeado`);
     fallos++;
