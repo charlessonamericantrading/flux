@@ -141,6 +141,11 @@ discrepan de su subject:
 `dlq.state.<dom>.>` va a `DLQ_<DOM>` (antes se buscaba un `DLQ_STATE`, que no existe) y muestra la clave
 y la revisión que fallaron.
 
+El stream de estado guarda **un solo mensaje por clave** (`max_msgs_per_subject: 1`): si una clave se
+reescribe antes de que el `tail` haya leído su revisión anterior, esa revisión ya no existe y solo se ve la
+última. El aviso `— Ctrl+C para salir` se imprime cuando el `tail` **ya está leyendo**, no antes: lo que se
+escriba a partir de él se ve, salvo lo que otra escritura sustituya.
+
 Usa un consumidor **efímero de solo lectura**. Mirar el bus nunca altera el estado de
 un consumidor de producción — un `tail` que consuma de un durable ajeno es una
 herramienta de depuración que provoca incidentes.

@@ -63,13 +63,6 @@ export async function tail(js, jsm, pattern, { since, full, tenant, jsonOut, sho
     inactive_threshold: 60 * 1e9,
   });
 
-  console.error(
-    c.gray(
-      `tail ${pattern} en ${stream}${since ? ` desde hace ${since}` : ""}` +
-        `${tenant ? ` (tenant=${tenant})` : ""} — Ctrl+C para salir\n`,
-    ),
-  );
-
   const cleanup = async () => {
     await jsm.consumers.delete(stream, consumer.name).catch(() => {});
   };
@@ -81,6 +74,19 @@ export async function tail(js, jsm, pattern, { since, full, tenant, jsonOut, sho
   try {
     const con = await js.consumers.get(stream, consumer.name);
     const messages = await con.consume();
+    // «Ctrl+C para salir» es la señal de «ya estoy leyendo»: quien escribe en cuanto la ve (un
+    // operador, o una prueba) cuenta con que no se le escape nada. Antes se imprimía nada más
+    // crear el consumidor, con la petición de mensajes aún sin enviar; en un stream de estado, que
+    // guarda UN mensaje por subject, la siguiente escritura de la misma clave borra la anterior
+    // antes de que el tail la lea. El `flush` espera la respuesta del servidor (PING/PONG): la
+    // suscripción y la petición ya están en su poder.
+    await js.nc.flush();
+    console.error(
+      c.gray(
+        `tail ${pattern} en ${stream}${since ? ` desde hace ${since}` : ""}` +
+          `${tenant ? ` (tenant=${tenant})` : ""} — Ctrl+C para salir\n`,
+      ),
+    );
     for await (const m of messages) {
       // En estado la identidad de la entrada (tenant y clave) está en el SUBJECT, que es lo que
       // decidió el broker; el sobre la repite y puede discrepar (STATE_SUBJECT_MISMATCH).
