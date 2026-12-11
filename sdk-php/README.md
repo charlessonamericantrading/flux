@@ -16,41 +16,39 @@ composer require flux/sdk        # requiere PHP >= 8.2
 
 > ### Estado de verificación
 >
-> ✅ **Suite ejecutada y en verde: 301 tests, 567 assertions** (PHP 8.3.30, PHPUnit
-> 10.5.64, sin `ext-sodium`: 38 saltados). Cubre naming, envelope, serialización byte a
-> byte, clasificación de errores, firma Ed25519, validación L3 contra el bundle real del
-> repositorio, métricas, aislamiento de tenant y todo el runtime del consumidor.
-> **Ninguno necesita broker.**
+> ✅ **Suite ejecutada y en verde: 639 tests sin broker + 53 de integración** (PHP 8.3, PHPUnit 10.5).
+> Cubre naming, envelope, serialización byte a byte, clasificación, firma Ed25519, validación L3, métricas,
+> aislamiento de tenant, el runtime del consumidor y **los vectores de conformidad cruzada** (87 de estado, 100 de
+> petición/respuesta y 93 de «Ajustes», idénticos a los de Node).
 >
-> Sin `ext-sodium` la suite sigue en verde con los tests de firma saltados, que es
-> exactamente el comportamiento que se quiere: la firma es una extensión **opcional** del
-> protocolo y no debe impedir usar el resto del SDK. Lo mismo vale para
-> `opis/json-schema` y la validación L3.
+> ✅ **La capacidad `security` se ejecuta contra un `nats-server` 2.14.5 real con TLS, una nkey por servicio y las ACLs
+> que genera `gen-acl.mjs`** —aprovisionado con `flux provision`—, no contra un broker abierto:
+> `tests/Integration/SecurityIntegrationTest.php`, `NotProvisionedIntegrationTest.php` y
+> `BasisCompanyNatsMeasurementsTest.php`. Cada código se prueba **en los dos sentidos** y la suite se comprobó con
+> **19 mutantes** (inbox común, host sin verificar, sin sonda de pull, baja a texto plano, credencial rechazada que se
+> reintenta, ack denegado en silencio, contexto TLS global…): todos detectados.
 >
-> ✅ `Flux\Transport\BasisNatsTransport` **está verificado contra un servidor NATS real**
-> (2.14.5) con `basis-company/nats` 1.2.3 —
-> `tests/Integration/BasisNatsTransportIntegrationTest.php`.
+> **Capacidades de este SDK**, con lo que NO cumple escrito (un SDK no anuncia lo que no ha ejecutado):
 >
-> Lo estuvo sin verificar y escondía un bug de raíz. `fetch()` usaba `Client::request()`,
-> que registra el handler en un inbox `_REQS.n`; pero JetStream entrega el mensaje extraído
-> **en su subject original**, con `reply-to` de `$JS.ACK…`. La librería no sabía enrutarlo:
-> el servidor entregaba el mensaje —quedaba en `num_ack_pending`— y **nunca llegaba al
-> handler ni se confirmaba**. Un consumidor que consume sin procesar.
+> | | Estado |
+> |---|---|
+> | `signing` | ✅ |
+> | `security` | ✅ con el transporte por defecto (`SocketTransport`). **No** con `BasisNatsTransport` (ver [Seguridad](#seguridad-permisos-inbox-tls-y-credenciales)) |
+> | `state` | ✅ con el transporte por defecto: `put`/`delete`/`get` en cualquier script, `watch` en un worker (ver [Estado replicado](#estado-replicado-state)) |
+> | `rpc` | ✅ con el transporte por defecto: `request` en cualquier script, `respond` en un worker (ver [Petición/respuesta](#peticiónrespuesta-rpc)) |
 >
-> Los tests con cliente falso no podían verlo: devolvían obedientemente lo que el adaptador
-> esperaba. Es el argumento entero a favor de probar los adaptadores contra el sistema real,
-> y no solo contra la idea que uno tiene de él.
+> `BasisNatsTransport` (sobre `basis-company/nats`) sigue verificado contra un broker **abierto**
+> (`tests/Integration/BasisNatsTransportIntegrationTest.php`): hace eventos, **no** la configuración segura.
 >
-> Ejecutar la suite de integración:
+> Ejecutar las pruebas de integración:
 >
 > ```bash
-> docker compose up -d          # desde la raíz del repo
-> composer require --dev basis-company/nats
-> vendor/bin/phpunit --group integration
+> (cd conformance && npm install) && (cd cli && npm install)      # las usa el entorno seguro
+> NATS_SERVER=/ruta/a/nats-server FLUX_REQUIRE_BROKER=1 vendor/bin/phpunit --group integration
 > ```
 >
-> Se **salta sola** si no hay broker o falta `ext-sockets`: "no hay NATS aquí" no debe
-> parecerse a "el SDK está roto".
+> Se **saltan solas** sin broker, `node` u `openssl` —salvo con `FLUX_REQUIRE_BROKER=1`, donde **fallan**: "no hay
+> NATS aquí" no debe parecerse a "el SDK está roto", pero tampoco un CI verde a un CI que no ejecutó nada.
 
 ---
 
@@ -63,14 +61,18 @@ tiene arreglo dentro del SDK.
 llamada síncrona que termina antes de que responda tu controlador. No hay bucle de eventos
 que mantener vivo, no hay nada que "arrancar". Un `FluxBus` por petición funciona.
 
-**El consumidor necesita un proceso CLI de larga vida.** No es un handler web, no es una
-tarea de cron de un minuto, y no puede vivir dentro de FPM. Concretamente:
+**El consumidor necesita un proceso CLI de larga vida** —también el `watch` de estado y el `respond` de
+petición/respuesta—. No es un handler web, no es una tarea de cron de un minuto, y no puede vivir dentro de FPM. **En
+hosting compartido, sin worker, el camino es el gateway** (`gateway/`, [12-edge.md](../specification/12-edge.md)): lo que sí sirve en un script PHP
+corriente es publicar, firmar, `request` y el `get`/`put` de estado. Concretamente:
 
 | | Node / Python / Go | PHP |
 |---|---|---|
 | Consumir | `await bus.subscribe(...)` y el runtime hace el resto | `subscribe()` **registra**; `run()` conduce el bucle y bloquea |
 | Handler concurrente | Sí, el bucle de eventos multiplexa | No. Un mensaje cada vez, en serie |
 | Work-in-progress automático | El SDK lo emite cada `ack_wait / 2` desde un temporizador | **No es posible.** Ver abajo |
+| Estado: `watch` | El runtime entrega en segundo plano | `watch()` **registra**; lo conduce `run()` en el worker. `put`/`delete`/`get` sirven en un script |
+| Petición/respuesta: `respond` | El runtime atiende en segundo plano | `respond()` **registra**; lo atiende `run()`, **un handler a la vez**. `request` sirve en un script |
 
 ```php
 // worker.php — se lanza con `php worker.php`, bajo supervisord/systemd/k8s
@@ -533,6 +535,107 @@ new ConnectOptions(/* … */, pendingPollMs: 15_000);
 > estado compartido (APCu, Redis) implementando `MetricsSink`. Es la contrapartida del
 > modelo de ejecución de PHP, no una limitación del recolector.
 
+## Estado replicado (`state`)
+
+El valor ACTUAL de un agregado, que su dueño publica y los demás observan ([10-state.md](../specification/10-state.md)): sustituye a
+`GET /clientes/123`, a la carga inicial y al polling de datos.
+
+```php
+$bus->state->put('clientes.cliente.v1', 'cli-1', ['clienteId' => 'cli-1', 'nombre' => 'Ana', 'aggregateVersion' => 7], tenantId: 'acme');
+$bus->state->delete('clientes.cliente.v1', 'cli-1', aggregateVersion: 8, tenantId: 'acme');   // una lápida: el dato personal sale del stream
+$entrada = $bus->state->get('clientes.cliente.v1', 'cli-1', tenantId: 'acme');                // StateEntry | null (una lápida es null)
+
+$bus->state->watch('clientes.cliente.v1', function (StateEntry $e, StateHandlerContext $ctx): void {
+    $e->deleted ? borrarCopia($e->tenantId, $e->key) : guardarCopia($e);   // idempotente y sin asumir orden
+}, tenantId: 'acme', onSynced: fn () => marcarListo());
+$bus->run();   // el worker conduce el watch
+```
+
+| | Dónde sirve |
+|---|---|
+| `put`, `delete`, `get` | **Cualquier script**, también una petición web: son llamadas síncronas puntuales (`get` sustituye a un `GET` a otro servicio) |
+| `watch` | **Un worker** (proceso CLI de larga vida, Swoole/RoadRunner): `watch()` registra y abre el durable, y el consumo lo conduce `run()`. En hosting compartido, sin worker, el camino es el gateway (`gateway/`, `12-edge.md`) |
+
+Lo que hace por ti, y **se ejecuta contra un `nats-server` real con los permisos de `gen-acl.mjs`**:
+
+- **`put` condicional**: no escribe una versión que no avanza (`stale`, que no es un error) y publica con `Nats-Expected-Last-Subject-Sequence`; el
+  conflicto es el 10071 **y el 10164** (en un R3 bajo carrera, A-49). Si el acuse se pierde, el reintento reconoce su propio mensaje por el `id` y no
+  lo toma por un `stale`. Tres conflictos seguidos son `STATE_CONFLICT`, reintentable.
+- **`watch`**: un durable por servicio y tenant, `last_per_subject`, `onSynced` UNA vez por `watch()` (de inmediato con el contrato vacío), DLQ de
+  estado **sin el dato** (la DLQ guarda 90 días), y reapertura del consumo tras un `flux state resync` (borrar y recrear el durable): un pull a un
+  consumidor que ya no existe no es «no hay mensajes», es un aviso y un reintento; y un durable recreado con **otro filtro** no se consume.
+- **Los siete códigos** de 04-errors.md §6, el dominio `state` reservado en `publish`, y L3 contra el índice `state` del bundle (la lápida contra `eliminado`).
+- Un `watch` abierto dentro de un handler **no** hereda el tenant del evento; un `put`, sí.
+
+**Qué NO hace** (y por qué es honesto): con `BasisNatsTransport` o `InMemoryTransport` el estado **falla de forma explícita** —no hay `DIRECT.GET` por
+subject ni la publicación condicional—: no se degrada en silencio.
+
+---
+
+## Petición/respuesta (`rpc`)
+
+Una operación llamada y atendida por core NATS, sin stream ([11-request-reply.md](../specification/11-request-reply.md)): sustituye a la llamada HTTP
+entre servicios cuando quien llama necesita la respuesta ahora.
+
+```php
+// quien llama — cualquier script, también una petición web
+$r = $bus->request('clientes.cliente.v1.calcular-descuento', ['clienteId' => 'cli-1', 'totalCents' => 9990, 'moneda' => 'EUR'],
+    timeoutMs: 2000, aggregateId: 'cli-1');                        // → ['descuentoCents' => 500, 'moneda' => 'EUR']
+
+// quien responde — un worker
+$bus->respond('clientes.cliente.v1.calcular-descuento', function (array $peticion, RpcContext $ctx): array {
+    // $ctx->id es la clave de deduplicación: una orden puede llegar dos veces (§4.5)
+    return ['descuentoCents' => 500, 'moneda' => $peticion['moneda']];   // lanzar PermanentError / RetryableError responde un error
+});
+$bus->run();
+```
+
+### Qué sirve en un script corriente y qué pide un worker
+
+| | Dónde sirve |
+|---|---|
+| `request` | **Cualquier script**, también una petición web: una llamada síncrona. Sin nadie escuchando, falla en milisegundos con `RPC_UNAVAILABLE` |
+| `respond` | **Un worker** (proceso CLI de larga vida, Swoole/RoadRunner). PHP no tiene bucle de eventos que atienda en segundo plano: `respond()` REGISTRA la operación (se suscribe al subject exacto y comprueba que el broker lo permite) y la atiende `run()`. Un script web que llame a `respond()` no atiende nada |
+| En **hosting compartido**, sin worker | El camino es el **gateway** (`gateway/`, [12-edge.md](../specification/12-edge.md)): aloja a ese servicio como un servicio flux más. `publish`, la firma, `request` y el `get` de estado sí sirven tal cual |
+
+### El límite de concurrencia y la parada ordenada, en el modelo síncrono
+
+- **Un handler a la vez.** El bucle de `run()` es serie, así que el límite de concurrencia (§5.6 «DEBERÍA limitar») es **1**. Lo que llega mientras un
+  handler trabaja **espera en la cola local de la suscripción** (hasta 65 536 mensajes; lo que no cabe se descarta y se dice en el log, porque core NATS
+  no tiene acuse). Para más paralelismo, **más procesos**: el grupo de cola es el servicio y NATS reparte entre ellos —medido: dos instancias se reparten
+  100 peticiones y cada una la atiende exactamente una vez—.
+- **Parada ordenada** (§5.5): `pcntl_signal(SIGTERM, fn () => $parar = true)` + `$bus->run(shouldStop: fn () => $parar)`. `run()` mira la bandera **entre dos
+  peticiones**: la que está en curso se termina (el SIGTERM no la interrumpe), y como mucho tarda `idleTimeoutMs` en notarla si está ocioso. Después
+  `$bus->close()` hace lo que manda la spec: **dejar de escuchar** cada operación con un drenaje (`UNSUB` + PING/PONG: las peticiones nuevas dan
+  `no responders` al instante), **atender lo que ya había llegado** a la cola local (con un tope de 25 s) y **cerrar**. Cerrar la conexión de golpe pierde
+  lo que se atiende (A-62).
+- **La diferencia con Node, dicha:** en Node, `stop()` deja de escuchar *mientras* hay handlers en vuelo; en PHP no se puede dejar de escuchar «en medio» de un
+  handler (un manejador de señal que escribiera en el socket mientras el handler escribe estropearía el protocolo). Una petición que llega con la señal
+  ya dada, pero con un handler aún en curso, **no se pierde**: espera en la cola y se atiende en el cierre. Y bajo carga y con red real la parada
+  ordenada no basta (A-91): hay que **sacar la instancia del reparto antes de pararla**.
+- `Responder::stop()` hace lo mismo para UNA operación, con la conexión viva.
+
+### Lo que garantiza, ejecutado contra un `nats-server` real con los permisos de `gen-acl.mjs`
+
+- **Dos instancias reparten; al parar ambas, `RPC_UNAVAILABLE` en menos de 100 ms** (§12.9). Una instancia que se va deja todo a la otra.
+- **Una suscripción al subject EXACTO** de cada operación, con el nombre del servicio como grupo de cola: una operación que el servicio no atiende da
+  `no responders` aunque su permiso sea `rpc.<dominio>.>` (A-64).
+- **Quien llama valida lo que llega** (las cinco comprobaciones de §4.3, incluida la excepción estrecha del error de una petición ilegible): todo lo que
+  no es la respuesta a ESTA petición es `RPC_INVALID_REPLY`, y si el cuerpo parece el acuse de un stream, el mensaje apunta a `flux doctor` (§8).
+- **Una petición denegada falla en milisegundos con `PERMISSION_DENIED`** nombrando el subject exacto, no con un `RPC_TIMEOUT` que se reintentaría
+  51 minutos; **un dueño sin permiso de suscripción falla al arrancar** (`respond()` lanza); un dueño sin `allow_responses` no puede contestar y **lo dice
+  en su log una vez**.
+- **Los seis códigos** de 04-errors.md §7, `RESERVED_DOMAIN` en `request` y `respond`, el tamaño comprobado **antes** de publicar (una respuesta que no cabe se
+  contesta como `RPC_MESSAGE_TOO_LARGE`, no como un timeout), `retries` con el MISMO `id` y los mismos bytes (nunca ante un error permanente), la firma
+  `require` a los dos lados con la ventana simétrica de 300 s (`STALE_REQUEST`), L3 contra el índice `rpc` del bundle y las métricas sin tenant, clave ni servicio.
+- Un error **desconocido** del handler responde `permanent` `UNKNOWN` con un mensaje genérico: su texto —que puede llevar la fila entera de una base de datos— va
+  al log del que responde, con el `id` de la petición.
+
+**Qué NO hace:** con `BasisNatsTransport` o `InMemoryTransport`, `request` y `respond` fallan de forma explícita (no hay el buzón único ni el aviso de
+denegaciones por la conexión): no se degradan en silencio.
+
+---
+
 ## Aislamiento de tenant
 
 [09-multitenancy.md §3](../specification/). El Modelo A de v1 mezcla todos los tenants en un
@@ -573,9 +676,17 @@ reposo **invalida la firma** (§4).
 esa frontera** — si lo hiciera, sustituir el broker dejaría de ser un cambio de capa 0-1 y
 pasaría a tocar las aplicaciones, que es lo que flux existe para evitar.
 
-Vienen dos implementaciones:
+Vienen tres implementaciones:
 
-- `BasisNatsTransport` — sobre `basis-company/nats`. Sin verificar (ver el aviso de arriba).
+- **`SocketTransport`** — **el de por defecto** (`FluxBus::connect($options)` sin segundo argumento).
+  El protocolo de NATS sobre un socket de PHP, **sin dependencias de Composer** (`ext-openssl` para
+  TLS y `ext-sodium` para las nkeys). Es el único que cumple la capacidad `security` y el que usan
+  `state` y `rpc`: ver [Seguridad](#seguridad-permisos-inbox-tls-y-credenciales) y por qué no
+  `basis-company/nats`.
+- `BasisNatsTransport` — sobre `basis-company/nats`, para quien ya tiene un `Client`. Sirve para
+  **eventos con un broker sin ACLs de inbox**; **no puede cumplir la configuración segura** (medido:
+  [A-220](../docs/plan-v1.1/PLAN.md#apéndice-a--evidencia) a A-227) y **no es el camino** para `security`,
+  `state` ni `rpc`. Se conserva por compatibilidad.
 - `InMemoryTransport` — para tus tests. Inyéctalo y comprueba qué publica tu handler sin
   levantar nada:
 
@@ -589,6 +700,105 @@ $bus->run(stopWhenIdle: true);
 
 assert($transport->ackTokens() === ['+ACK']);
 ```
+
+---
+
+## Seguridad: permisos, inbox, TLS y credenciales
+
+Capacidad **`security`** ([06-security.md](../specification/06-security.md) §2 y §3,
+[04-errors.md §5](../specification/04-errors.md)). **Con el transporte por defecto**
+(`SocketTransport`): lo que sigue **no** vale para `BasisNatsTransport`.
+
+```php
+use Flux\ConnectOptions;
+use Flux\FluxBus;
+
+$bus = FluxBus::connect(new ConnectOptions(
+    service: 'facturacion-api',
+    environment: 'produccion',
+    version: '3.4.1',
+    servers: 'tls://nats.interno:4222',
+    credentials: ['creds' => '/run/secrets/facturacion-api.creds'],   // o ['nkeySeed' => 'SU…']
+    tls: ['caFile' => '/etc/flux/ca.pem'],                            // CA propia; con certFile + keyFile, mTLS
+    logger: $logger,                                                  // PSR-3: sin él, un ack denegado no deja rastro
+));
+```
+
+| Qué | Cómo lo cumple |
+|---|---|
+| **Inbox privado** | Siempre `_INBOX.<servicio>`, derivado del nombre de servicio y **no configurable**: una opción es una forma de olvidarlo. Una sola suscripción por conexión (`_INBOX.<servicio>.<nuid>.*`), que es la que la ACL concede. Se comprueba contra `/connz` del servidor |
+| **TLS con CA propia** | `tls.caFile` (y solo esa: no se mezcla con las del sistema). `tls: []` verifica contra las del sistema; `tls: null` no lo pide, **pero si el servidor lo exige se hace igual y se verifica**. La verificación es **siempre completa**: cadena **y host** contra los SAN. No hay una opción para desactivarla |
+| **Credenciales** | Un `.creds` (JWT + nkey; **se relee en cada reconexión**: rotar no exige reiniciar), un `credsContent`, una semilla `nkeySeed` (`SU…`), un `token` o `user` + `pass`. **Un solo método** |
+| **`NOT_PROVISIONED`** | Falta un stream o un durable **y** el servicio no puede crearlo (pareja medida: crear → denegado **y** consultar → no existe). Nombra el recurso, el subject denegado y `flux provision`. **No se crea nada en producción**: con la ACL de `--dev` solo el durable propio, y los streams nunca |
+| **`PERMISSION_DENIED`** | Una petición a la API de JetStream o un `publish` denegados fallan **en milisegundos**, nombrando el subject. El SDK no espera al timeout: escucha los `-ERR` de la conexión y los compite con la respuesta |
+| **`subscribe()` y el pull** | Un pull denegado **no da error** y deja un consumidor inerte que parece sano. `subscribe()` **falla con `PERMISSION_DENIED`** (subject completo) antes de devolver. Determinista: una petición propia al mismo subject con un cuerpo truncado y un `PING`/`PONG`; el protocolo es ordenado, así que el `-ERR` llega antes que el `PONG`. Sin temporizador |
+| **`ack` denegado** | Es una publicación sin respuesta: el evento se procesa y se **reentrega cada `ack_wait`, para siempre**. Solo tiene el `logger`: se registra **una vez por subject**, con esa consecuencia |
+
+### Los tres códigos de `connect()`
+
+| Código | Cuándo | Ejemplo medido |
+|---|---|---|
+| `CONNECTION_REJECTED` (`auth`) | El broker **contestó** y rechazó la credencial. **Nunca** `INVALID_CREDENTIALS` | `Authorization Violation`, ~10 ms |
+| `CONNECTION_REJECTED` (`tls`) | La CA no firmó el certificado; el host no está entre los SAN; se pidió TLS y el servidor no lo ofrece (y **no baja a texto plano**); el broker exige certificado de cliente y no se presentó ninguno | ~25 ms |
+| `INVALID_CREDENTIALS` | Opciones mal formadas, **sin abrir ningún socket**: un valor vacío (una variable de entorno sin definir), una clave desconocida (`password` por `pass`: no degrada a «sin credenciales»), `user` sin `pass`, más de un método, una semilla que no es de usuario o está truncada, un `.creds` ilegible o sin semilla | < 1 ms |
+| `INVALID_TLS_OPTIONS` | Lo mismo con `tls`: una ruta vacía, ilegible o que no es un PEM, una clave desconocida, `certFile` sin `keyFile` | < 1 ms |
+
+Todos son **PERMANENT** (`FluxError::fluxClass()`), llevan `errorCode` fijo y **ninguna credencial** en el
+mensaje, que dice que reintentar no lo arregla. Un broker que **aún no ha arrancado** no es ninguno de los
+tres: se **espera** con jitter hasta `waitForBrokerMs` (sin límite por defecto, que es lo que quiere un
+worker; **un script web debería fijarlo**).
+
+```php
+try {
+    $bus = FluxBus::connect($opciones);
+} catch (\Flux\ConnectionRejectedException $e) {
+    $e->reason;      // 'auth' | 'tls'
+    $e->errorCode;   // 'CONNECTION_REJECTED'
+}
+```
+
+### Por qué el SDK trae su propio cliente de NATS (y no `basis-company/nats`)
+
+El plan v1.1 pidió medir si la primera conexión de cada librería se cuelga, falla rápido o se queda muda.
+**Se midió** contra un `nats-server` 2.14.5 con TLS, nkeys y las ACLs de `gen-acl.mjs`
+([`tests/Integration/BasisCompanyNatsMeasurementsTest.php`](tests/Integration/BasisCompanyNatsMeasurementsTest.php),
+[`conformance/cases/php-nats-client.json`](../conformance/cases/php-nats-client.json), A-220 a A-227). La
+librería (1.2.9) **falla rápido** ante una credencial rechazada y una CA ajena (en ms, sin colgarse), y sabe de
+cabeceras, `DIRECT.GET` y `Nats-Expected-Last-Subject-Sequence`. Pero:
+
+- **No puede usar el inbox privado**: `request()` se suscribe a `_REQS.<hex>.*`, escrito a fuego (la opción
+  `inboxPrefix` no lo toca). Con `_INBOX.<servicio>.>` como única suscripción permitida **toda petición falla**
+  —también la confirmación de un `publish` por JetStream y cada llamada a la API—.
+- **No verifica el host** (`verify_peer_name` a `false`), **no verifica nada sin `tlsCaFile`** y **baja a texto
+  plano** si se pide TLS y el servidor no lo ofrece.
+- No anuncia `no_responders` en CONNECT, así que `RPC_UNAVAILABLE` sería un timeout.
+- Entrega una denegación como `LogicException` **en la siguiente lectura**, sin decir de qué operación.
+
+Todo eso se escribe en `Flux\Nats\Connection` sobre el protocolo, y se mide. Es un cliente **mínimo**, síncrono
+y sin bucle de eventos: **solo lee del socket cuando se le pide** (`run()`, una petición, un `flush`). Un proceso
+que no llama no recibe nada, y el broker lo desconecta si no contesta a sus `PING` (≈ 4 min): un handler más
+largo que eso reconecta. **No reconecta en silencio dentro de un handler**: la siguiente operación reabre la
+conexión (con la misma espera con jitter) y vuelve a suscribirse.
+
+> ⚠️ **Dos trampas de PHP, medidas** (A-228, A-229), que el cliente ya esquiva: `stream_context_set_option()` sobre
+> un socket sin contexto propio escribe en el **contexto global del proceso**, así que la `cafile` de una conexión
+> se heredaba en las siguientes (una con `tls: []` conectaba verificando contra la CA de otra); y con TLS 1.3 el
+> handshake «termina» en el cliente **antes** de que el servidor compruebe el certificado de cliente: un mTLS sin
+> certificado se ve como una conexión cerrada tras el CONNECT, no como un error de TLS.
+
+### Provisionar y probar
+
+`flux provision` crea los streams y durables que las ACLs presuponen; `gen-acl.mjs` genera los permisos. Las
+pruebas de integración de este SDK arrancan un `nats-server` **con TLS, una nkey por servicio y esas ACLs**
+(`tests/Integration/entorno.mjs`, que reutiliza lo que usa la suite de seguridad del repo), no un broker abierto:
+
+```bash
+NATS_SERVER=/ruta/a/nats-server FLUX_REQUIRE_BROKER=1 FLUX_TEST_PORTS=7600-7699 \
+  vendor/bin/phpunit --group integration
+```
+
+Necesitan `node`, `openssl`, `(cd conformance && npm install)` y `(cd cli && npm install)`. Con
+`FLUX_REQUIRE_BROKER=1` su ausencia **falla** (un salto no es un pase).
 
 ---
 
