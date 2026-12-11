@@ -46,6 +46,17 @@ public interface IEventSigner
     FluxEvent Sign(FluxEvent evento);
 }
 
+/// <summary>
+/// Un verificador que dice en qué <see cref="VerificationMode"/> trabaja. Lo necesita petición/respuesta: con la firma en <c>require</c>, quien
+/// responde rechaza una petición cuyo <c>time</c> se aleje más de 300 s de su reloj (<c>STALE_REQUEST</c>, 11-request-reply.md §7.4); en <c>warn</c>
+/// y <c>off</c> no hay ventana.
+/// </summary>
+public interface IVerificationModeProvider
+{
+    /// <summary>El modo.</summary>
+    VerificationMode Mode { get; }
+}
+
 /// <summary>Aplica la política de <see cref="VerificationMode"/> a un evento entrante.</summary>
 public interface IEventVerifier
 {
