@@ -397,6 +397,7 @@ public sealed class FluxBus : IAsyncDisposable
         _metrics.ConnectionState(Flux.ConnectionState.Connected);
         _denials.Recorded += ReportDenial;
         State = new StateClient(this);
+        Rpc = new RpcClient(this);
     }
 
     /// <summary>
@@ -406,6 +407,13 @@ public sealed class FluxBus : IAsyncDisposable
     /// </summary>
     public StateClient State { get; }
 
+    /// <summary>
+    /// Petición/respuesta — la capacidad <c>rpc</c> (specification/11-request-reply.md): <c>RequestAsync</c> y <c>RespondAsync</c>. Una llamada con
+    /// respuesta inmediata entre dos servicios flux, con el mismo sobre, el mismo tenant, la misma clasificación de errores y los mismos permisos que
+    /// el resto del protocolo. Por core NATS: sin stream, sin reentrega y sin DLQ.
+    /// </summary>
+    public RpcClient Rpc { get; }
+
     // ─── lo que los clientes de capacidad (State, Rpc) necesitan del bus ─────
 
     internal NatsConnection Connection => _connection;
@@ -413,6 +421,8 @@ public sealed class FluxBus : IAsyncDisposable
     internal NatsJSContext JetStream => _jetStream;
 
     internal ConnectOptions Options => _options;
+
+    internal DenialLog Denials => _denials;
 
     internal string Source => _source;
 

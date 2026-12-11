@@ -179,7 +179,7 @@ public sealed class PermissionDeniedException : ClassifiedException
             " \"" + deniedSubject + "\" a \"" + service + "\"" +
             (attempt is null ? string.Empty : " (al " + attempt + ")") +
             ": su ACL no concede ese permiso. " +
-            (hint ?? DefaultHint(deniedSubject)),
+            (hint ?? DefaultHint(operation, deniedSubject)),
             "PERMISSION_DENIED",
             innerException)
     {
@@ -200,8 +200,17 @@ public sealed class PermissionDeniedException : ClassifiedException
     /// <inheritdoc />
     public override ErrorClass FluxClass => ErrorClass.Permanent;
 
-    private static string DefaultHint(string subject) =>
-        subject.StartsWith("$JS.", StringComparison.Ordinal)
+    private static string DefaultHint(DeniedOperation operation, string subject) =>
+        subject.StartsWith("rpc.", StringComparison.Ordinal)
+            ? operation == DeniedOperation.Publish
+                ? "Quien llama necesita permiso de PUBLICACIÓN sobre el subject EXACTO de cada operación concedida (nunca `rpc.>` ni " +
+                  "`rpc.<dominio>.>`): es la clave `calls` del manifiesto de gen-acl.mjs. Sin él la petición se descarta y, con una librería que no " +
+                  "entrega la denegación, solo se vería un timeout (11-request-reply.md §7.1)."
+                : "El dueño de un dominio necesita permiso de SUSCRIPCIÓN sobre `rpc.<dominio>.>` (es la clave `owns` del manifiesto de gen-acl.mjs, " +
+                  "con `serves`; el SDK se suscribe al subject exacto de cada operación, pero lo que se CONCEDE no es lo que se USA). Sin él la " +
+                  "operación parecería un servicio caído —quien llama vería RPC_UNAVAILABLE— y por eso RespondAsync falla al arrancar y no arranca " +
+                  "mudo (11-request-reply.md §7.1, A-73)."
+            : subject.StartsWith("$JS.", StringComparison.Ordinal)
             ? "Es un permiso de JetStream, y se concede exacto por durable: una ACL generada antes " +
               "de la v1.1 (que solo habla de subjects de dominio) no los incluye. Regenera las ACLs " +
               "con scripts/gen-acl.mjs (06-security.md §3)."

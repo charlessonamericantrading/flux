@@ -1193,7 +1193,8 @@
         "capabilities": [
           "signing",
           "security",
-          "state"
+          "state",
+          "rpc"
         ],
         "evidence": {
           "security": [
@@ -1203,6 +1204,10 @@
           "state": [
             "sdk-dotnet/tests/Flux.Tests/Integration/StateIntegrationTests.cs",
             "sdk-dotnet/tests/Flux.Tests/Integration/StateSemanticsTests.cs"
+          ],
+          "rpc": [
+            "sdk-dotnet/tests/Flux.Tests/Integration/RpcIntegrationTests.cs",
+            "sdk-dotnet/tests/Flux.Tests/RpcTests.cs"
           ]
         }
       },

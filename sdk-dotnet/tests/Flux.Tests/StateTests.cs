@@ -4,110 +4,17 @@
 // e Integration/StateSemanticsTests.cs. Aquí: los vectores de conformance/harness/vectors.json ejecutados EN PROCESO (los mismos que el
 // arnés cruzado compara con Node y Rust, con su SHA-256 de la spec), el orden de validación de §3.6 y las reglas de clave, tenant y versión.
 
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Flux.Tests.Integration;
 using Xunit;
 
 namespace Flux.Tests;
 
 public class StateTests
 {
-    private static readonly JsonArray Vectores = CargaVectores();
+    private static readonly JsonArray Vectores = VectoresEnProceso.Raiz["stateVectors"]!.AsArray();
 
-    private static JsonArray CargaVectores()
-    {
-        var ruta = Path.Combine(Prereq.RepoRoot, "conformance", "harness", "vectors.json");
-        return JsonNode.Parse(File.ReadAllText(ruta))!["stateVectors"]!.AsArray();
-    }
-
-    public static IEnumerable<object[]> LosVectores() =>
-        Vectores.Select(v => new object[] { v!["id"]!.GetValue<string>() });
-
-    private static JsonElement Elemento(JsonNode? n)
-    {
-        using var doc = JsonDocument.Parse(n is null ? "null" : n.ToJsonString());
-        return doc.RootElement.Clone();
-    }
-
-    private static string? Texto(JsonObject o, string nombre) => o[nombre]?.GetValue<string>();
-
-    private static DataClassification? Clasificacion(string? t) =>
-        t switch
-        {
-            null => null,
-            "public" => DataClassification.Public,
-            "internal" => DataClassification.Internal,
-            "confidential" => DataClassification.Confidential,
-            "restricted" => DataClassification.Restricted,
-            _ => (DataClassification)(-1),
-        };
-
-    private static StateProtocol.EventInput Entrada(JsonObject e) =>
-        new()
-        {
-            Contract = Texto(e, "contract")!,
-            TenantId = Texto(e, "tenantId")!,
-            Key = Texto(e, "key")!,
-            Id = Texto(e, "id")!,
-            Source = Texto(e, "source")!,
-            Time = Texto(e, "time")!,
-            CorrelationId = Texto(e, "correlationid")!,
-            ProducerVersion = Texto(e, "producerversion")!,
-            Classification = Clasificacion(Texto(e, "classification")),
-            Data = Elemento(e["data"]),
-            CausationId = Texto(e, "causationid"),
-            TraceParent = Texto(e, "traceparent"),
-            TraceState = Texto(e, "tracestate"),
-        };
-
-    /// <summary>Ejecuta un vector como el arnés: los bytes serializados o el subject; un rechazo lanza.</summary>
-    private static (byte[]? Bytes, string? Subject) Ejecuta(string op, JsonObject i)
-    {
-        switch (op)
-        {
-            case "state-build":
-                return (Envelope.Serialize(StateProtocol.BuildEvent(Entrada(i))), null);
-            case "state-tombstone":
-                return (Envelope.Serialize(StateProtocol.BuildTombstone(new StateProtocol.TombstoneInput
-                {
-                    Contract = Texto(i, "contract")!,
-                    TenantId = Texto(i, "tenantId")!,
-                    Key = Texto(i, "key")!,
-                    Id = Texto(i, "id")!,
-                    Source = Texto(i, "source")!,
-                    Time = Texto(i, "time")!,
-                    CorrelationId = Texto(i, "correlationid")!,
-                    ProducerVersion = Texto(i, "producerversion")!,
-                    AggregateVersion = Elemento(i["aggregateVersion"]),
-                    CausationId = Texto(i, "causationid"),
-                    TraceParent = Texto(i, "traceparent"),
-                    TraceState = Texto(i, "tracestate"),
-                })), null);
-            case "state-subject":
-                return (null, StateProtocol.Subject(Texto(i, "contract")!, Texto(i, "tenantId")!, Texto(i, "key")!));
-            case "state-dlq":
-            {
-                var original = Entrada(i["original"]!.AsObject());
-                var d = i["dlq"]!.AsObject();
-                var ev = StateProtocol.ToDlqEvent(StateProtocol.BuildEvent(original), new StateProtocol.DlqInfo(
-                    original.Key,
-                    i["revision"]!.GetValue<long>(),
-                    JsonSerializer.Deserialize<DlqReason>($"\"{Texto(d, "reason")}\"", Envelope.JsonOptions),
-                    d["attempts"]!.GetValue<int>(),
-                    Texto(d, "consumer")!,
-                    Texto(d, "error")!,
-                    Texto(d, "dlqtime")!));
-                return (Envelope.Serialize(ev), null);
-            }
-
-            default:
-                throw new InvalidOperationException(op);
-        }
-    }
-
-    private static string Hex(byte[] b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
+    public static IEnumerable<object[]> LosVectores() => VectoresEnProceso.Ids("stateVectors");
 
     /// <summary>
     /// TODOS los vectores de estado, en proceso. Los que llevan `sha256` son los bytes DE LA SPEC (10-state.md §2.6, §6): que coincidan con
@@ -115,40 +22,7 @@ public class StateTests
     /// </summary>
     [Theory]
     [MemberData(nameof(LosVectores))]
-    public void ElVectorDaLoQueDiceLaSpec(string id)
-    {
-        var v = Vectores.Single(x => x!["id"]!.GetValue<string>() == id)!.AsObject();
-        var op = v["op"]!.GetValue<string>();
-        var entrada = v["input"]!.AsObject();
-
-        if (v["expect"]?.GetValue<string>() is { } codigo)
-        {
-            var e = Assert.IsAssignableFrom<Exception>(Record.Exception(() => Ejecuta(op, entrada)));
-            var obtenido = e switch
-            {
-                ClassifiedException c => c.FluxCode,
-                EnvelopeInputException i => i.Code,
-                _ => e.GetType().Name,
-            };
-            Assert.Equal(codigo, obtenido);
-            return;
-        }
-
-        var (bytes, subject) = Ejecuta(op, entrada);
-        if (v["expectSubject"]?.GetValue<string>() is { } esperado)
-        {
-            Assert.Equal(esperado, subject);
-        }
-
-        if (v["sha256"]?.GetValue<string>() is { } sha)
-        {
-            Assert.Equal(sha, Hex(bytes!));
-            if (v["length"] is { } largo)
-            {
-                Assert.Equal(largo.GetValue<int>(), bytes!.Length);
-            }
-        }
-    }
+    public void ElVectorDaLoQueDiceLaSpec(string id) => VectoresEnProceso.Comprueba("stateVectors", id);
 
     [Fact]
     public void HayVectoresDeLosCuatroTiposDeOperacion()

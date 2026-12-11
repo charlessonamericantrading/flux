@@ -671,6 +671,71 @@ estado, el POISON, la reapertura tras un resync, el 10164 fabricado). `Flux.Conf
 
 ---
 
+## Petición/respuesta (capacidad `rpc`)
+
+El contrato es [`specification/11-request-reply.md`](../specification/11-request-reply.md): una llamada con respuesta inmediata entre dos servicios flux, con el mismo sobre, el mismo tenant, la
+misma clasificación de errores y los mismos permisos que el resto del protocolo. Va por **core NATS**: sin stream, sin reentrega, sin DLQ. `bus.Rpc` es el cliente (`RpcClient`); la operación se
+nombra **sin** el prefijo `rpc.` (`clientes.cliente.v1.calcular-descuento`: el prefijo lo pone el SDK).
+
+```csharp
+// Quien llama.
+var r = await bus.Rpc.RequestAsync("clientes.cliente.v1.calcular-descuento",
+    new { clienteId = "cli-1", totalCents = 9990, moneda = "EUR" },
+    new RpcRequestOptions { TimeoutMs = 2000, AggregateId = "cli-1" });
+var descuento = r.GetProperty("descuentoCents").GetInt32();      // o RequestAsync<MiRespuesta>(…)
+
+// Quien responde (el dueño del dominio). Una orden puede llegar DOS veces: deduplica por `ctx.Id`.
+await using var responder = await bus.Rpc.RespondAsync("clientes.cliente.v1.calcular-descuento",
+    async (peticion, ctx, ct) =>
+    {
+        if (await yaProcesada.ExisteAsync(ctx.Id, ct)) return await respuestaGuardada.DeAsync(ctx.Id, ct);
+        return new { descuentoCents = 500, moneda = peticion.GetProperty("moneda").GetString() };   // PermanentException / RetryableException para fallar
+    });
+// await responder.StopAsync();   // parada ordenada de ESTA operación; la conexión sigue abierta
+```
+
+**Lo que hace `RequestAsync` y no hay que escribir:** valida SIN red y en este orden (el primero que falla gana) `RESERVED_DOMAIN` → `INVALID_RPC_CALL` (operación, timeout 1–25 000 ms, `data` objeto) →
+`INVALID_DATACLASSIFICATION` → L3 → construye el sobre **una** vez (`id`, `time`, bytes) → tamaño (`RPC_MESSAGE_TOO_LARGE`, el mínimo entre 1 MiB y el `max_payload` del broker). Publica por core NATS con el
+inbox privado `_INBOX.<servicio>` y espera lo primero que ocurra: `no responders` → `RPC_UNAVAILABLE` (en ms, no tras el timeout); una **denegación del broker** → `PERMISSION_DENIED` (NATS.Net no la entrega: solo
+la escribe en su logger, A-210, y el SDK la compite con la respuesta); una respuesta → las **cinco comprobaciones** de §4.3 (`RPC_INVALID_REPLY` si falla cualquiera, con la pista de `flux doctor` si el cuerpo parece
+el acuse de un stream); el timeout → `RPC_TIMEOUT`, que es **ambiguo** (la operación pudo ejecutarse). Un error `com.flux.rpc.error.v1` se convierte en `RpcRetryableException`/`RpcPermanentException`
+**con su `code`**: un handler de eventos que llama a una operación hereda la clasificación sin hacer nada. `Retries` (por defecto 0) reintenta solo `RPC_UNAVAILABLE` y `RPC_TIMEOUT`, **con el mismo `id` y los
+mismos bytes**.
+
+**`RespondAsync`** se suscribe al subject **exacto** de la operación (nunca `rpc.<dominio>.>`: con el comodín, una operación que el servicio no atiende recibiría interés y quien llama esperaría su timeout en
+vez de `no responders`) con el **nombre del servicio como grupo de cola**: dos instancias se reparten las peticiones. Un dueño **sin permiso de suscripción** parece un servicio caído, así que falla con
+`PERMISSION_DENIED` al arrancar y no arranca mudo. Contesta **siempre**, nunca en silencio: un sobre ilegible, un `type` ajeno, una firma inválida, un `STALE_REQUEST` (firma en `require` y `time` a más de 300 s,
+simétrico), un esquema que no cumple (L3) o una respuesta que no cabe dan un error `permanent` con su código y **sin invocar al handler**. Un error del handler viaja con su clase y su código si es de la
+aplicación; uno que el clasificador reconoce (un 503), con un mensaje **genérico**; uno desconocido, `permanent` `UNKNOWN` «error interno del servicio» —su texto va al log, no a quien llama—. `poison` no viaja.
+Hasta 256 handlers concurrentes por operación (`MaxConcurrent`); el exceso espera en la cola de la suscripción.
+
+**Parada ordenada** (§5.5): `StopAsync` da de baja la suscripción de ESA operación (UNSUB + un PING/PONG que espera a lo que ya viaja), **espera a los handlers en vuelo** (hasta 25 s) y retorna; la conexión sigue
+abierta. `FluxBus.DisposeAsync` lo hace con todos los responders ANTES de cerrar la conexión: el drenaje de la conexión entera no espera a los handlers. Medido sin latencia de red (A-218): ninguna petición perdida;
+con latencia, la parada no basta bajo carga (A-91) y hay que sacar la instancia del reparto antes de pararla.
+
+| Código | Cuándo | Clase |
+|---|---|---|
+| `RPC_UNAVAILABLE` | nadie escucha la operación: `no responders` | RETRYABLE, inmediato |
+| `RPC_TIMEOUT` | no llegó respuesta a tiempo. **Ambiguo** | RETRYABLE |
+| `STALE_REQUEST` | firma en `require` y `time` a más de 300 s (lo produce quien responde, dentro de un error) | PERMANENT |
+| `RPC_INVALID_REPLY` | lo que llegó no es la respuesta a esta petición | PERMANENT |
+| `RPC_MESSAGE_TOO_LARGE` | la petición no cabe (antes de abrir nada), o la respuesta no cabe (la contesta quien responde con un error) | PERMANENT |
+| `INVALID_RPC_CALL` | operación mal formada, `TimeoutMs` fuera de rango, `data` que no es un objeto; o un `type` ajeno en quien responde | PERMANENT |
+
+**Dónde .NET se aparta de Node y de Rust**, y por qué los bytes siguen siendo los mismos: `RespondAsync` recibe el `data` como `JsonElement` (hay una sobrecarga tipada `RespondAsync<TRequest, TResponse>`); los errores
+de quien llama son excepciones tipadas (`RpcUnavailableException`…) y no un objeto con `code`; la ventana de `STALE_REQUEST` necesita saber que la firma está en `require`, y el verificador lo dice con
+`IVerificationModeProvider` (lo implementa el de `Flux.Signing`); con la validación L3 en `Warn`, un fallo de esquema se registra pero **no** se cuenta en la métrica `invalid_schema` de rpc (la validación no dice si
+falló). Los sobres los construye `RpcProtocol` —puro, sin reloj ni red—: los mismos 100 vectores de `rpc` que ejecutan Node y Rust, byte a byte.
+
+Los tests: `tests/Flux.Tests/RpcTests.cs` (sin broker: **los 100 vectores de rpc y los 93 de «Ajustes»** de `conformance/harness/vectors.json` en proceso, con los SHA-256 de la spec, la sintaxis de la operación, el
+timeout y las cinco comprobaciones de §4.3) e `Integration/RpcIntegrationTests.cs` (con los permisos de `gen-acl`: **dos instancias reparten y, al pararlas, `RPC_UNAVAILABLE` en menos de 100 ms**; quitar el permiso de
+llamada, el de suscripción o `allow_responses` se nota; la respuesta que no cabe; la parada ordenada; lo que llega por un responder en bruto; la ventana de 300 s; L3; las métricas). `Flux.ConformanceHarness`
+implementa `rpc-request`, `rpc-reply`, `rpc-error`, `rpc-operation` y `rpc-timeout`.
+
+⚠️ **Lo que NO está ejecutado**: la parada ordenada con latencia de red real (A-91) ni un cluster (A-70, A-75); el descarte de una cola llena bajo carga (A-92); `.creds` contra un broker en modo operador/JWT.
+
+---
+
 ## Diferencias con el SDK de referencia (Node)
 
 El envelope, el naming, la taxonomía de errores y la config de consumidor son **idénticos

@@ -200,7 +200,9 @@ internal sealed class Entorno : IAsyncDisposable
 
     /// <summary>Las violaciones de permiso que el servidor ha anotado en su log.</summary>
     public IReadOnlyList<string> Violaciones() =>
-        Broker.Log().Split('\n').Where(l => l.Contains("Permissions Violation", StringComparison.Ordinal)).ToList();
+        // El servidor las escribe como `Publish Violation - Subject "…"` y `Subscription Violation - Subject "…"` (la frase «Permissions Violation» es
+        // la del `-ERR` que recibe el cliente, no la de su log): filtrar por esa dejaba el filtro vacío siempre y las aserciones de «ninguna violación» sin valor.
+        Broker.Log().Split('\n').Where(l => l.Contains(" Violation - ", StringComparison.Ordinal) || l.Contains("Permissions Violation", StringComparison.Ordinal)).ToList();
 
     /// <inheritdoc />
     public ValueTask DisposeAsync() => Broker.DisposeAsync();

@@ -399,7 +399,7 @@ public static class Envelope
     {
         // La forma canónica (01-envelope.md §4.1): UTF-8 literal, sin escapes `\u` salvo los obligatorios, hex en minúscula,
         // claves repetidas de `data` deduplicadas. El encoder de System.Text.Json no la produce (ver CanonicalJson).
-        var bytes = CanonicalJson.Canonicalize(JsonSerializer.SerializeToUtf8Bytes(evento, JsonOptions));
+        var bytes = SerializeUnbounded(evento);
         if (bytes.Length > Protocol.MaxMessageBytes)
         {
             throw new EnvelopeException(
@@ -414,6 +414,13 @@ public static class Envelope
 
         return bytes;
     }
+
+    /// <summary>
+    /// Los mismos bytes que <see cref="Serialize"/>, SIN comprobar el tamaño. Lo usa petición/respuesta: su límite es el mínimo entre 1 MiB y el
+    /// <c>max_payload</c> del broker, y lo comprueba quien envía con el código <c>RPC_MESSAGE_TOO_LARGE</c> (11-request-reply.md §4.4).
+    /// </summary>
+    internal static byte[] SerializeUnbounded(FluxEvent evento) =>
+        CanonicalJson.Canonicalize(JsonSerializer.SerializeToUtf8Bytes(evento, JsonOptions));
 
     // ─── Parseo ──────────────────────────────────────────────────────────────
 

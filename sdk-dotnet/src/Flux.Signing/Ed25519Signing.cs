@@ -212,7 +212,7 @@ public static class Ed25519Signing
         }
     }
 
-    private sealed class Ed25519EventVerifier : IEventVerifier
+    private sealed class Ed25519EventVerifier : IEventVerifier, IVerificationModeProvider
     {
         private readonly IReadOnlyDictionary<string, Ed25519PublicKeyParameters> _keys;
         private readonly VerificationMode _mode;
@@ -227,6 +227,8 @@ public static class Ed25519Signing
             _mode = mode;
             _onWarn = onWarn;
         }
+
+        public VerificationMode Mode => _mode;
 
         public void Check(FluxEvent evento)
         {

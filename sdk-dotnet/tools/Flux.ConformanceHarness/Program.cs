@@ -21,7 +21,7 @@ internal static class Program
     /// Lo que el arnés responde. <c>Bytes</c> y <c>Code</c> son excluyentes; <c>Detail</c>
     /// es informativo y el runner no lo compara.
     /// </summary>
-    private sealed record Resultado(bool Ok, string? Bytes = null, string? Code = null, string? Detail = null, string? Subject = null, string? Id = null);
+    private sealed record Resultado(bool Ok, string? Bytes = null, string? Code = null, string? Detail = null, string? Subject = null, string? Id = null, int? EffectiveMs = null);
 
     private static int Main()
     {
@@ -168,6 +168,61 @@ internal static class Program
                     Texto(d, "dlqtime")!))));
             }
 
+            // ─── Petición/respuesta (capacidad `rpc`) ─────────────────────────────────────────
+            case "rpc-request":
+                return Ok(RpcProtocol.Encode(RpcProtocol.BuildRequest(new RpcProtocol.RequestInput
+                {
+                    Operation = Texto(entrada, "operation")!,
+                    TenantId = Texto(entrada, "tenantId")!,
+                    AggregateId = Texto(entrada, "aggregateId"),
+                    Id = Texto(entrada, "id")!,
+                    Source = Texto(entrada, "source")!,
+                    Time = Texto(entrada, "time")!,
+                    CorrelationId = Texto(entrada, "correlationid")!,
+                    CausationId = Texto(entrada, "causationid"),
+                    ProducerVersion = Texto(entrada, "producerversion")!,
+                    Classification = Clasificacion(Texto(entrada, "classification")) ?? (DataClassification)(-1),
+                    Data = entrada.GetProperty("data"),
+                    TraceParent = Texto(entrada, "traceparent"),
+                    TraceState = Texto(entrada, "tracestate"),
+                })));
+
+            case "rpc-reply":
+                return Ok(RpcProtocol.Encode(RpcProtocol.BuildReply(new RpcProtocol.ReplyInput
+                {
+                    Request = Referencia(entrada.GetProperty("request")),
+                    Id = Texto(entrada, "id")!,
+                    Source = Texto(entrada, "source")!,
+                    Time = Texto(entrada, "time")!,
+                    ProducerVersion = Texto(entrada, "producerversion")!,
+                    Classification = Clasificacion(Texto(entrada, "classification")) ?? (DataClassification)(-1),
+                    Data = entrada.GetProperty("data"),
+                    TraceParent = Texto(entrada, "traceparent"),
+                })));
+
+            case "rpc-error":
+                return Ok(RpcProtocol.Encode(RpcProtocol.BuildError(new RpcProtocol.ErrorInput
+                {
+                    Request = Referencia(entrada.GetProperty("request")),
+                    Id = Texto(entrada, "id")!,
+                    Source = Texto(entrada, "source")!,
+                    Time = Texto(entrada, "time")!,
+                    ProducerVersion = Texto(entrada, "producerversion")!,
+                    Error = entrada.GetProperty("error"),
+                    TraceParent = Texto(entrada, "traceparent"),
+                })));
+
+            // El subject de NATS (`{ ok, subject }`) o el código estable del rechazo (INVALID_RPC_CALL o RESERVED_DOMAIN).
+            case "rpc-operation":
+                return new Resultado(true, Subject: RpcProtocol.Subject(Texto(entrada, "operation")!));
+
+            // Los milisegundos efectivos, o INVALID_RPC_CALL. `timeoutMs` ausente es 5000; `null` NO es «ausente»: es inválido.
+            case "rpc-timeout":
+            {
+                JsonElement? timeout = entrada.TryGetProperty("timeoutMs", out var t) ? t : null;
+                return new Resultado(true, EffectiveMs: RpcProtocol.ResolveTimeout(timeout));
+            }
+
             default:
                 return new Resultado(false, Code: "UNSUPPORTED_OP", Detail: op);
         }
@@ -230,6 +285,16 @@ internal static class Program
             TraceParent = Texto(e, "traceparent"),
             TraceState = Texto(e, "tracestate"),
         };
+
+    /// <summary>Lo que la respuesta hereda de la petición. El arnés lo da plano; el SDK lo saca del sobre recibido.</summary>
+    private static RpcProtocol.RequestRef Referencia(JsonElement r) =>
+        new(
+            Texto(r, "operation")!,
+            Texto(r, "id")!,
+            Texto(r, "correlationid")!,
+            Texto(r, "tenantid")!,
+            Texto(r, "subject"),
+            Texto(r, "partitionkey"));
 
     private static DataClassification? Clasificacion(string? texto) =>
         texto switch
@@ -324,6 +389,11 @@ internal static class Program
             if (resultado.Id is not null)
             {
                 writer.WriteString("id", resultado.Id);
+            }
+
+            if (resultado.EffectiveMs is { } ms)
+            {
+                writer.WriteNumber("effectiveMs", ms);
             }
 
             if (resultado.Code is not null)

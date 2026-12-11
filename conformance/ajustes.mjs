@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Runner de los AJUSTES: ejecuta `ajustesVectors` (conformance/harness/vectors.json) contra los arneses de los SDKs de
- * `ajustesSdks` —hoy Node y Rust— y comprueba que dan lo DECIDIDO y lo mismo.
+ * `ajustesSdks` —hoy Node, Rust y .NET— y comprueba que dan lo DECIDIDO y lo mismo.
  *
  *   node conformance/ajustes.mjs
  *   node conformance/ajustes.mjs --only node,rust
