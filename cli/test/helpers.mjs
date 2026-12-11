@@ -153,6 +153,30 @@ export function fluxVivo(url, args) {
 
 // ─── Streams de estado, como los crearía `flux provision` ────────────────────────────────────────
 
+/**
+ * `streams.add` que tolera UNA carrera medida de nats-server 2.14.5 (Apéndice A, A-250).
+ *
+ * Al borrar un stream el servidor CONTESTA y, después, en otra goroutine, intenta quitar
+ * `<store>/$G/streams` y `<store>/$G` si han quedado vacíos (`stream.go`, `stop`: «no op if not empty»).
+ * Un stream creado justo después de borrar el ÚLTIMO —`vaciaBroker` y a recrear, lo que hace cada
+ * `beforeEach`— puede perder esos directorios entre el `stat` y el `mkdir` de su `MkdirAll`, y
+ * falla con el código 10049 («error creating store for stream»). El motivo de verdad
+ * (`mkdir …/streams: no such file or directory`) solo sale en el log del servidor.
+ *
+ * La creación fallida no deja nada hecho, así que repetirla es seguro. Se repite SOLO ese código y
+ * unas pocas veces: un fallo de almacenamiento de verdad (disco lleno, permisos) sigue siendo error.
+ */
+export async function creaStream(jsm, cfg, { intentos = 6 } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return await jsm.streams.add(cfg);
+    } catch (e) {
+      if (e?.code !== 10049 || i >= intentos) throw e;
+      await dormir(5 * i);
+    }
+  }
+}
+
 /** `STATE_<DOM>` con la configuración de 10-state.md §2.1; `cambios` la estropea a propósito. */
 export async function creaStreamEstado(jsm, dom, cambios = {}) {
   const nombre = dom.replace(/-/g, "_").toUpperCase();
@@ -162,20 +186,20 @@ export async function creaStreamEstado(jsm, dom, cambios = {}) {
     duplicate_window: nanos(120_000), num_replicas: 1, ...cambios,
   };
   for (const k of Object.keys(cfg)) if (cfg[k] === undefined) delete cfg[k];
-  return jsm.streams.add(cfg);
+  return creaStream(jsm, cfg);
 }
 
 /** `DLQ_<DOM>` (90 días) y `EVT_<DOM>` (30 días), con los subjects que se pidan. */
 export async function creaDlq(jsm, dom, subjects = [`dlq.${dom}.>`, `dlq.state.${dom}.>`]) {
   const nombre = dom.replace(/-/g, "_").toUpperCase();
-  return jsm.streams.add({
+  return creaStream(jsm, {
     name: `DLQ_${nombre}`, subjects, storage: "file", retention: "limits", discard: "old",
     max_age: nanos(90 * 86_400_000), num_replicas: 1,
   });
 }
 export async function creaEvt(jsm, dom) {
   const nombre = dom.replace(/-/g, "_").toUpperCase();
-  return jsm.streams.add({
+  return creaStream(jsm, {
     name: `EVT_${nombre}`, subjects: [`${dom}.>`], storage: "file", retention: "limits", discard: "old",
     max_age: nanos(30 * 86_400_000), duplicate_window: nanos(120_000), num_replicas: 1,
   });

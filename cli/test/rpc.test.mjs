@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "@nats-io/transport-node";
 
-import { arrancaBroker, conecta, creaDlq, creaEvt, creaStreamEstado, detectarBroker, dormir, flux, REQUIRE, vaciaBroker } from "./helpers.mjs";
+import { arrancaBroker, conecta, creaDlq, creaEvt, creaStream, creaStreamEstado, detectarBroker, dormir, flux, REQUIRE, vaciaBroker } from "./helpers.mjs";
 import { sirve } from "./rpc-helpers.mjs";
 import { auditarStreamsRpc } from "../src/doctor-rpc.mjs";
 import { solapan } from "../src/rpc-model.mjs";
@@ -74,7 +74,7 @@ conBroker("flux doctor: ningún stream captura una operación (11-request-reply.
     await creaEvt(ctx.conn.jsm, dom);
     await creaDlq(ctx.conn.jsm, dom, [`dlq.${dom}.>`]);
   };
-  const crea = (name, subjects, noAck = false) => ctx.conn.jsm.streams.add({ name, subjects, storage: "file", ...(noAck && { no_ack: true }) });
+  const crea = (name, subjects, noAck = false) => creaStream(ctx.conn.jsm, { name, subjects, storage: "file", ...(noAck && { no_ack: true }) });
 
   test("una account SIN streams: sale 0, y lo dice (no hay nada que capture una operación)", async () => {
     const h = await flux(ctx.url, ["doctor"]);
@@ -368,7 +368,7 @@ conBroker("flux call: una petición a mano, con el sobre de un SDK y los código
   });
 
   test("EL ACUSE DE UN STREAM (A-18, A-67): RPC_INVALID_REPLY, PERMANENT, con el stream y la pista de `flux doctor`", async () => {
-    await ctx.conn.jsm.streams.add({ name: "TRAMPA", subjects: ["rpc.>"], storage: "file" });
+    await creaStream(ctx.conn.jsm, { name: "TRAMPA", subjects: ["rpc.>"], storage: "file" });
     const h = await llama([DESCUENTO, ...BASE, "--data", PETICION, "--json"]);
     assert.equal(h.code, 1);
     const j = json(h);
@@ -384,7 +384,7 @@ conBroker("flux call: una petición a mano, con el sobre de un SDK y los código
   });
 
   test("un stream `no_ack` que captura la operación: RPC_TIMEOUT, y el mensaje NOMBRA el stream (STREAM.NAMES) en vez de dejar adivinar", async () => {
-    await ctx.conn.jsm.streams.add({ name: "AUDITORIA", subjects: ["rpc.>"], storage: "file", no_ack: true });
+    await creaStream(ctx.conn.jsm, { name: "AUDITORIA", subjects: ["rpc.>"], storage: "file", no_ack: true });
     const h = await llama([DESCUENTO, ...BASE, "--data", PETICION, "--timeout", "300", "--json"]);
     const j = json(h);
     assert.equal(j.error.code, "RPC_TIMEOUT", "no hay `no responders`: el stream cuenta como interés");

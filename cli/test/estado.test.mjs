@@ -14,7 +14,7 @@ import { test, describe, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  arrancaBroker, conecta, creaDlq, creaDurable, creaEvt, creaStreamEstado, detectarBroker, drena, escribeEstado,
+  arrancaBroker, conecta, creaDlq, creaDurable, creaEvt, creaStream, creaStreamEstado, detectarBroker, drena, escribeEstado,
   flux, fluxVivo, publicaCrudo, publicaDlq, REQUIRE, sembrar, sobreEstado, vaciaBroker,
 } from "./helpers.mjs";
 
@@ -656,8 +656,8 @@ conBroker("flux doctor audita el estado", (ctx) => {
   test("sin estado: sigue verde con lo conforme y rojo con el ack_wait de 1s", async () => {
     const jsm = ctx.conn.jsm;
     const S = 1e9;
-    await jsm.streams.add({ name: "EVT_CITEST", subjects: ["citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 30 * 86400 * S, duplicate_window: 120 * S });
-    await jsm.streams.add({ name: "DLQ_CITEST", subjects: ["dlq.citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 90 * 86400 * S });
+    await creaStream(jsm, { name: "EVT_CITEST", subjects: ["citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 30 * 86400 * S, duplicate_window: 120 * S });
+    await creaStream(jsm, { name: "DLQ_CITEST", subjects: ["dlq.citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 90 * 86400 * S });
     await jsm.consumers.add("EVT_CITEST", {
       durable_name: "ok-api__citest_p_v1_creado", filter_subject: "citest.p.v1.creado", ack_policy: "explicit", ack_wait: 30 * S,
       max_deliver: 6, backoff: [30 * S, 60 * S, 300 * S, 900 * S, 1800 * S], max_ack_pending: 256,
@@ -681,12 +681,22 @@ conBroker("flux tail entiende el estado y no filtra PII", (ctx) => {
     await creaEvt(ctx.conn.jsm, "secreto");
   });
 
-  /** Arranca un tail, espera a que esté listo, ejecuta `escribe` y espera a ver `espera`. */
+  /**
+   * Arranca un tail, espera a que esté listo, ejecuta `escribe` y espera a ver `espera`.
+   *
+   * `escribe` recibe `ver(regex)`: espera a que el tail IMPRIMA eso antes de seguir escribiendo.
+   * Hace falta cuando se escribe dos veces la MISMA clave y se quiere ver las dos: el stream de
+   * estado guarda UN mensaje por subject (`max_msgs_per_subject: 1`, 10-state.md §2.1), así que la
+   * segunda escritura borra la primera si el tail aún no la ha leído. Sin esa espera, la prueba
+   * depende de que el proceso de la CLI sea más rápido que dos escrituras (Apéndice A, A-251):
+   * con la máquina cargada el tail se pierde la primera revisión.
+   */
   async function conTail(args, escribe, espera) {
     const t = fluxVivo(ctx.url, ["tail", ...args]);
+    const ver = async (re) => assert.ok(await t.hasta((o) => re.test(sinColor(o.out))), `no apareció ${re}:\n${t.salida.out}\n${t.salida.err}`);
     try {
       assert.ok(await t.hasta((o) => /Ctrl\+C para salir/.test(o.err)), `el tail no arrancó:\n${t.salida.err}`);
-      await escribe();
+      await escribe(ver);
       assert.ok(await t.hasta((o) => espera.test(o.out)), `no apareció ${espera}:\n${t.salida.out}\n${t.salida.err}`);
       return t.salida.out;
     } finally {
@@ -695,8 +705,10 @@ conBroker("flux tail entiende el estado y no filtra PII", (ctx) => {
   }
 
   test("`tail state.<dom>.>` muestra tenant, clave, revisión, versión y LÁPIDA, y OCULTA el confidential", async () => {
-    const out = sinColor(await conTail(["state.clientes.>"], async () => {
+    const out = sinColor(await conTail(["state.clientes.>"], async (ver) => {
       await escribeEstado(ctx.conn, { contrato: C, tenant: "acme", clave: "cli-1", version: 1 });
+      // la lápida de acme/cli-1 (rev 3) sustituye a esta entrada en el stream: hay que verla ANTES
+      await ver(/acme\/cli-1 rev 1 · v1/);
       await escribeEstado(ctx.conn, { contrato: C, tenant: "globex", clave: "cli-1", version: 4 });
       await escribeEstado(ctx.conn, { tipo: "delete", contrato: C, tenant: "acme", clave: "cli-1", version: 2 });
     }, /LÁPIDA/));
