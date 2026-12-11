@@ -26,7 +26,8 @@
         "basis-company/nats": "Solo para Flux\\Transport\\BasisNatsTransport: eventos con un broker SIN ACLs de inbox. No puede cumplir la configuración segura (medido: A-220 a A-227) y no es el camino para `security`, `state` ni `rpc`. El transporte por defecto (SocketTransport) no la necesita.",
         "open-telemetry/api": "Si está presente, el SDK rellena `traceparent` desde el span activo.",
         "ext-mbstring": "No es necesario, pero mejora los mensajes de error con texto multibyte.",
-        "ext-openssl": "Necesaria para TLS con el transporte por defecto (Flux\\Nats\\Connection): CA propia, verificación de host y mTLS (06-security.md §2). Sin ella solo se puede hablar con un broker sin TLS."
+        "ext-openssl": "Necesaria para TLS con el transporte por defecto (Flux\\Nats\\Connection): CA propia, verificación de host y mTLS (06-security.md §2). Sin ella solo se puede hablar con un broker sin TLS.",
+        "ext-pcntl": "Solo para el apagado ordenado de un WORKER (`pcntl_signal(SIGTERM, …)` levanta la bandera que mira `run(shouldStop: …)`). No la necesita ninguna llamada del SDK: publicar, firmar, `request` y el `get`/`put` de estado sirven en un script web. `watch` y `respond` piden un worker de larga vida (README: «El modelo de ejecución de PHP»)."
     },
     "autoload": {
         "psr-4": {

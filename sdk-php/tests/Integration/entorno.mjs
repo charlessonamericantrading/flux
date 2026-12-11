@@ -12,7 +12,8 @@
  *   --dev                concede además `CONSUMER.CREATE` de cada durable propio (`gen-acl.mjs --dev`)
  *   --sin-aprovisionar   no ejecuta `flux provision`: ningún stream ni durable existe (el caso de `NOT_PROVISIONED`)
  *   --variante …         un usuario extra `alias` con los permisos del servicio MENOS los que empiezan por cada `quita` (publicación) o,
- *                        con el tercer campo, las suscripciones que empiezan por `suscripcion`. «Quitar un permiso se nota»
+ *                        con el tercer campo, las suscripciones que empiezan por `suscripcion`; el literal `allow_responses` en `quita` le
+ *                        quita al dueño el permiso de RESPONDER. «Quitar un permiso se nota»
  *   --sin-tls            un listener sin TLS (los casos de `CONNECTION_REJECTED` con TLS exigido sin TLS en el broker)
  *   --altname-malo       otro listener con TLS cuyo certificado NO cubre 127.0.0.1 (la CA es la correcta: lo que falla es el HOST)
  *   --mtls               otro listener que EXIGE certificado de cliente, y el certificado y la clave de un cliente válido
@@ -90,17 +91,21 @@ try {
   for (const v of variantes) {
     const base = prod.find((s) => s.name === v.servicio);
     if (!base) throw new Error(`variante de un servicio que el manifiesto no declara: ${v.servicio}`);
-    const publish = base.publish.filter((p) => !v.quita.some((q) => p.startsWith(q)));
+    // `allow_responses` en la lista de lo que se quita: el dueño pierde el permiso de RESPONDER (no es un subject: es la concesión temporal de NATS).
+    const sinAllow = v.quita.includes("allow_responses");
+    const quita = v.quita.filter((q) => q !== "allow_responses");
+    const publish = base.publish.filter((p) => !quita.some((q) => p.startsWith(q)));
     let subscribe = base.subscribe.filter((p) => !v.suscripcion.some((q) => p.startsWith(q)));
+    if (sinAllow && !base.allowResponses) throw new Error(`la variante ${v.alias} quita allow_responses a ${v.servicio}, que no lo tiene`);
     // Un permiso que se quita y no existe haría una variante que no cambia nada: pasaría las mismas pruebas que el servicio entero.
-    if (publish.length === base.publish.length && subscribe.length === base.subscribe.length) {
+    if (!sinAllow && publish.length === base.publish.length && subscribe.length === base.subscribe.length) {
       throw new Error(`la variante ${v.alias} no quita nada de ${v.servicio}: ${v.quita.join(",")}${v.suscripcion.join(",")} no coincide con ningún permiso`);
     }
     // `allow: []` NO deniega nada (A-25): una suscripción que se quedara vacía se sustituye por un subject que nadie usa.
     if (subscribe.length === 0) subscribe = ["_INBOX.variante-sin-concesion.>"];
     const k = nuevaClave();
     clavesVariantes[v.alias] = k;
-    extra += usuarioConf(k.pub, publish, subscribe, base.allowResponses);
+    extra += usuarioConf(k.pub, publish, subscribe, sinAllow ? null : base.allowResponses);
   }
   const acl = conUsuarios(g.salida, extra);
 

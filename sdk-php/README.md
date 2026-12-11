@@ -35,7 +35,7 @@ composer require flux/sdk        # requiere PHP >= 8.2
 > | `signing` | ✅ |
 > | `security` | ✅ con el transporte por defecto (`SocketTransport`). **No** con `BasisNatsTransport` (ver [Seguridad](#seguridad-permisos-inbox-tls-y-credenciales)) |
 > | `state` | ✅ con el transporte por defecto: `put`/`delete`/`get` en cualquier script, `watch` en un worker (ver [Estado replicado](#estado-replicado-state)) |
-> | `rpc` | ⏳ ídem |
+> | `rpc` | ✅ con el transporte por defecto: `request` en cualquier script, `respond` en un worker (ver [Petición/respuesta](#peticiónrespuesta-rpc)) |
 >
 > `BasisNatsTransport` (sobre `basis-company/nats`) sigue verificado contra un broker **abierto**
 > (`tests/Integration/BasisNatsTransportIntegrationTest.php`): hace eventos, **no** la configuración segura.
@@ -61,14 +61,18 @@ tiene arreglo dentro del SDK.
 llamada síncrona que termina antes de que responda tu controlador. No hay bucle de eventos
 que mantener vivo, no hay nada que "arrancar". Un `FluxBus` por petición funciona.
 
-**El consumidor necesita un proceso CLI de larga vida.** No es un handler web, no es una
-tarea de cron de un minuto, y no puede vivir dentro de FPM. Concretamente:
+**El consumidor necesita un proceso CLI de larga vida** —también el `watch` de estado y el `respond` de
+petición/respuesta—. No es un handler web, no es una tarea de cron de un minuto, y no puede vivir dentro de FPM. **En
+hosting compartido, sin worker, el camino es el gateway** (`gateway/`, [12-edge.md](../specification/12-edge.md)): lo que sí sirve en un script PHP
+corriente es publicar, firmar, `request` y el `get`/`put` de estado. Concretamente:
 
 | | Node / Python / Go | PHP |
 |---|---|---|
 | Consumir | `await bus.subscribe(...)` y el runtime hace el resto | `subscribe()` **registra**; `run()` conduce el bucle y bloquea |
 | Handler concurrente | Sí, el bucle de eventos multiplexa | No. Un mensaje cada vez, en serie |
 | Work-in-progress automático | El SDK lo emite cada `ack_wait / 2` desde un temporizador | **No es posible.** Ver abajo |
+| Estado: `watch` | El runtime entrega en segundo plano | `watch()` **registra**; lo conduce `run()` en el worker. `put`/`delete`/`get` sirven en un script |
+| Petición/respuesta: `respond` | El runtime atiende en segundo plano | `respond()` **registra**; lo atiende `run()`, **un handler a la vez**. `request` sirve en un script |
 
 ```php
 // worker.php — se lanza con `php worker.php`, bajo supervisord/systemd/k8s
@@ -565,6 +569,70 @@ Lo que hace por ti, y **se ejecuta contra un `nats-server` real con los permisos
 
 **Qué NO hace** (y por qué es honesto): con `BasisNatsTransport` o `InMemoryTransport` el estado **falla de forma explícita** —no hay `DIRECT.GET` por
 subject ni la publicación condicional—: no se degrada en silencio.
+
+---
+
+## Petición/respuesta (`rpc`)
+
+Una operación llamada y atendida por core NATS, sin stream ([11-request-reply.md](../specification/11-request-reply.md)): sustituye a la llamada HTTP
+entre servicios cuando quien llama necesita la respuesta ahora.
+
+```php
+// quien llama — cualquier script, también una petición web
+$r = $bus->request('clientes.cliente.v1.calcular-descuento', ['clienteId' => 'cli-1', 'totalCents' => 9990, 'moneda' => 'EUR'],
+    timeoutMs: 2000, aggregateId: 'cli-1');                        // → ['descuentoCents' => 500, 'moneda' => 'EUR']
+
+// quien responde — un worker
+$bus->respond('clientes.cliente.v1.calcular-descuento', function (array $peticion, RpcContext $ctx): array {
+    // $ctx->id es la clave de deduplicación: una orden puede llegar dos veces (§4.5)
+    return ['descuentoCents' => 500, 'moneda' => $peticion['moneda']];   // lanzar PermanentError / RetryableError responde un error
+});
+$bus->run();
+```
+
+### Qué sirve en un script corriente y qué pide un worker
+
+| | Dónde sirve |
+|---|---|
+| `request` | **Cualquier script**, también una petición web: una llamada síncrona. Sin nadie escuchando, falla en milisegundos con `RPC_UNAVAILABLE` |
+| `respond` | **Un worker** (proceso CLI de larga vida, Swoole/RoadRunner). PHP no tiene bucle de eventos que atienda en segundo plano: `respond()` REGISTRA la operación (se suscribe al subject exacto y comprueba que el broker lo permite) y la atiende `run()`. Un script web que llame a `respond()` no atiende nada |
+| En **hosting compartido**, sin worker | El camino es el **gateway** (`gateway/`, [12-edge.md](../specification/12-edge.md)): aloja a ese servicio como un servicio flux más. `publish`, la firma, `request` y el `get` de estado sí sirven tal cual |
+
+### El límite de concurrencia y la parada ordenada, en el modelo síncrono
+
+- **Un handler a la vez.** El bucle de `run()` es serie, así que el límite de concurrencia (§5.6 «DEBERÍA limitar») es **1**. Lo que llega mientras un
+  handler trabaja **espera en la cola local de la suscripción** (hasta 65 536 mensajes; lo que no cabe se descarta y se dice en el log, porque core NATS
+  no tiene acuse). Para más paralelismo, **más procesos**: el grupo de cola es el servicio y NATS reparte entre ellos —medido: dos instancias se reparten
+  100 peticiones y cada una la atiende exactamente una vez—.
+- **Parada ordenada** (§5.5): `pcntl_signal(SIGTERM, fn () => $parar = true)` + `$bus->run(shouldStop: fn () => $parar)`. `run()` mira la bandera **entre dos
+  peticiones**: la que está en curso se termina (el SIGTERM no la interrumpe), y como mucho tarda `idleTimeoutMs` en notarla si está ocioso. Después
+  `$bus->close()` hace lo que manda la spec: **dejar de escuchar** cada operación con un drenaje (`UNSUB` + PING/PONG: las peticiones nuevas dan
+  `no responders` al instante), **atender lo que ya había llegado** a la cola local (con un tope de 25 s) y **cerrar**. Cerrar la conexión de golpe pierde
+  lo que se atiende (A-62).
+- **La diferencia con Node, dicha:** en Node, `stop()` deja de escuchar *mientras* hay handlers en vuelo; en PHP no se puede dejar de escuchar «en medio» de un
+  handler (un manejador de señal que escribiera en el socket mientras el handler escribe estropearía el protocolo). Una petición que llega con la señal
+  ya dada, pero con un handler aún en curso, **no se pierde**: espera en la cola y se atiende en el cierre. Y bajo carga y con red real la parada
+  ordenada no basta (A-91): hay que **sacar la instancia del reparto antes de pararla**.
+- `Responder::stop()` hace lo mismo para UNA operación, con la conexión viva.
+
+### Lo que garantiza, ejecutado contra un `nats-server` real con los permisos de `gen-acl.mjs`
+
+- **Dos instancias reparten; al parar ambas, `RPC_UNAVAILABLE` en menos de 100 ms** (§12.9). Una instancia que se va deja todo a la otra.
+- **Una suscripción al subject EXACTO** de cada operación, con el nombre del servicio como grupo de cola: una operación que el servicio no atiende da
+  `no responders` aunque su permiso sea `rpc.<dominio>.>` (A-64).
+- **Quien llama valida lo que llega** (las cinco comprobaciones de §4.3, incluida la excepción estrecha del error de una petición ilegible): todo lo que
+  no es la respuesta a ESTA petición es `RPC_INVALID_REPLY`, y si el cuerpo parece el acuse de un stream, el mensaje apunta a `flux doctor` (§8).
+- **Una petición denegada falla en milisegundos con `PERMISSION_DENIED`** nombrando el subject exacto, no con un `RPC_TIMEOUT` que se reintentaría
+  51 minutos; **un dueño sin permiso de suscripción falla al arrancar** (`respond()` lanza); un dueño sin `allow_responses` no puede contestar y **lo dice
+  en su log una vez**.
+- **Los seis códigos** de 04-errors.md §7, `RESERVED_DOMAIN` en `request` y `respond`, el tamaño comprobado **antes** de publicar (una respuesta que no cabe se
+  contesta como `RPC_MESSAGE_TOO_LARGE`, no como un timeout), `retries` con el MISMO `id` y los mismos bytes (nunca ante un error permanente), la firma
+  `require` a los dos lados con la ventana simétrica de 300 s (`STALE_REQUEST`), L3 contra el índice `rpc` del bundle y las métricas sin tenant, clave ni servicio.
+- Un error **desconocido** del handler responde `permanent` `UNKNOWN` con un mensaje genérico: su texto —que puede llevar la fila entera de una base de datos— va
+  al log del que responde, con el `id` de la petición.
+
+**Qué NO hace:** con `BasisNatsTransport` o `InMemoryTransport`, `request` y `respond` fallan de forma explícita (no hay el buzón único ni el aviso de
+denegaciones por la conexión): no se degradan en silencio.
 
 ---
 

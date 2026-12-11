@@ -385,7 +385,8 @@ final class StateSemanticsIntegrationTest extends TestCase
         }
         // Todos conectan y esperan; cuando el último está listo, arrancan A LA VEZ.
         foreach ($procs as [, $pipes]) {
-            self::assertSame("ready\n", fgets($pipes[1]), 'un escritor no llegó a conectar');
+            $line = fgets($pipes[1]);
+            self::assertSame("ready\n", $line, 'un escritor no llegó a conectar: ' . json_encode($line) . ' ' . (string) stream_get_contents($pipes[2]));
         }
         foreach ($procs as [, $pipes]) {
             fwrite($pipes[0], "go\n");

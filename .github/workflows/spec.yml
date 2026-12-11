@@ -528,8 +528,9 @@ jobs:
           # se SALTAN y el CI daría verde sin haberlos ejecutado nunca. Un test que se
           # salta en silencio es peor que uno que no existe: aparenta cobertura.
           # `openssl` es el TLS del cliente de NATS propio (`Flux\Nats\Connection`), y `mbstring`, el
-          # `maxLength` en puntos de código.
-          extensions: json, sockets, sodium, openssl, mbstring
+          # `maxLength` en puntos de código. `pcntl` es de los WORKERS de las pruebas de petición/respuesta (un
+          # SIGTERM levanta la bandera de parada de `run()`), no del SDK: sin él se saltarían y `--fail-on-skipped` falla.
+          extensions: json, sockets, sodium, openssl, mbstring, pcntl
           coverage: none
       - run: composer validate --no-check-lock
       - run: composer install --no-interaction --prefer-dist

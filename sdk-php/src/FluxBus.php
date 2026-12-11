@@ -58,6 +58,12 @@ final class FluxBus
      */
     public readonly State\StateClient $state;
 
+    /**
+     * Petición/respuesta (`request`, `respond`) — specification/11-request-reply.md. Solo con el transporte por defecto (`SocketTransport`).
+     * Los atajos `$bus->request(...)` y `$bus->respond(...)` llaman aquí.
+     */
+    public readonly Rpc\RpcClient $rpc;
+
     /** @var list<Subscription> */
     private array $subscriptions = [];
 
@@ -99,6 +105,16 @@ final class FluxBus
 
         $this->state = new State\StateClient(
             $transport instanceof Transport\StateTransport ? $transport : null,
+            $options,
+            $this->source,
+            $this->metrics,
+            $this->classifier,
+            $this->validator,
+            $this->signer,
+            $this->verifier,
+        );
+        $this->rpc = new Rpc\RpcClient(
+            $transport instanceof Transport\SocketTransport ? $transport : null,
             $options,
             $this->source,
             $this->metrics,
@@ -311,6 +327,46 @@ final class FluxBus
             . "/{$p->domain}/{$p->aggregate}/{$p->event}/{$p->major}.0.0.json";
     }
 
+    // ─── petición/respuesta ───────────────────────────────────────────────────
+
+    /**
+     * Llama a una operación de otro servicio y devuelve el `data` de su respuesta (11-request-reply.md §4). Una llamada síncrona puntual: sirve en
+     * cualquier script PHP, también en una petición web. Sin nadie escuchando, falla en milisegundos con `RPC_UNAVAILABLE`.
+     *
+     * @param array<string,mixed>|\stdClass $data Un objeto JSON.
+     * @param mixed $timeoutMs Un entero entre 1 y 25 000 (5 000 si es `null`); otra cosa es `INVALID_RPC_CALL`.
+     * @param mixed $retries Reintentos ante `RPC_UNAVAILABLE` y `RPC_TIMEOUT`, con el MISMO `id` (0 por defecto).
+     *
+     * @return array<string,mixed>
+     *
+     * @see Rpc\RpcClient::request()
+     */
+    public function request(
+        string $operation,
+        array|\stdClass $data,
+        mixed $timeoutMs = null,
+        ?string $tenantId = null,
+        ?string $aggregateId = null,
+        ?string $classification = null,
+        mixed $retries = 0,
+    ): array {
+        return $this->rpc->request($operation, $data, $timeoutMs, $tenantId, $aggregateId, $classification, $retries);
+    }
+
+    /**
+     * Atiende una operación (11-request-reply.md §5): una suscripción al subject EXACTO con el servicio como grupo de cola. Solo REGISTRA: la atiende
+     * `run()`, en un worker de larga vida —un script web que llame a `respond()` no atenderá nada—. Un dueño sin permiso de suscripción falla aquí
+     * con `PERMISSION_DENIED`.
+     *
+     * @param callable(array<string,mixed>,Rpc\RpcContext):array<string,mixed> $handler
+     *
+     * @see Rpc\RpcClient::respond()
+     */
+    public function respond(string $operation, callable $handler, ?string $classification = null): Rpc\Responder
+    {
+        return $this->rpc->respond($operation, $handler, $classification);
+    }
+
     // ─── subscribe ────────────────────────────────────────────────────────────
 
     /**
@@ -521,7 +577,8 @@ final class FluxBus
                 static fn (Subscription $s): bool => $s->active,
             ));
             $watching = $this->state->hasActiveWatches();
-            if ($active === [] && !$watching) {
+            $serving = $this->rpc->hasActiveResponders();
+            if ($active === [] && !$watching && !$serving) {
                 return $processed;
             }
 
@@ -530,7 +587,7 @@ final class FluxBus
             // Con varias fuentes (suscripciones y `watch` de estado) cada una espera una rodaja corta, no el `idleTimeoutMs` entero: el
             // bucle es SERIE —no hay hilos ni bucle de eventos—, y una fuente que espera cinco segundos a un mensaje que no llega dejaría
             // sin atender a las demás y haría lenta la parada ordenada. Con una sola, el `idleTimeoutMs` completo, como siempre.
-            $sources = count($active) + ($watching ? 1 : 0);
+            $sources = count($active) + ($watching ? 1 : 0) + ($serving ? 1 : 0);
             $sliceMs = $sources > 1 ? min($idleTimeoutMs, self::SLICE_MS) : $idleTimeoutMs;
 
             foreach ($active as $subscription) {
@@ -585,6 +642,15 @@ final class FluxBus
                 if ($fromState > 0) {
                     $gotSomething = true;
                     $processed += $fromState;
+                }
+            }
+
+            if ($serving) {
+                // Una petición a la vez (el límite de concurrencia es 1): la señal de parada se mira entre dos.
+                $fromRpc = $this->rpc->poll($sliceMs);
+                if ($fromRpc > 0) {
+                    $gotSomething = true;
+                    $processed += $fromRpc;
                 }
             }
 
@@ -695,7 +761,7 @@ final class FluxBus
             // `term()` SOLO si quedó constancia: un term sin registro en la DLQ borraría la
             // única prueba de que un productor está publicando basura.
             if ($this->sendRawToDlq($subject, $message->payload, $subscription->durable, $poison)) {
-                $this->respond($message, Ack::TERM);
+                $this->acknowledge($message, Ack::TERM);
             }
 
             return;
@@ -704,7 +770,7 @@ final class FluxBus
         // Filtrar ANTES del handler: un evento de otro tenant no es un fallo, no es para
         // nosotros. Se ACKea y se descarta — 09-multitenancy.md §3.2.
         if ($subscription->tenantId !== null && $event->tenantid !== $subscription->tenantId) {
-            $this->respond($message, Ack::ACK);
+            $this->acknowledge($message, Ack::ACK);
             return;
         }
 
@@ -713,7 +779,7 @@ final class FluxBus
             maxAttempts: $maxAttempts,
             subject: $subject,
             sendWorkInProgress: function () use ($message): void {
-                $this->respond($message, Ack::WIP);
+                $this->acknowledge($message, Ack::WIP);
             },
         );
 
@@ -751,7 +817,7 @@ final class FluxBus
                 EventContext::fromEvent($event),
                 fn () => ($subscription->handler)($event, $context),
             );
-            $this->respond($message, Ack::ACK);
+            $this->acknowledge($message, Ack::ACK);
 
             // El aviso de firma GANA sobre el `ok`: el evento se procesó, sí, pero la
             // pregunta que hay que poder responder antes de pasar a `require` es cuántos
@@ -822,7 +888,7 @@ final class FluxBus
             // ⚠️ El delay solo se honra en la PRIMERA reentrega: con `backoff` configurado
             // —y flux lo configura siempre— el servidor manda el array a partir de la
             // segunda y el delay pedido se ignora sin aviso (03-delivery.md §2.2).
-            $this->respond($message, Ack::nakWithDelay($delayMs));
+            $this->acknowledge($message, Ack::nakWithDelay($delayMs));
 
             return;
         }
@@ -904,7 +970,7 @@ final class FluxBus
             $detail,
         ));
 
-        $this->respond($message, Ack::TERM);
+        $this->acknowledge($message, Ack::TERM);
     }
 
     /** Los tres códigos POISON de la firma — 07-signing.md §7. */
@@ -931,7 +997,7 @@ final class FluxBus
         return (float) $backoff[min($attempt - 1, count($backoff) - 1)];
     }
 
-    private function respond(RawMessage $message, string $token): void
+    private function acknowledge(RawMessage $message, string $token): void
     {
         if ($message->replyTo === null) {
             return;
@@ -1073,6 +1139,9 @@ final class FluxBus
      */
     public function close(): void
     {
+        // La parada ordenada de petición/respuesta (§5.5): dejar de escuchar cada operación, atender lo que ya había llegado y SOLO después cerrar.
+        // Cerrar la conexión de golpe pierde lo que se atiende (A-62).
+        $this->rpc->stopAll();
         foreach ($this->subscriptions as $subscription) {
             $subscription->cancel();
         }

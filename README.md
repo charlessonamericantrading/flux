@@ -140,7 +140,7 @@ protocolo a v2.
 | [Java](sdk-java/) | **L3** | 144 | ✅ (Maven en el runner) | `signing` |
 | [.NET](sdk-dotnet/) | **L3** | 189 | ✅ | `signing` |
 | [Rust](sdk-rust/) | L2 | 175 | ✅ (incl. 14 contra NATS real) | `signing` `security` `state` `rpc` |
-| [PHP](sdk-php/) | **L3** | 640 | ✅ incl. 53 de integración contra un NATS real con TLS, nkeys y las ACLs generadas | `signing` `security` `state` |
+| [PHP](sdk-php/) | **L3** | 640 | ✅ incl. 53 de integración contra un NATS real con TLS, nkeys y las ACLs generadas | `signing` `security` `state` `rpc` |
 
 Los cinco primeros se compilan y ejecutan en CI en cada push. La suite de conformidad corre
 aparte, contra un NATS real: **14/14**.
@@ -165,7 +165,7 @@ El **gateway de borde** ([`gateway/`](gateway/), [`12-edge.md`](specification/12
 clientes HTTP como servicios flux normales (`"via": "gateway"` en el manifiesto, con sus propios permisos). Es normativo solo el formato de la
 entrega saliente (`Flux-Signature`, `Idempotency-Key`) y el `id` determinista de un hecho importado ([`01-envelope.md` §2.6.1](specification/01-envelope.md)).
 
-Hoy solo Node y Rust declaran `security`, `state` y `rpc`: los otros cinco salen **N/A** en las operaciones de estado y de
+Hoy solo Node, Rust y PHP declaran `security`, `state` y `rpc`: los otros cuatro salen **N/A** en las operaciones de estado y de
 petición/respuesta del arnés cruzado (`node conformance/cross-sdk.mjs`), y uno que **declara** una capacidad y no tiene la
 operación en su arnés **falla**. Un SDK no anuncia una capacidad hasta que la ha ejecutado contra un broker real.
 

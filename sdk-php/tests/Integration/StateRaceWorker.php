@@ -15,14 +15,20 @@ use Flux\FluxBus;
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 $a = json_decode($argv[1] ?? '', true, 512, JSON_THROW_ON_ERROR);
-$bus = FluxBus::connect(new ConnectOptions(
-    service: $a['service'],
-    environment: 'test',
-    version: '1.0.0',
-    schemaBaseUrl: 'https://schemas.internal',
-    servers: $a['servers'],
-    pendingPollMs: 0,
-));
+try {
+    $bus = FluxBus::connect(new ConnectOptions(
+        service: $a['service'],
+        environment: 'test',
+        version: '1.0.0',
+        schemaBaseUrl: 'https://schemas.internal',
+        servers: $a['servers'],
+        pendingPollMs: 0,
+        waitForBrokerMs: 15_000,
+    ));
+} catch (\Throwable $e) {
+    fwrite(STDOUT, 'failed ' . get_class($e) . ': ' . $e->getMessage() . "\n");
+    exit(0);
+}
 $res = ['ok' => 0, 'stale' => 0, 'conflict' => 0, 'other' => 0, 'errors' => []];
 // Una salida en falso: todos los escritores conectan primero y arrancan A LA VEZ, cuando el padre escribe una línea. Sin esto el primero acaba
 // antes de que el último haya conectado y no hay carrera.
