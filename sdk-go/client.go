@@ -449,11 +449,22 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 		// flux_connection_state: 1 conectado, 0 desconectado, 2 reconectando
 		// — 08-observability.md §2.1. Sin estos callbacks el gauge valdría 1 hasta
 		// Close() y no diría nada, que es peor que no publicarlo.
-		nats.DisconnectErrHandler(func(*nats.Conn, error) {
+		nats.DisconnectErrHandler(func(c *nats.Conn, err error) {
+			if c.IsClosed() {
+				return // es Close
+			}
 			// Con MaxReconnects(-1) una caída SIEMPRE es "reconectando".
 			metrics.ConnectionState(StateReconnecting)
+			if opts.Logger != nil {
+				opts.Logger.Warn(fmt.Sprintf("[flux] se perdió la conexión con el broker (%v): reconectando", err))
+			}
 		}),
-		nats.ReconnectHandler(func(*nats.Conn) { metrics.ConnectionState(StateConnected) }),
+		nats.ReconnectHandler(func(c *nats.Conn) {
+			metrics.ConnectionState(StateConnected)
+			if opts.Logger != nil {
+				opts.Logger.Warn("[flux] conexión con el broker recuperada")
+			}
+		}),
 		nats.ClosedHandler(func(*nats.Conn) { metrics.ConnectionState(StateDisconnected) }),
 	}
 	natsOpts = append(natsOpts, authOpts...)
@@ -526,15 +537,14 @@ func (b *Bus) Connected() bool {
 	return b.nc != nil && b.nc.Status() == nats.CONNECTED
 }
 
-// Close detiene a quien responde, detiene las suscripciones y drena la conexión.
+// Close para de forma ordenada (03-delivery.md §2.5, 11-request-reply.md §5.5): deja de pedir y de escuchar peticiones,
+// espera a los handlers en curso y a su `ack` —25 s como mucho—, devuelve con `nak` lo pedido sin empezar, incluido lo
+// que aún viaja, y cierra. Termina también con el broker caído.
 //
-// Primero los `Respond`: dejar de escuchar, esperar a lo que está en vuelo y SOLO entonces cerrar. Un
-// `nc.Drain()` de la conexión con un handler en vuelo pierde su respuesta: la publicación devuelve
-// `connection closed` y quien llamó solo ve un timeout (medido con nats.go: 3 de 3 respuestas perdidas;
-// con `Drain` por suscripción, 3 de 3 llegaron — A-83).
+// Las respuestas de `Respond` se esperan antes de cerrar la conexión: un `nc.Drain()` de la conexión entera con un
+// handler en vuelo pierde su respuesta (3 de 3, A-83).
 func (b *Bus) Close() error {
 	b.closeOnce.Do(func() { close(b.closing) })
-	b.rpc.stopAll(context.Background())
 
 	b.mu.Lock()
 	subs := make([]*Subscription, 0, len(b.subscriptions))
@@ -543,22 +553,41 @@ func (b *Bus) Close() error {
 	}
 	b.mu.Unlock()
 
-	// Primero dejan de pedir todos, y después se espera a los handlers con un tope común — 03-delivery.md §2.5.
+	// Primero dejan de pedir todos, y después se espera a los handlers con un tope común.
 	for _, s := range subs {
 		s.Unsubscribe()
 	}
 	watches := b.state.stopAll()
 	deadline, cancel := b.shutdownDeadline()
 	defer cancel()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() {
+		select {
+		case <-deadline:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	b.rpc.stopAll(ctx)
 	for _, s := range subs {
 		s.pull.wait(deadline)
 	}
 	for _, p := range watches {
 		p.wait(deadline)
 	}
+
+	// Lo pendiente de salir —acks y nak— llega al broker antes de cerrar. Sin conexión no hay a quién esperar, y
+	// Close deja además de reconectar.
+	var err error
+	if b.connected() {
+		if err = b.nc.FlushTimeout(2 * time.Second); err != nil {
+			err = fmt.Errorf("flux: al cerrar no se pudo confirmar que salieran los últimos ack: %w", err)
+		}
+	}
+	b.nc.Close()
 	b.metrics.ConnectionState(StateDisconnected)
-	// Drain y no Close: los acks pendientes no se pierden en silencio.
-	return b.nc.Drain()
+	return err
 }
 
 func (b *Bus) forget(s *Subscription) {

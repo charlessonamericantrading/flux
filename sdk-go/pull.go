@@ -77,13 +77,14 @@ type puller struct {
 	// verify comprueba el durable al reabrir: uno recreado con otro filtro entregaría lo que no se pidió, sin error.
 	verify func(jetstream.ConsumerConfig) error
 
-	sub     *nats.Subscription
-	inbox   string
-	drained chan struct{}
-	wake    chan struct{}
-	stopped chan struct{}
-	exited  chan struct{}
-	once    sync.Once
+	sub       *nats.Subscription
+	inbox     string
+	drained   chan struct{}
+	wake      chan struct{}
+	stopped   chan struct{}
+	exited    chan struct{}
+	once      sync.Once
+	drainOnce sync.Once
 
 	mu       sync.Mutex
 	held     []pulled
@@ -126,7 +127,8 @@ func (b *Bus) startPuller(stream, durable, what string, dispatch func(<-chan str
 		return nil, err
 	}
 	_ = sub.SetPendingLimits(-1, -1)
-	sub.SetClosedHandler(func(string) { close(p.drained) })
+	// La librería lo llama también al cerrar la conexión.
+	sub.SetClosedHandler(func(string) { p.markDrained() })
 	p.sub = sub
 	p.request()
 	go p.keepAlive()
@@ -324,6 +326,8 @@ func (p *puller) reopen(cause string) bool {
 	}
 }
 
+func (p *puller) markDrained() { p.drainOnce.Do(func() { close(p.drained) }) }
+
 // stop deja de pedir y devuelve lo que tenía sin empezar, incluido lo que aún viaja. NO espera al handler en curso:
 // para eso está wait.
 func (p *puller) stop() {
@@ -331,7 +335,7 @@ func (p *puller) stop() {
 		// La baja ANTES de los `nak`: al revés, el broker nos devolvería a nosotros lo que soltamos (A-274). La suscripción
 		// sigue recibiendo lo que ya viajaba, hasta el PONG.
 		if err := p.sub.Drain(); err != nil {
-			close(p.drained)
+			p.markDrained()
 		}
 		p.mu.Lock()
 		p.stopping = true

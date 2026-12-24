@@ -678,3 +678,162 @@ func TestE_UnNoDelBrokerEsUnFalloNormal(t *testing.T) {
 		t.Fatalf("err = %v en %v", err, time.Since(start))
 	}
 }
+
+// ─── F. Parar y estado de la conexión ────────────────────────────────────────
+
+func TestF_CloseEsperaAlHandlerYASuAck(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	bus, _ := conecta(t, b.URL, "facturacion-api", nil)
+	var empezados, terminados atomic.Int32
+	suscribe(t, bus, func(ctx context.Context, _ Event, _ Delivery) error {
+		empezados.Add(1)
+		time.Sleep(time.Second)
+		// Publicar desde el handler sigue funcionando mientras se cierra.
+		_, err := bus.Publish(ctx, "facturacion.factura.v1.emitida", map[string]any{"facturaId": "f-1"})
+		if err == nil {
+			terminados.Add(1)
+		}
+		return err
+	})
+	publica(t, bus, 3)
+	esperaHasta(t, 10*time.Second, "empieza", func() bool { return empezados.Load() == 1 })
+	if err := bus.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if terminados.Load() != 1 || empezados.Load() != 1 {
+		t.Fatalf("empezados %d, terminados %d al volver de Close", empezados.Load(), terminados.Load())
+	}
+	if i := info(t, js, "EVT_PEDIDOS", durablePedidos); i.NumAckPending+int(i.NumPending) != 2 {
+		t.Errorf("num_ack_pending %d, num_pending %d: el primero debía quedar confirmado", i.NumAckPending, i.NumPending)
+	}
+}
+
+// Lo que el broker ya envió y aún viaja también se devuelve: otra copia lo recibe ya, no dentro de 30 s (A-274).
+func TestF_CloseDevuelveLoQueAunViaja(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	px := newProxy(t, b, 400*time.Millisecond)
+	bus, _ := conecta(t, px.URL, "facturacion-api", nil)
+	var primera, segunda atomic.Int32
+	suscribe(t, bus, cuenta(&primera))
+	publica(t, bus, 1) // ya se sabe lo que tarda el handler: el siguiente lote es de 100
+	esperaHasta(t, 10*time.Second, "el primero", func() bool { return primera.Load() == 1 })
+	time.Sleep(time.Second)
+	for i := 0; i < 10; i++ {
+		orig, err := Serialize(eventoDePrueba(t, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.Publish(context.Background(), subjPedido, orig); err != nil {
+			t.Fatal(err)
+		}
+	}
+	esperaHasta(t, 5*time.Second, "enviados", func() bool { return info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending == 10 })
+	if primera.Load() != 1 {
+		t.Fatal("la prueba no dejó nada en camino")
+	}
+	if err := bus.Close(); err != nil {
+		t.Fatal(err)
+	}
+	otra, _ := conecta(t, b.URL, "facturacion-api", nil)
+	suscribe(t, otra, cuenta(&segunda))
+	esperaHasta(t, 5*time.Second, "la otra copia los recibe", func() bool { return primera.Load()-1+segunda.Load() == 10 })
+}
+
+func eventoDePrueba(t *testing.T, i int) Event {
+	t.Helper()
+	id := fmt.Sprintf("01924f91-5d0b-7c1a-8e22-9a4b3c2d1e%02d", i)
+	e, err := BuildEvent(BuildEventInput{Subject: subjPedido, Data: pedido(i), ID: id, Source: "/test/pedidos-api",
+		ProducerVersion: "1.0.0", DataSchema: "https://schemas.internal/pedidos/pedido/creado/1.0.0.json", TenantID: "acme",
+		CorrelationID: id, DataClassification: ClassificationInternal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestF_ElEstadoDeLaConexionEsElDeAhora(t *testing.T) {
+	b := jsBroker(t)
+	m := NewInMemoryMetrics()
+	bus, log := conecta(t, b.URL, "facturacion-api", func(o *ConnectOptions) { o.Metrics = m })
+	var n atomic.Int32
+	suscribe(t, bus, cuenta(&n))
+	estado := func(v int, conectado bool) {
+		t.Helper()
+		esperaHasta(t, 10*time.Second, fmt.Sprintf("flux_connection_state %d", v), func() bool {
+			return bus.Connected() == conectado && strings.Contains(m.Render(), fmt.Sprintf("flux_connection_state %d\n", v))
+		})
+	}
+	estado(1, true)
+	b.Stop()
+	estado(2, false)
+	esperaHasta(t, 5*time.Second, "el log de la caída", func() bool { return log.Contains("se perdió la conexión") })
+	b.Start()
+	estado(1, true)
+	esperaHasta(t, 5*time.Second, "el log de la vuelta", func() bool { return log.Contains("recuperada") })
+	publica(t, bus, 1) // el consumo sigue tras el reinicio
+	esperaHasta(t, 20*time.Second, "consume tras la vuelta", func() bool { return n.Load() == 1 })
+
+	// Y Close termina con el broker caído.
+	b.Stop()
+	estado(2, false)
+	start := time.Now()
+	if err := bus.Close(); err != nil {
+		t.Errorf("Close con el broker caído: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("Close tardó %v", d)
+	}
+	time.Sleep(200 * time.Millisecond)
+	estado(0, false)
+}
+
+func TestF_CerrarDesdeElHandlerNoSeEsperaASiMismo(t *testing.T) {
+	b := jsBroker(t)
+	bus, _ := conecta(t, b.URL, "facturacion-api", nil)
+	done := make(chan time.Duration, 1)
+	suscribe(t, bus, func(context.Context, Event, Delivery) error {
+		start := time.Now()
+		_ = bus.Close()
+		done <- time.Since(start)
+		return nil
+	})
+	publica(t, bus, 1)
+	select {
+	case d := <-done:
+		if d > 5*time.Second {
+			t.Errorf("Close desde el handler tardó %v", d)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Close desde el handler no vuelve")
+	}
+}
+
+func TestF_CloseDevuelveLoPedidoSinEmpezar(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	bus, _ := conecta(t, b.URL, "facturacion-api", nil)
+	var primera, segunda atomic.Int32
+	suscribe(t, bus, func(context.Context, Event, Delivery) error {
+		if primera.Add(1) == 2 {
+			time.Sleep(time.Second)
+		}
+		return nil
+	})
+	publica(t, bus, 1) // el siguiente lote es de 100
+	esperaHasta(t, 10*time.Second, "el primero", func() bool { return primera.Load() == 1 })
+	publica(t, bus, 10)
+	esperaHasta(t, 5*time.Second, "el segundo en marcha", func() bool {
+		return primera.Load() == 2 && info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending == 10
+	})
+	if err := bus.Close(); err != nil {
+		t.Fatal(err)
+	}
+	otra, _ := conecta(t, b.URL, "facturacion-api", nil)
+	suscribe(t, otra, cuenta(&segunda))
+	esperaHasta(t, 5*time.Second, "los 9 sin empezar", func() bool { return segunda.Load() == 9 })
+	if primera.Load() != 2 {
+		t.Errorf("la copia que se cerraba empezó %d", primera.Load())
+	}
+}
