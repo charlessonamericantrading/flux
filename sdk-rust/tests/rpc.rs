@@ -139,15 +139,26 @@ fn temp_dir(prefijo: &str) -> PathBuf {
     dir
 }
 
+/// ¿Contesta un `nats-server` en `port`? Se exige su saludo: que la conexión se abra no prueba que sea él.
+/// El sondeo de otra prueba puede seguir escuchando ahí un instante (lo hereda el proceso que está
+/// lanzando) y entonces el primer cliente recibía «connection refused».
+fn saluda(port: u16) -> bool {
+    use std::io::Read;
+    let plazo = Duration::from_millis(500);
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), plazo)
+    else {
+        return false;
+    };
+    let mut saludo = [0u8; 5];
+    c.set_read_timeout(Some(plazo)).is_ok()
+        && c.read_exact(&mut saludo).is_ok()
+        && &saludo == b"INFO "
+}
+
 fn espera_puerto(child: &mut Child, port: u16, dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if std::net::TcpStream::connect_timeout(
-            &([127, 0, 0, 1], port).into(),
-            Duration::from_millis(200),
-        )
-        .is_ok()
-        {
+        if saluda(port) {
             return;
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -2360,23 +2371,24 @@ async fn metricas_las_tres_series_con_sus_outcomes_y_sin_etiquetas_prohibidas() 
             texto.contains("# TYPE flux_rpc_duration_seconds histogram"),
             "{texto}"
         );
-        // Nunca el tenant, el id, el correlationid ni quién llama como etiqueta.
-        for prohibida in [
-            "tenant",
-            "acme",
-            "correlation",
-            "caller",
-            "llama\"",
-            "crm\"",
-            "01924",
-        ] {
-            assert!(
-                !texto
-                    .lines()
-                    .filter(|l| l.contains("flux_rpc_"))
-                    .any(|l| l.contains(prohibida)),
-                "etiqueta prohibida `{prohibida}`:\n{texto}"
-            );
+        // Nunca el tenant, el id, el correlationid ni quién llama: cada serie lleva SOLO sus etiquetas. Se
+        // miran las etiquetas y no el texto: buscar «01924», el principio de un `id`, saltaba con una
+        // duración de 0.000192477 s.
+        for linea in texto.lines().filter(|l| l.starts_with("flux_rpc_")) {
+            let (_, resto) = linea.split_once('{').expect(linea);
+            let (etiquetas, _) = resto.split_once('}').expect(linea);
+            for etiqueta in etiquetas.split(',') {
+                let (nombre, valor) = etiqueta.split_once('=').expect(linea);
+                let valor = valor.trim_matches('"');
+                let permitida = match nombre {
+                    "operation" => [DESCUENTO, OBTENER].contains(&valor),
+                    "outcome" => valor.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                    "role" => ["client", "server"].contains(&valor),
+                    "le" => valor.parse::<f64>().is_ok(),
+                    _ => false,
+                };
+                assert!(permitida, "etiqueta prohibida `{etiqueta}`:\n{texto}");
+            }
         }
     }
     assert!(
