@@ -122,7 +122,8 @@ final class Connection
         // Un contexto PROPIO de esta conexión. Sin él PHP usa el contexto POR DEFECTO, global al proceso: `stream_context_set_option` sobre
         // el socket escribiría ahí, y la `cafile` o el certificado de una conexión se heredarían en las siguientes (medido: tras una conexión
         // con `tls.caFile`, otra con `tls: []` verificaba contra esa CA y conectaba).
-        $context = stream_context_create();
+        // Sin Nagle: un pull son varias escrituras pequeñas, y esperar el ACK retardado de cada una cuesta ~40 ms.
+        $context = stream_context_create(['socket' => ['tcp_nodelay' => true]]);
         $sock = @stream_socket_client(
             "tcp://{$host}:{$port}",
             $errno,
