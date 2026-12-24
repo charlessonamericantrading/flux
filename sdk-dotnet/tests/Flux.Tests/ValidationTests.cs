@@ -400,4 +400,52 @@ public class ValidationTests
 
         Assert.Null(options.Validation);
     }
+
+    // ─── modo lector (05-compatibility.md §2) ────────────────────────────────
+
+    private static Dictionary<string, object> ConCambios(params (string Campo, object? Valor)[] cambios)
+    {
+        var d = new Dictionary<string, object>
+        {
+            ["pedidoId"] = "ped-123",
+            ["clienteId"] = "cli-987",
+            ["aggregateVersion"] = 1,
+            ["totalCents"] = 9990,
+            ["moneda"] = "EUR",
+            ["lineas"] = new[] { new { sku = "ABC-1", cantidad = 2, precioUnitarioCents = 4995 } },
+        };
+        foreach (var (campo, valor) in cambios)
+        {
+            if (valor is null)
+            {
+                d.Remove(campo);
+            }
+            else
+            {
+                d[campo] = valor;
+            }
+        }
+
+        return d;
+    }
+
+    [Fact]
+    public void AlLeerUnMinorDesconocidoAdmiteCamposNuevosYValoresDeEnumExtensible()
+    {
+        var v = Validador(ValidationMode.Strict);
+        var nuevo = Evento(ConCambios(("campoNuevo", "x"), ("canal", "kiosco")), Uri.Replace("1.0.0", "1.7.0"));
+        v.CheckRead(nuevo, Subject);
+
+        // Al escribir, el esquema exacto.
+        Assert.Throws<SchemaNotFoundException>(() => v.Check(nuevo, Subject));
+
+        // Lo demás se exige igual; y la versión que sí está se valida tal cual.
+        Assert.Throws<SchemaValidationException>(() => v.CheckRead(Evento(ConCambios(("moneda", null)), Uri.Replace("1.0.0", "1.7.0")), Subject));
+        Assert.Throws<SchemaValidationException>(() => v.CheckRead(Evento(ConCambios(("totalCents", "9990")), Uri.Replace("1.0.0", "1.7.0")), Subject));
+        Assert.Throws<SchemaValidationException>(() => v.CheckRead(Evento(ConCambios(("campoNuevo", "x"))), Subject));
+
+        // Otro mayor u otro contrato no se adivina.
+        Assert.Throws<SchemaNotFoundException>(() => v.CheckRead(Evento(Valido(), Uri.Replace("1.0.0", "2.0.0")), Subject));
+    }
+
 }

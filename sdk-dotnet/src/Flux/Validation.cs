@@ -50,6 +50,13 @@ public enum ValidationMode
 /// </remarks>
 public interface IEventValidator
 {
+    /// <summary>
+    /// Lo mismo al <b>leer</b> (un evento, un estado o la respuesta de una petición): un MINOR que no está en el bundle se valida
+    /// con el más alto del mismo contrato y mayor en modo lector — 05-compatibility.md §2. Quien implementa la interfaz a mano y no
+    /// lo redefine valida como al escribir.
+    /// </summary>
+    void CheckRead(FluxEvent evento, string subject) => Check(evento, subject);
+
     /// <summary>Comprueba el payload según el modo configurado.</summary>
     /// <param name="evento">El evento ya construido (al publicar) o ya parseado (al consumir).</param>
     /// <param name="subject">Subject del evento, para el mensaje de error.</param>

@@ -90,6 +90,9 @@ internal sealed class JsonSchemaEventValidator : IEventValidator
     private readonly IFluxLogger? _logger;
     private readonly Dictionary<string, JsonSchema> _compiled = new(StringComparer.Ordinal);
 
+    /// <summary>Contrato y mayor → su versión más alta del bundle, en modo lector.</summary>
+    private readonly Dictionary<string, (JsonSchema Schema, int Minor, int Patch)> _readers = new(StringComparer.Ordinal);
+
     internal JsonSchemaEventValidator(ValidationMode mode, SchemaBundle bundle, IFluxLogger? logger)
     {
         _mode = mode;
@@ -112,8 +115,18 @@ internal sealed class JsonSchemaEventValidator : IEventValidator
             Dialect = Dialect.Draft202012,
         };
 
+        // Otro registro: el esquema de lectura conserva su `$id`, y un registro no admite dos con el mismo.
+        var readOptions = new BuildOptions { SchemaRegistry = new SchemaRegistry(), Dialect = Dialect.Draft202012 };
+
         foreach (var (uri, text) in bundle.Schemas)
         {
+            var lector = JsonSchema.FromText(ReaderSchema.Derive(text), readOptions);
+            if (ReaderSchema.Family(uri) is { } f &&
+                (!_readers.TryGetValue(f.Name, out var alta) || (f.Minor, f.Patch).CompareTo((alta.Minor, alta.Patch)) > 0))
+            {
+                _readers[f.Name] = (lector, f.Minor, f.Patch);
+            }
+
             // FromText registra el esquema por su `$id` en el registro de buildOptions, así
             // que un `$ref` entre esquemas del bundle se resuelve DENTRO del bundle.
             _compiled[uri] = JsonSchema.FromText(text, buildOptions);
@@ -121,11 +134,22 @@ internal sealed class JsonSchemaEventValidator : IEventValidator
     }
 
     /// <inheritdoc />
-    public void Check(FluxEvent evento, string subject)
+    public void Check(FluxEvent evento, string subject) => Evaluate(evento, subject, reading: false);
+
+    /// <inheritdoc />
+    public void CheckRead(FluxEvent evento, string subject) => Evaluate(evento, subject, reading: true);
+
+    private void Evaluate(FluxEvent evento, string subject, bool reading)
     {
         ArgumentNullException.ThrowIfNull(evento);
 
-        if (!_compiled.TryGetValue(evento.DataSchema, out var schema))
+        if (!_compiled.TryGetValue(evento.DataSchema, out var schema) &&
+            reading && ReaderSchema.Family(evento.DataSchema) is { } familia && _readers.TryGetValue(familia.Name, out var lector))
+        {
+            schema = lector.Schema;
+        }
+
+        if (schema is null)
         {
             Fail(new SchemaNotFoundException(subject, evento.DataSchema));
             return;

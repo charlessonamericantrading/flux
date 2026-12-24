@@ -98,6 +98,15 @@ public interface IRpcResponder : IAsyncDisposable
 /// <summary>El cliente de petición/respuesta de un <see cref="FluxBus"/>: <c>bus.Rpc</c>.</summary>
 public sealed class RpcClient
 {
+    private static bool EsDeLaFamilia(string dataschema, string esperado)
+    {
+        static string? Contrato(string uri) =>
+            System.Text.RegularExpressions.Regex.Match(uri, @"^(.+/[0-9]+)\.[0-9]+\.[0-9]+\.json$") is { Success: true } m
+                ? m.Groups[1].Value
+                : null;
+        return Contrato(dataschema) is { } c && c == Contrato(esperado);
+    }
+
     private static readonly TimeSpan RetryPause = TimeSpan.FromMilliseconds(25);
 
     private readonly FluxBus _bus;
@@ -350,7 +359,9 @@ public sealed class RpcClient
         // 5. Una respuesta: con L3, `data` contra el esquema de la respuesta; se devuelve el `data`.
         try
         {
-            o.Validation?.Validator?.Check(evento with { DataSchema = p.ReplyUri }, p.Operation);
+            // La versión que dice la respuesta si es de esta operación: un MINOR que no se conoce se lee en modo lector.
+            var leido = EsDeLaFamilia(evento.DataSchema, p.ReplyUri) ? evento : evento with { DataSchema = p.ReplyUri };
+            o.Validation?.Validator?.CheckRead(leido, p.Operation);
         }
         catch (SchemaValidationException)
         {

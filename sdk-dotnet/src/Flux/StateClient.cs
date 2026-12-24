@@ -1324,7 +1324,7 @@ public sealed class StateClient
         // 5. Si hay L3 al consumir: `data` contra su esquema.
         if (_bus.Options.Validation is { OnConsume: true, Validator: { } validador })
         {
-            validador.Check(evento, subject);
+            validador.CheckRead(evento, subject);
         }
 
         return (

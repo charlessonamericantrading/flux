@@ -813,6 +813,35 @@ public class RpcIntegrationTests
         };
 
     [BrokerFact(node: true)]
+    public async Task Quien_llama_lee_la_respuesta_de_un_MINOR_posterior_en_modo_lector()
+    {
+        await using var env = await Entorno.CrearAsync();
+        var texto = File.ReadAllText(Path.Combine(Prereq.RepoRoot, "schemas", "bundle.json"));
+
+        // El dueño ya va por la 1.1.0 (un campo opcional nuevo); quien llama sigue en la 1.0.0.
+        var bundle = System.Text.Json.Nodes.JsonNode.Parse(texto)!;
+        const string Vieja = "https://schemas.internal/rpc/clientes/cliente/obtener/reply/1.0.0.json";
+        var nueva = Vieja.Replace("1.0.0", "1.1.0", StringComparison.Ordinal);
+        var esquema = bundle["schemas"]![Vieja]!.DeepClone();
+        esquema["$id"] = nueva;
+        esquema["properties"]!["campoNuevo"] = System.Text.Json.Nodes.JsonNode.Parse("{\"type\":\"string\"}");
+        bundle["schemas"]![nueva] = esquema;
+        bundle["rpc"]![Obtener]!["reply"] = nueva;
+
+        await using var duenio = await FluxBus.ConnectAsync(env.Opciones("crm-api") with
+        {
+            Validation = new ValidationOptions { Mode = ValidationMode.Strict, Bundle = SchemaBundle.FromJson(bundle.ToJsonString()) }
+                .WithSchemaValidator(),
+        });
+        await duenio.Rpc.RespondAsync(Obtener, (_, _, _) =>
+            Task.FromResult<object?>(new { clienteId = "cli-1", nombre = "n", email = "a@b", campoNuevo = "x" }));
+        await using var cli = await FluxBus.ConnectAsync(ConL3(env, "facturacion-api", ValidationMode.Strict));
+
+        var r = await cli.Rpc.RequestAsync(Obtener, new { clienteId = "cli-1" });
+        Assert.Equal("x", r.GetProperty("campoNuevo").GetString());
+    }
+
+    [BrokerFact(node: true)]
     public async Task Con_L3_estricta_la_peticion_invalida_falla_antes_de_la_red_y_la_del_responder_sin_invocar_al_handler()
     {
         await using var env = await Entorno.CrearAsync();

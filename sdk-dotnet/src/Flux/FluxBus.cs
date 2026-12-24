@@ -1142,7 +1142,7 @@ public sealed class FluxBus : IAsyncDisposable
             // perfectamente y aun así no ser del productor que dice ser.
             if (_options.Validation is { OnConsume: true, Validator: { } consumeValidator })
             {
-                consumeValidator.Check(evento, subject);
+                consumeValidator.CheckRead(evento, subject);
             }
 
             // El contexto del evento entrante se instala aquí. En Go esto obliga a pasar el

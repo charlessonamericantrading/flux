@@ -78,3 +78,41 @@ public partial class CorreccionesTests
         await segundo.Synced.WaitAsync(TimeSpan.FromSeconds(5));
     }
 }
+
+public partial class CorreccionesTests
+{
+    // ─── H: modo lector ──────────────────────────────────────────────────────
+
+    [BrokerFact]
+    public async Task H_UnEventoDeUnMinorPosteriorLlegaAlHandlerEnVezDeIrALaDlq()
+    {
+        await using var broker = await BrokerAsync();
+        var bundle = SchemaBundle.FromFile(Path.Combine(ValidationTests.RepoRoot(), "schemas", "bundle.json"));
+        var validacion = new ValidationOptions { Mode = ValidationMode.Strict, Bundle = bundle, OnConsume = true }.WithSchemaValidator();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker) with { Validation = validacion });
+        var vistos = 0;
+        await using var sub = await bus.SubscribeAsync(Subject, (e, _, _) =>
+        {
+            Interlocked.Increment(ref vistos);
+            return Task.CompletedTask;
+        });
+        await using var productor = await FluxBus.ConnectAsync(Opciones(broker, "pedidos-api"));
+        await using var ops = Abrir(broker);
+        var modelo = await productor.PublishAsync(Subject, new
+        {
+            pedidoId = "ped-123",
+            clienteId = "cli-987",
+            aggregateVersion = 1,
+            totalCents = 9990,
+            moneda = "EUR",
+            lineas = new[] { new { sku = "ABC-1", cantidad = 2, precioUnitarioCents = 4995 } },
+        });
+        var texto = System.Text.Encoding.UTF8.GetString(Envelope.Serialize(modelo))
+            .Replace("/1.0.0.json", "/1.1.0.json", StringComparison.Ordinal)
+            .Replace("\"moneda\":\"EUR\"", "\"moneda\":\"EUR\",\"campoNuevo\":true", StringComparison.Ordinal)
+            .Replace(modelo.Id, Guid.NewGuid().ToString(), StringComparison.Ordinal);
+        Assert.Contains("/1.1.0.json", texto, StringComparison.Ordinal);
+        await ops.Js.PublishAsync(Subject, System.Text.Encoding.UTF8.GetBytes(texto));
+        Assert.True(await EsperarAsync(() => vistos == 2), $"llegaron {vistos}");
+    }
+}
