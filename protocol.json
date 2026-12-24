@@ -61,11 +61,21 @@
         "\\",
         " "
       ],
-      "statePattern": "^STATE_[A-Z0-9_]+$"
+      "statePattern": "^STATE_[A-Z0-9_]+$",
+      "advisories": {
+        "name": "SYS_ADVISORIES",
+        "subjects": [
+          "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"
+        ],
+        "maxAge": "90d",
+        "createdBy": "flux provision",
+        "spec": "specification/02-naming.md §3.4",
+        "$comment": "El aviso de que un mensaje agoto max_deliver es core NATS: sin un stream que lo guarde desaparece, y con el la unica senal de un evento abandonado (A-270)."
+      }
     },
     "durableConsumer": {
-      "format": "<servicio>__<subject con . sustituido por _>",
-      "pattern": "^[a-z0-9-]+__[a-z0-9_]+$",
+      "format": "<servicio>__<subject con . y - sustituidos por _>[__<tenant con - sustituido por _>]",
+      "pattern": "^[a-z0-9-]+__[a-z0-9_]+(__R(0|[1-9][0-9]{0,2}))?$",
       "example": "facturacion-api__pedidos_pedido_v1_creado",
       "forbiddenChars": [
         ".",
@@ -74,7 +84,14 @@
         "/",
         "\\",
         " "
-      ]
+      ],
+      "tenantSuffix": {
+        "when": "la suscripcion filtra por tenant (09-multitenancy.md §3) y no se da un durable explicito",
+        "tenantPattern": "state.tenant.pattern",
+        "tenantMaxLength": 64,
+        "example": "facturacion-api__pedidos_pedido_v1_creado__acme",
+        "$comment": "Un durable compartido REPARTE los mensajes (A-47). Sin el sufijo, dos copias de un servicio, una por tenant, confirman y descartan lo que era de la otra: 24 de 100 eventos perdidos sin error (A-261). El SDK DEBE comprobar ademas que el filter_subject de un durable existente es el subject pedido (A-262)."
+      }
     },
     "dlqSubject": {
       "rule": "prefix",
@@ -149,7 +166,10 @@
           "normalizesTo": "exactly-3-decimals-and-Z-in-UTC",
           "fractionBeyondMillis": "truncated",
           "rejectsLeapSecond": true,
-          "yearRangeUtc": [0, 9999],
+          "yearRangeUtc": [
+            0,
+            9999
+          ],
           "invalidCode": "WRONG_ATTRIBUTE_TYPE",
           "invalidCodeInRpc": "INVALID_RPC_CALL",
           "spec": "specification/01-envelope.md §2.2"
@@ -304,7 +324,11 @@
       "reference": "ecmascript-json-stringify-with-literal-utf8",
       "insignificantWhitespace": false,
       "keyOrder": "as-given-repeated-key-keeps-first-position-and-last-value",
-      "escapedCharacters": ["\"", "\\", "U+0000-U+001F"],
+      "escapedCharacters": [
+        "\"",
+        "\\",
+        "U+0000-U+001F"
+      ],
       "numbers": "untouched",
       "notPortable": [
         "integer-outside-2^53-1",
@@ -336,7 +360,36 @@
     "replayPolicy": "instant",
     "totalTimeToDlqSeconds": 3090,
     "$comment": "maxDeliver 6 = 1 entrega inicial + 5 reintentos, uno por entrada de backoffMs. TRAMPA VERIFICADA contra NATS 2.14.5: el servidor SOBRESCRIBE ack_wait con backoff[0] sin avisar y devuelve una config distinta de la enviada. Por eso backoffMs[0] == ackWaitSeconds == 30s: backoff[0] ES el presupuesto de duracion del handler. Un backoff[0] de 1s daria ack_wait de 1s y reentrega concurrente en cualquier handler que toque una BD. El SDK DEBE verificar la config devuelta por el servidor y fallar si difiere.",
-    "totalTimeToDlqNote": "Limite INFERIOR = sum(backoffMs), cuando el handler falla rapido. El limite superior anade hasta un ackWait (30s) por intento si el handler agota el plazo en vez de fallar: ~54 min."
+    "totalTimeToDlqNote": "Limite INFERIOR = sum(backoffMs), cuando el handler falla rapido. El limite superior anade hasta un ackWait (30s) por intento si el handler agota el plazo en vez de fallar: ~54 min.",
+    "pull": {
+      "maxBatch": 100,
+      "targetBatchMs": 1000,
+      "initialBatch": 1,
+      "wipCovers": "every-message-held-by-the-client",
+      "reopenWhenConsumerMissing": true,
+      "spec": "specification/03-delivery.md §2.3",
+      "$comment": "ack_wait corre desde que el mensaje sale del broker. Pedir 100 y procesar de uno en uno reentregaba lo que esperaba en el cliente: 60 eventos con un handler de 0,8 s dieron 83 ejecuciones (A-264)."
+    },
+    "startFrom": {
+      "values": [
+        "all",
+        "new"
+      ],
+      "default": "all",
+      "declaredIn": "manifest consumes[].from",
+      "spec": "specification/03-delivery.md §2.4",
+      "$comment": "Un durable NUEVO con all recibe toda la historia del stream (hasta 30 dias). Quien actua (correos, cobros) empieza en new."
+    },
+    "shutdown": {
+      "order": [
+        "stop-pulling",
+        "wait-running-handler-and-its-ack",
+        "nak-held-messages",
+        "close-connection"
+      ],
+      "maxWaitMs": 25000,
+      "spec": "specification/03-delivery.md §2.5"
+    }
   },
   "stream": {
     "event": {
@@ -345,14 +398,16 @@
       "maxAge": "30d",
       "replicas": 3,
       "discard": "old",
-      "duplicateWindow": "2m"
+      "duplicateWindow": "2m",
+      "allowMsgTtl": true
     },
     "dlq": {
       "storage": "file",
       "retention": "limits",
       "maxAge": "90d",
       "replicas": 3,
-      "discard": "old"
+      "discard": "old",
+      "allowMsgTtl": true
     },
     "duplicateWindowScope": "publish-only",
     "$comment": "duplicateWindow NO deduplica reentregas de consumo. Solo descarta publicaciones repetidas con el mismo Nats-Msg-Id dentro de la ventana. Nunca sustituye a la idempotencia del consumidor.",
@@ -364,6 +419,35 @@
   "publish": {
     "requiredHeaders": {
       "Nats-Msg-Id": "<id del CloudEvent>"
+    },
+    "maxEventBytes": 1040384,
+    "$commentMaxEventBytes": "1 MiB menos 8 KiB: el sitio de las extensiones dlq*. Un evento de 1 MiB exacto se publicaba y luego no cabia en la DLQ (A-268).",
+    "connectWaitMs": 5000,
+    "lostAckRepeatMaxMs": 60000,
+    "outcomes": {
+      "notConnected": "NOT_CONNECTED",
+      "unknown": "PUBLISH_UNKNOWN",
+      "spec": "specification/03-delivery.md §6",
+      "$comment": "Un publish() que falla NO ha publicado; la unica excepcion es PUBLISH_UNKNOWN. lostAckRepeatMaxMs es la mitad de duplicate_window (A-267)."
+    },
+    "ttlHeader": {
+      "name": "Nats-TTL",
+      "unit": "seconds",
+      "byClassification": {
+        "confidential": 604800,
+        "restricted": 86400
+      },
+      "appliesTo": [
+        "event",
+        "dlq"
+      ],
+      "notAppliedTo": [
+        "state"
+      ],
+      "whenStreamRejectsIt": "NOT_PROVISIONED",
+      "serverErrorCode": 10166,
+      "spec": "specification/06-security.md §5",
+      "$comment": "security.retentionByClassification no lo aplicaba nada: un stream tiene un solo max_age. Sin la cabecera NO se publica (A-260)."
     }
   },
   "errors": {
@@ -458,7 +542,8 @@
         ],
         "messageMustPointTo": [
           "flux provision"
-        ]
+        ],
+        "tenantDurableMessageMustSay": "security.manifest.consumes.tenants"
       },
       "PERMISSION_DENIED": {
         "class": "permanent",
@@ -471,7 +556,8 @@
         ],
         "messageMustPointTo": [
           "specification/06-security.md §3"
-        ]
+        ],
+        "tenantDurableMessageMustSay": "security.manifest.consumes.tenants"
       },
       "CONNECTION_REJECTED": {
         "class": "permanent",
@@ -776,6 +862,33 @@
         ],
         "$comment": "Un solo codigo para tres equivocaciones de quien programa, como INVALID_TLS_OPTIONS para las opciones de TLS: el remedio y quien lo aplica son los mismos, y el mensaje dice cual. Un dominio reservado NO es este codigo: es RESERVED_DOMAIN (04-errors.md §6). No se cuenta en ninguna metrica: es un error de programacion."
       }
+    },
+    "dlqDelivery": {
+      "lastDelivery": "retry-dlq-publish-with-wip-until-success-or-shutdown",
+      "otherDeliveriesMaxMs": 15000,
+      "retryDelayMs": [
+        250,
+        5000
+      ],
+      "msgId": "dlq-<id>-<dlqconsumer>-<stream sequence>",
+      "replayMsgId": "replay-<dlq stream sequence>-<id>",
+      "replayChecksDuplicateAck": true,
+      "oversizeData": [
+        "omitido",
+        "stream",
+        "seq",
+        "bytes"
+      ],
+      "rescue": {
+        "command": "flux dlq rescue",
+        "from": "SYS_ADVISORIES",
+        "dlqreason": "retryable",
+        "dlqerrorCode": "MAX_DELIVERIES",
+        "rescuedAdvisory": "deleted",
+        "stateValueAlreadyReplaced": "nothing-to-rescue"
+      },
+      "spec": "specification/04-errors.md §3.1, §4.1 y §4.2",
+      "$comment": "En la ultima entrega no hay reentrega: si la DLQ falla, el evento desaparece (A-268). Si muere el proceso, solo queda el advisory (A-270)."
     }
   },
   "compatibility": {
@@ -801,7 +914,26 @@
     "sunsetAfterZeroConsumersDays": 30,
     "extensibleEnumMarker": "x-extensible-enum",
     "piiMarker": "x-pii",
-    "deprecationMarker": "x-deprecated-since"
+    "deprecationMarker": "x-deprecated-since",
+    "readerMode": {
+      "when": "dataschema desconocido del mismo contrato y mayor",
+      "schema": "el MINOR mas alto del bundle",
+      "unknownProperties": "accepted",
+      "extensibleEnums": "any-value-of-its-type",
+      "everythingElse": "enforced",
+      "appliesTo": [
+        "consume",
+        "state",
+        "rpc-reply"
+      ],
+      "notAppliedTo": [
+        "publish",
+        "put",
+        "rpc-request"
+      ],
+      "spec": "specification/05-compatibility.md §2",
+      "$comment": "Con los esquemas cerrados, un MINOR compatible mandaba a la DLQ el 100% en quien valida al leer (A-271)."
+    }
   },
   "security": {
     "tlsRequired": true,
@@ -892,7 +1024,7 @@
       "watches": {
         "entry": [
           "<dominio>.<agregado>.v<major>",
-          "{ \"contract\": \"<dominio>.<agregado>.v<major>\", \"tenants\": [\"<tenant>\", ...] }"
+          "{ \"contract\": \"<dominio>.<agregado>.v<major>\", \"tenants\": [\"<tenant>\", ...], \"replicas\": n }"
         ],
         "examples": [
           "clientes.cliente.v1",
@@ -917,7 +1049,12 @@
         "stateInConsumesRejected": true,
         "contractMustExistInBundleStateIndex": true,
         "domainMustHaveOwner": true,
-        "$comment": "Sin `tenants`, el servicio observa TODOS los tenants del contrato: durable sin sufijo, filtro state.<contrato>.*.* y DIRECT.GET ...<contrato>.*.*. Con `tenants`, un durable y un DIRECT.GET POR TENANT (el durable lleva el tenant en el nombre: un durable compartido reparte los mensajes, A-47) y el broker deniega cualquier otro (A-14, A-38). `tenants: []` se rechaza: leerlo como 'ninguno' y aplicarlo como 'todos' seria la trampa de `allow: []` (A-25); un `tenant` en singular tambien, para que una errata no sea 'todos los tenants'. El dueno de un dominio no lo observa (ya lo escribe y lo lee con get). El estado no va en `consumes`: es un subject de un dominio reservado."
+        "$comment": "Sin `tenants`, el servicio observa TODOS los tenants del contrato: durable sin sufijo, filtro state.<contrato>.*.* y DIRECT.GET ...<contrato>.*.*. Con `tenants`, un durable y un DIRECT.GET POR TENANT (el durable lleva el tenant en el nombre: un durable compartido reparte los mensajes, A-47) y el broker deniega cualquier otro (A-14, A-38). `tenants: []` se rechaza: leerlo como 'ninguno' y aplicarlo como 'todos' seria la trampa de `allow: []` (A-25); un `tenant` en singular tambien, para que una errata no sea 'todos los tenants'. El dueno de un dominio no lo observa (ya lo escribe y lo lee con get). El estado no va en `consumes`: es un subject de un dominio reservado.",
+        "replicas": {
+          "min": 1,
+          "max": 1000,
+          "durablePerReplica": true
+        }
       },
       "stateOwnership": {
         "domainHasStateIf": "bundle.state-has-a-contract-of-the-domain",
@@ -941,6 +1078,21 @@
         "extraPermissions": "none",
         "servesRejected": true,
         "$comment": "`\"via\": \"gateway\"` marca un cliente de borde (12-edge.md §3): su conexion NATS vive dentro del gateway, con SU identidad y SUS permisos, que son los de cualquier servicio con lo mismo declarado. El gateway no necesita ninguno especial. Un cliente de borde no puede llevar `serves`: atender una operacion exige una suscripcion viva."
+      },
+      "environmentPattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "consumes": {
+        "entry": [
+          "<subject o patron acabado en >>",
+          "{ \"subject\": \"…\", \"tenants\": [\"<tenant>\", …], \"from\": \"all\" | \"new\" }"
+        ],
+        "tenantPattern": "state.tenant.pattern",
+        "tenantMaxLength": 64,
+        "emptyTenantsListRejected": true,
+        "unknownEntryKeysRejected": true,
+        "durablePerTenant": true,
+        "withTenantsUnsuffixedDurable": "never",
+        "sameSubjectTwiceWithDifferentOptionsRejected": true,
+        "spec": "specification/06-security.md §3.0"
       }
     },
     "provisioning": {
@@ -951,6 +1103,12 @@
       "idempotent": true,
       "neverDeletes": true,
       "neverOverwritesDifferentConfig": true,
+      "onlyChangesToAnExistingResource": [
+        "dlq-subjects-widened-when-the-domain-gains-state",
+        "allow-msg-ttl-enabled"
+      ],
+      "createsAdvisoriesStream": "naming.stream.advisories",
+      "reportsHistoryOfNewDurables": true,
       "notProvisionedErrorCode": "NOT_PROVISIONED",
       "state": {
         "createsStateStreamPerDomainWithState": true,
@@ -963,9 +1121,8 @@
           "dlq.state.<dominio>.>"
         ],
         "widensExistingDlqStream": true,
-        "onlyChangeToAnExistingResource": "dlq-subjects-widened-when-the-domain-gains-state",
         "replicas": "--replicas",
-        "$comment": "flux provision crea STATE_<DOM> con state.stream para cada dominio que TIENE estado (el bundle tiene un contrato suyo), el durable de cada `watches` (uno por tenant si confina) y el durable con el que el dueno lee su DLQ de estado. Un DLQ_<DOM> de la 1.0, que solo captura dlq.<dominio>.>, se AMPLIA con dlq.state.<dominio>.> cuando el dominio gana estado: es lo unico que cambia en un recurso existente, no pierde mensajes (A-44) y cualquier otra diferencia se sigue informando sin tocar. --dry-run lo muestra como `se ampliaria`."
+        "$comment": "flux provision crea STATE_<DOM> con state.stream para cada dominio que TIENE estado (el bundle tiene un contrato suyo), el durable de cada `watches` (uno por tenant si confina) y el durable con el que el dueno lee su DLQ de estado. Un DLQ_<DOM> de la 1.0, que solo captura dlq.<dominio>.>, se AMPLIA con dlq.state.<dominio>.> cuando el dominio gana estado: no pierde mensajes (A-44) y cualquier otra diferencia se sigue informando sin tocar. --dry-run lo muestra como `se ampliaria`."
       }
     },
     "sdk": {
@@ -1259,6 +1416,7 @@
       "signkeyid": {
         "type": "string",
         "format": "<servicio>-<n>",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*-[0-9]+$",
         "signed": true
       },
       "signature": {
@@ -1278,7 +1436,34 @@
     "poisonCodes": {
       "MISSING_SIGNATURE": "falta signature en modo require",
       "INVALID_SIGNATURE": "la firma no verifica",
-      "UNKNOWN_SIGNING_KEY": "signkeyid desconocido"
+      "UNKNOWN_SIGNING_KEY": "signkeyid desconocido",
+      "SIGNING_KEY_MISMATCH": "la firma verifica, pero la clave es de otro servicio que el de source"
+    },
+    "sourceBinding": {
+      "rule": "el <servicio> de signkeyid DEBE ser el <servicio> de source",
+      "checkedAfterSignature": true,
+      "code": "SIGNING_KEY_MISMATCH",
+      "signerRefusesToConnect": true,
+      "environmentCompared": false,
+      "examples": {
+        "accepted": [
+          ["pedidos-api-1", "/produccion/pedidos-api"],
+          ["pedidos-api-12", "/pruebas/pedidos-api"],
+          ["crm-1", "/produccion/crm"]
+        ],
+        "rejected": [
+          ["pedidos-api-1", "/produccion/pagos-api"],
+          ["pedidos-1", "/produccion/pedidos-api"],
+          ["pedidos-api-1", "/produccion/pedidos"],
+          ["pedidos-api", "/produccion/pedidos-api"],
+          ["pedidos-api-1x", "/produccion/pedidos-api"],
+          ["pedidos-api-1", "pedidos-api"],
+          ["pedidos-api-1", "//pedidos-api"],
+          ["pedidos-api-1", "/pagos-api/produccion/pedidos-api"],
+          ["pedidos-api-1", "/produccion/pedidos-api/"]
+        ]
+      },
+      "$comment": "Sin esto, la firma demuestra que el evento lo firmo ALGUIEN del ecosistema, no quien dice ser: un servicio comprometido firma con su clave, valida, un evento con el source de otro (A-276). El entorno no se compara porque la clave no lo lleva: cada entorno tiene sus propias claves."
     },
     "keyRotation": {
       "keyIdMustChange": true,
@@ -1415,7 +1600,8 @@
       "state": "state.metrics",
       "$comment": "Las SIETE de `metrics` son las de todo SDK L2 y las suites de los SDKs cuentan exactamente siete (assertCount(7), expuestas == set(metrics)): las de una capacidad opcional NO van ahi sino en el bloque de su capacidad (state.metrics, rpc.metrics). specification/08-observability.md §2.4 y §2.5.",
       "rpc": "rpc.metrics"
-    }
+    },
+    "connectionStateFollowsConnection": true
   },
   "multitenancy": {
     "spec": "specification/09-multitenancy.md",
@@ -1449,7 +1635,8 @@
     "sdkRequirements": [
       "tenantId a nivel de conexion",
       "filtrar ANTES del handler",
-      "modo strict donde suscribirse sin filtro es error de configuracion"
+      "modo strict donde suscribirse sin filtro es error de configuracion",
+      "con filtro, el durable lleva el tenant (naming.durableConsumer.tenantSuffix)"
     ],
     "$commentStrict": "Un filtro que hay que acordarse de poner es un filtro que alguien olvidara, y el fallo -ver los datos de otro tenant- no produce ningun error: produce un incidente de privacidad que se descubre semanas despues.",
     "signingBinding": "Con la firma activa, tenantid queda ligado criptograficamente a la clave del productor: alterarlo en transito o en reposo invalida la firma. Lo que NO cambia: un productor legitimo comprometido firma lo que quiera. La firma responde quien lo escribio, no si tenia derecho a escribirlo.",
@@ -1720,14 +1907,16 @@
       "withoutTenantAllowedInStrict": false,
       "connectionTenantAlwaysFilters": true,
       "durable": {
-        "format": "<servicio>__state_<dominio>_<agregado>_v<major>[__<tenant>]",
-        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?$",
+        "format": "<servicio>__state_<dominio>_<agregado>_v<major>[__<tenant>][__R<n>]",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
         "tenantSuffix": "__<tenant con - sustituido por _>",
         "example": "tienda-web__state_clientes_cliente_v1__acme",
         "valid": [
           "tienda-web__state_clientes_cliente_v1",
           "tienda-web__state_clientes_cliente_v1__acme",
-          "tienda-web__state_logistica_linea_envio_v2__acme_corp"
+          "tienda-web__state_logistica_linea_envio_v2__acme_corp",
+          "tienda-web__state_clientes_cliente_v1__acme__R0",
+          "tienda-web__state_clientes_cliente_v1__R12"
         ],
         "invalid": [
           "tienda-web__state_clientes_v1",
@@ -1735,8 +1924,12 @@
           "tienda-web.state_clientes_cliente_v1",
           "Tienda__state_clientes_cliente_v1",
           "tienda-web__state_clientes_cliente_v1__",
-          "tienda-web__state_clientes_cliente_v1__acme-corp"
-        ]
+          "tienda-web__state_clientes_cliente_v1__acme-corp",
+          "tienda-web__state_clientes_cliente_v1__R01",
+          "tienda-web__state_clientes_cliente_v1__R0__acme",
+          "tienda-web__state_clientes_cliente_v1__R1000"
+        ],
+        "replicaSuffix": "__R<n>, de 0 a 999, solo si cada copia guarda su propia replica"
       },
       "entry": [
         "key",
@@ -1759,7 +1952,8 @@
         "guaranteesNoLaterEntries": false,
         "severalTenantsInOneCall": "once-when-all-synced",
         "apiTakesOneTenantPerWatch": true,
-        "afterResyncFiresAgain": false
+        "afterResyncFiresAgain": false,
+        "pollsWhenAnotherCopyHoldsPending": true
       },
       "$comment": "Un durable compartido REPARTE los mensajes entre quienes lo usan (A-47): por eso el tenant va en el nombre. Un consumidor que estuvo caido recibe solo el ultimo valor de cada clave (A-35). Un valor reemplazado mientras esta en vuelo NO se reentrega: el nak de la revision 10 y la entrada de la 20 dejan al broker sin la 10 (A-36). El watch no necesita STREAM.INFO.STATE_<DOM>: CONSUMER.INFO distingue 'consumidor no existe' (10014) de 'stream no existe' (10059) (A-48). num_pending de un consumidor last_per_subject es el numero de claves del filtro, lapidas incluidas, y los metadatos `pending` de cada entrega bajan hasta 0 en la ultima (A-35). onSynced: num_pending solo NO basta (no cuenta lo entregado y sin terminar). La entrada lleva tenantId, que no estaba en el plan: un watch sin tenant recibe entradas de todos y la clave sola mezclaria los tenants en la copia local. Un watch vivo durante un `flux state resync` (borrar y recrear su durable): el broker contesta 409 Consumer Deleted al pull pendiente y el SDK DEBE reabrir el consumo (CONSUMER.INFO por nombre, con backoff; sin CONSUMER.CREATE), comprobando la configuracion como al abrir. Medido: nats.js 3.4.0 tarda 43 s en repetir el pull por si solo; async-nats 0.50 da por terminado el flujo (Err y luego None) y un bucle que lo trata como `parar` sale en silencio: un watch muerto con la conexion sana. 10-state.md §5.2.",
       "durableDeletedWhileWatching": {
@@ -1792,6 +1986,12 @@
             "async-nats 0.50": "0.2-0.3 s"
           }
         }
+      },
+      "replica": {
+        "option": "replica",
+        "min": 0,
+        "max": 999,
+        "$comment": "Copias que comparten durable se REPARTEN las claves: 40 claves entre dos copias quedaron 20 y 20 (A-263). Correcto si escriben en una base de datos comun; con la replica en memoria, cada copia necesita la suya."
       }
     },
     "dlq": {
@@ -1826,7 +2026,7 @@
       "unreadableMessageBodyNeverCopied": true,
       "dlqerrorNeverContainsDataValues": true,
       "dropsSignature": true,
-      "msgId": "dlq-<id>-<dlqconsumer>",
+      "msgId": "dlq-<id>-<dlqconsumer>-<stream sequence>",
       "replay": "forbidden",
       "recovery": "flux state resync",
       "readerDurable": {
@@ -1875,10 +2075,10 @@
       "ownerPublish": "^state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
       "ownerDirectGet": "^\\$JS\\.API\\.DIRECT\\.GET\\.STATE_[A-Z0-9_]+\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
       "observerDirectGet": "^\\$JS\\.API\\.DIRECT\\.GET\\.STATE_[A-Z0-9_]+\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
-      "consumerInfo": "^\\$JS\\.API\\.CONSUMER\\.INFO\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?$",
-      "consumerNext": "^\\$JS\\.API\\.CONSUMER\\.MSG\\.NEXT\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?$",
-      "ack": "^\\$JS\\.ACK\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?\\.>$",
-      "consumerCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
+      "consumerInfo": "^\\$JS\\.API\\.CONSUMER\\.INFO\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
+      "consumerNext": "^\\$JS\\.API\\.CONSUMER\\.MSG\\.NEXT\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
+      "ack": "^\\$JS\\.ACK\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?\\.>$",
+      "consumerCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
       "dlqPublish": "^dlq\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}$",
       "dlqReaderCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.DLQ_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__dlq_state_[a-z0-9]+(_[a-z0-9]+)*\\.dlq\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
       "devOnlyPatterns": [
@@ -2131,7 +2331,10 @@
         "validIdAllowsControlCharacters": false,
         "callerExemptedFromCheck4": {
           "only": "error-with-tenantid-system-and-correlationid-equal-to-own-id",
-          "checksStillApplied": ["causationid-is-request-id", "error-data-fits-error-schema"]
+          "checksStillApplied": [
+            "causationid-is-request-id",
+            "error-data-fits-error-schema"
+          ]
         }
       },
       "newRootAttributes": [],
@@ -3177,7 +3380,8 @@
           "STATE_SUBJECT_MISMATCH": "consume",
           "MISSING_SIGNATURE": "signing-not-enabled-in-gateway",
           "INVALID_SIGNATURE": "signing-not-enabled-in-gateway",
-          "UNKNOWN_SIGNING_KEY": "signing-not-enabled-in-gateway"
+          "UNKNOWN_SIGNING_KEY": "signing-not-enabled-in-gateway",
+          "SIGNING_KEY_MISMATCH": "signing-not-enabled-in-gateway"
         },
         "codes": {
           "EDGE_UNAUTHENTICATED": {

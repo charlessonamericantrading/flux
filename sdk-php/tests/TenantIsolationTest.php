@@ -9,6 +9,7 @@ use Flux\Envelope;
 use Flux\FluxBus;
 use Flux\FluxEvent;
 use Flux\Metrics\InMemoryMetrics;
+use Flux\Protocol;
 use Flux\Signing\Keys;
 use Flux\Signing\SigningOptions;
 use Flux\Signing\VerificationMode;
@@ -236,6 +237,81 @@ final class TenantIsolationTest extends TestCase
         $bus->close();
 
         self::assertSame(0.0, $metrics->gauge('flux_connection_state'));
+    }
+
+    // ─── Un durable por tenant — 09-multitenancy.md §3 ────────────────────────
+
+    /** Un durable compartido reparte: cada copia perdía los eventos de la otra (A-261). */
+    public function testUnDurablePorTenantYLaMetricaNoLoLleva(): void
+    {
+        $sufijo = ProtocolFixture::protocol()['naming']['durableConsumer']['tenantSuffix'];
+        $metrics = new InMemoryMetrics();
+        $bus = $this->bus(metrics: $metrics);
+        $acme = $bus->subscribe(self::SUBJECT, static fn () => null);
+        $globex = $bus->subscribe(self::SUBJECT, static fn () => null, tenantId: 'globex-norte');
+
+        $base = 'facturacion-api__pedidos_pedido_v1_creado';
+        self::assertSame($sufijo['example'], $acme->durable);
+        self::assertSame($base . '__globex_norte', $globex->durable);
+        self::assertSame([$acme->durable, $globex->durable], array_keys($this->transport->consumers));
+
+        // Los pendientes de los dos se suman en una sola serie, sin el tenant.
+        $this->transport->pendingByDurable = [$acme->durable => 3, $globex->durable => 4];
+        $bus->run(stopWhenIdle: true);
+        self::assertSame(7.0, $metrics->gauge(
+            'flux_consumer_pending{subject="' . self::SUBJECT . '",consumer="' . $base . '"}'
+        ));
+        self::assertStringNotContainsString('globex', $metrics->render());
+        self::assertSame($metrics, $bus->metrics(), 'metrics() devuelve el sumidero de quien llama');
+
+        // Cancelada una, sus pendientes dejan de sumar: el mensaje de `acme` trae 0.
+        $globex->cancel();
+        $this->transport->deliver(self::SUBJECT, '{}', consumer: $acme->durable);
+        $bus->run(stopWhenIdle: true);
+        self::assertSame(0.0, $metrics->gauge(
+            'flux_consumer_pending{subject="' . self::SUBJECT . '",consumer="' . $base . '"}'
+        ));
+    }
+
+    public function testNotProvisionedDeUnDurableDeTenantDiceComoArreglarlo(): void
+    {
+        $this->transport->consumerError = new \Flux\NotProvisionedException(
+            'consumer', 'facturacion-api__pedidos_pedido_v1_creado__acme', 'EVT_PEDIDOS', 'facturacion-api', '$JS.API.CONSUMER.CREATE.x'
+        );
+        try {
+            $this->bus()->subscribe(self::SUBJECT, static fn () => null);
+            self::fail('no lanzó');
+        } catch (\Flux\NotProvisionedException $e) {
+            self::assertSame('NOT_PROVISIONED', $e->errorCode);
+            self::assertStringContainsString('tenant "acme"', $e->getMessage());
+            self::assertStringContainsString('consumes[].tenants', $e->getMessage());
+        }
+    }
+
+    public function testUnTenantQueNoPuedeIrEnUnNombreSeRechaza(): void
+    {
+        foreach (['Acme', 'a.b', '*', '>', 'a b', "acme\n", str_repeat('x', 65)] as $malo) {
+            try {
+                Protocol::durableNameForTenant('facturacion-api', self::SUBJECT, $malo);
+                self::fail("aceptó {$malo}");
+            } catch (\InvalidArgumentException $e) {
+                self::assertStringContainsString('`durable`', $e->getMessage());
+            }
+        }
+    }
+
+    /** Sin tocar el que ya existe: cambiarle el filtro dejaría muda a su suscripción (A-262). */
+    public function testUnDurableDeOtroSubjectSeRechaza(): void
+    {
+        $bus = $this->bus();
+        $bus->subscribe(self::SUBJECT, static fn () => null, durable: 'mio');
+        try {
+            $bus->subscribe('pedidos.pedido.v1.cancelado', static fn () => null, durable: 'mio');
+            self::fail('aceptó el durable de otro subject');
+        } catch (\Flux\ConsumerConfigMismatchException $e) {
+            self::assertStringContainsString('filter_subject', $e->getMessage());
+        }
+        self::assertSame(self::SUBJECT, $this->transport->consumers['mio']['filter_subject']);
     }
 
     // ─── Firma a través del bus — 07-signing.md ───────────────────────────────

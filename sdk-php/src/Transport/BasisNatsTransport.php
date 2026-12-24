@@ -36,6 +36,9 @@ final class BasisNatsTransport implements NatsTransport
     /** Prefijo de la API de JetStream. Sin dominio: flux v1 no federa multi-cluster. */
     private const API = '$JS.API';
 
+    /** `err_code` de JetStream: el consumidor no existe. */
+    private const CONSUMER_NOT_FOUND = 10014;
+
     /** @var object `Basis\Nats\Client` — sin tipar para no requerir la librería en autoload. */
     private object $client;
 
@@ -96,6 +99,26 @@ final class BasisNatsTransport implements NatsTransport
 
     public function createDurableConsumer(string $stream, string $durable, array $config): array
     {
+        // Se mira ANTES de crear: el CREATE le cambiaría el filtro a un durable de otro
+        // subject, y su suscripción dejaría de recibir sin que nada fallara (A-262). Se
+        // devuelve lo que hay, y quien llama ve que el `filter_subject` no es el suyo.
+        $info = $this->apiRequest(
+            self::API . '.CONSUMER.INFO.' . $stream . '.' . $durable,
+            [],
+            allowError: true,
+        );
+        $codigo = $info['error']['err_code'] ?? null;
+        if (isset($info['error']) && $codigo !== self::CONSUMER_NOT_FOUND) {
+            throw new \RuntimeException("no se pudo consultar el consumidor \"{$durable}\": " . json_encode(
+                $info['error'],
+                JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES,
+            ));
+        }
+        $existente = $info['config'] ?? null;
+        if (is_array($existente) && ($existente['filter_subject'] ?? null) !== ($config['filter_subject'] ?? null)) {
+            return $existente + ['filter_subject' => null];
+        }
+
         $response = $this->apiRequest(
             self::API . '.CONSUMER.DURABLE.CREATE.' . $stream . '.' . $durable,
             ['stream_name' => $stream, 'config' => $config],

@@ -42,17 +42,70 @@ class SigningTest {
             .publicKey(KEY_ID, PAR.publicKeyPem())
             .verify(Signing.VerificationMode.REQUIRE));
 
+    @Nested
+    @DisplayName("la clave es del servicio que figura en `source` — 07-signing.md §5.2")
+    class ClaveDelServicio {
+
+        /** Los ejemplos de protocol.json. La firma es BUENA en todos. */
+        @Test
+        void ejemplosDeProtocolJson() throws Exception {
+            com.fasterxml.jackson.databind.JsonNode ejemplos = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(ValidationTest.repoRoot().resolve("protocol.json").toFile())
+                    .at("/signing/sourceBinding/examples");
+            for (String grupo : List.of("accepted", "rejected")) {
+                String esperado = grupo.equals("accepted") ? null : Signing.CODE_SIGNING_KEY_MISMATCH;
+                assertTrue(ejemplos.get(grupo).size() >= 3);
+                for (com.fasterxml.jackson.databind.JsonNode c : ejemplos.get(grupo)) {
+                    String id = c.get(0).asText();
+                    String source = c.get(1).asText();
+                    FluxEvent firmado = Signing.createSigner(new Signing.SigningOptions()
+                            .privateKeyPem(PAR.privateKeyPem()).keyId(id))
+                            .sign(evento(Map.of("pedidoId", "ped-123"), source));
+                    Signing.SigningOptions claves = new Signing.SigningOptions()
+                            .publicKey(id, PAR.publicKeyPem()).onWarn(m -> { });
+
+                    Signing.Verifier estricto = Signing.createVerifier(claves.verify(Signing.VerificationMode.REQUIRE));
+                    if (esperado == null) {
+                        assertDoesNotThrow(() -> estricto.check(firmado), id + " " + source);
+                    } else {
+                        assertEquals(esperado, assertThrows(FluxErrors.PoisonException.class,
+                                () -> estricto.check(firmado), id + " " + source).code());
+                    }
+                    // En warn se acepta, pero el codigo sale para poder contarlo — §7.1.
+                    assertEquals(esperado, Signing.createVerifier(claves.verify(Signing.VerificationMode.WARN))
+                            .checkCode(firmado), id + " " + source);
+                }
+            }
+        }
+
+        @Test
+        void connectRechazaLaClaveDeOtroServicio() {
+            // Antes de abrir la conexion: no hay ningun broker en ese puerto.
+            Signing.SigningKeyException e = assertThrows(Signing.SigningKeyException.class,
+                    () -> FluxBus.connect(new FluxBus.ConnectOptions()
+                            .servers("nats://127.0.0.1:1").service("pagos-api")
+                            .environment("produccion").version("1.0.0")
+                            .signing(new Signing.SigningOptions()
+                                    .privateKeyPem(PAR.privateKeyPem()).keyId(KEY_ID))));
+            assertTrue(e.getMessage().contains("pagos-api-<n>"), e.getMessage());
+        }
+    }
+
     /** El mismo evento de referencia que usa el SDK de Node en su suite de firma. */
     private static FluxEvent evento() {
         return evento(Map.of("pedidoId", "ped-123"));
     }
 
     private static FluxEvent evento(Object data) {
+        return evento(data, "/produccion/pedidos-api");
+    }
+
+    private static FluxEvent evento(Object data, String source) {
         return new Envelope.BuildEventInput()
                 .subject("pedidos.pedido.v1.creado")
                 .data(data)
                 .id("01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55")
-                .source("/produccion/pedidos-api")
+                .source(source)
                 .time(Instant.ofEpochMilli(1_755_685_539_410L))
                 .producerVersion("3.4.1")
                 .tenantId("acme")
@@ -354,9 +407,9 @@ class SigningTest {
             assertTrue(par.publicKeyPem().startsWith("-----BEGIN PUBLIC KEY-----"));
 
             Signing.Signer s = Signing.createSigner(
-                    new Signing.SigningOptions().privateKeyPem(par.privateKeyPem()).keyId("k-1"));
+                    new Signing.SigningOptions().privateKeyPem(par.privateKeyPem()).keyId("pedidos-api-9"));
             Signing.Verifier v = Signing.createVerifier(new Signing.SigningOptions()
-                    .publicKey("k-1", par.publicKeyPem())
+                    .publicKey("pedidos-api-9", par.publicKeyPem())
                     .verify(Signing.VerificationMode.REQUIRE));
             assertDoesNotThrow(() -> v.check(s.sign(evento())));
         }

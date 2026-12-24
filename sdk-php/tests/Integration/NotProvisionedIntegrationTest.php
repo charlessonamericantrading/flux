@@ -67,7 +67,7 @@ final class NotProvisionedIntegrationTest extends BrokerTestCase
     {
         $this->provisionarStream('EVT_PEDIDOS', 'pedidos.>');
         $this->provisionarStream('DLQ_PEDIDOS', 'dlq.pedidos.>');
-        $bus = $this->bus('inventario-api'); // consume pedidos.pedido.v1.creado, y su ACL no concede CONSUMER.CREATE
+        $bus = $this->bus('inventario-api', ['tenantId' => null]); // consume pedidos.pedido.v1.creado, y su ACL no concede CONSUMER.CREATE
         [$ms, $error] = self::medir(fn () => $bus->subscribe('pedidos.pedido.v1.creado', static function (FluxEvent $e): void {}));
 
         self::assertInstanceOf(NotProvisionedException::class, $error, $error === null ? 'subscribe() devolvió' : get_class($error) . ': ' . $error->getMessage());
@@ -77,6 +77,20 @@ final class NotProvisionedIntegrationTest extends BrokerTestCase
         self::assertSame('$JS.API.CONSUMER.CREATE.EVT_PEDIDOS.inventario-api__pedidos_pedido_v1_creado.pedidos.pedido.v1.creado', $error->deniedSubject);
         self::assertStringContainsString('flux provision', $error->getMessage());
         self::assertLessThan(1_500, $ms);
+    }
+
+    /** El durable de un tenant que el manifiesto no declara: el error dice cuál es y dónde se declara (04-errors.md §5). */
+    public function testElDurableDeUnTenantSinDeclararDiceComoArreglarlo(): void
+    {
+        $this->provisionarStream('EVT_PEDIDOS', 'pedidos.>');
+        $this->provisionarStream('DLQ_PEDIDOS', 'dlq.pedidos.>');
+        $bus = $this->bus('inventario-api'); // conecta con el tenant "acme"
+        [, $error] = self::medir(fn () => $bus->subscribe('pedidos.pedido.v1.creado', static function (): void {}));
+
+        self::assertInstanceOf(PermissionDeniedException::class, $error, (string) $error);
+        self::assertStringContainsString('inventario-api__pedidos_pedido_v1_creado__acme', $error->subject);
+        self::assertStringContainsString('tenant "acme"', $error->getMessage());
+        self::assertStringContainsString('consumes[].tenants', $error->getMessage());
     }
 
     public function testNoSeEmiteSiElRecursoExisteYElCreateEstaDenegado(): void
@@ -96,7 +110,7 @@ final class NotProvisionedIntegrationTest extends BrokerTestCase
         $ops->close();
         self::assertArrayNotHasKey('error', $r, json_encode($r));
 
-        $bus = $this->bus('inventario-api');
+        $bus = $this->bus('inventario-api', ['tenantId' => null]);
         $sub = $bus->subscribe('pedidos.pedido.v1.cancelado', static function (): void {});
         self::assertSame('inventario-api__pedidos_pedido_v1_cancelado', $sub->durable);
     }
@@ -116,7 +130,7 @@ final class NotProvisionedIntegrationTest extends BrokerTestCase
     {
         $dev = self::$dev;
         // Sin stream: ni siquiera con `--dev` lo crea un servicio.
-        $bus = FluxBusFor::connect($dev, 'inventario-api');
+        $bus = FluxBusFor::connect($dev, 'inventario-api', ['tenantId' => null]);
         [, $error] = self::medir(fn () => $bus->subscribe('pedidos.pedido.v1.creado', static function (): void {}));
         self::assertInstanceOf(NotProvisionedException::class, $error, (string) $error);
         self::assertSame('stream', $error->kind, 'los streams NO los crea ningún servicio');
@@ -125,7 +139,7 @@ final class NotProvisionedIntegrationTest extends BrokerTestCase
         // Con el stream aprovisionado, `CONSUMER.CREATE` del durable propio sí está concedido y el SDK lo crea.
         $this->provisionarStream('EVT_PEDIDOS', 'pedidos.>', $dev);
         $this->provisionarStream('DLQ_PEDIDOS', 'dlq.pedidos.>', $dev);
-        $bus = FluxBusFor::connect($dev, 'inventario-api');
+        $bus = FluxBusFor::connect($dev, 'inventario-api', ['tenantId' => null]);
         $sub = $bus->subscribe('pedidos.pedido.v1.creado', static function (): void {});
         self::assertSame('inventario-api__pedidos_pedido_v1_creado', $sub->durable);
         $bus->close();

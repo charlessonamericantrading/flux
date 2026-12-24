@@ -79,7 +79,7 @@ extensión, y un servicio que no la use no debe pagarla.
 
 | Extensión | Tipo | Descripción |
 |---|---|---|
-| `signkeyid` | String | Identifica la clave pública. Formato `<servicio>-<n>`, p. ej. `pedidos-api-3`. **Va firmado**. |
+| `signkeyid` | String | Identifica la clave pública. **DEBE** ser `<servicio>-<n>`, p. ej. `pedidos-api-3`: el servicio es el dueño de la clave (§5.2) y `<n>` son dígitos. **Va firmado**. |
 | `signature` | String | Firma Ed25519 en **base64url sin padding**. **No va firmada** (no puede firmarse a sí misma). |
 
 ### 4.1 Posición exacta
@@ -130,11 +130,35 @@ firma = Ed25519(clave_privada, serialize(evento SIN el atributo `signature`))
 4. Serializar según 01-envelope.md §6.
 5. Resolver `signkeyid` a una clave pública.
 6. Verificar Ed25519.
+7. Comprobar que la clave es del servicio que figura en `source` (§5.2).
 ```
 
 Los pasos 2 y 3 son exactamente lo que hace el replay desde la DLQ, así que **un
 evento reproducido conserva su firma válida** — que es lo correcto: el replay
 redistribuye un hecho ya emitido, no crea uno nuevo.
+
+### 5.2 La clave DEBE ser del servicio que figura en `source`
+
+Los pasos 1 a 6 demuestran que el evento lo firmó **alguien** del ecosistema, no que lo
+firmó **quien dice ser**. Con solo esos pasos, un servicio comprometido usa su propia
+clave, que es válida, para firmar un evento con `source: /produccion/pagos-api` (A-276).
+
+```
+signkeyid = <servicio>-<n>          pedidos-api-3
+source    = /<entorno>/<servicio>   /produccion/pedidos-api
+```
+
+- Quien verifica **DEBE** rechazar con `SIGNING_KEY_MISMATCH` un evento cuya firma es
+  buena si el `<servicio>` de `signkeyid` no es, carácter a carácter, el de `source`; y
+  también si `signkeyid` o `source` no tienen esa forma.
+- Se comprueba **después** de la firma: antes, `signkeyid` y `source` son texto que
+  cualquiera ha podido escribir.
+- Un SDK **DEBE** negarse a conectar si el servicio de su clave de firma no es el suyo.
+  Si no, el error aparecería en los consumidores y no en quien se equivocó.
+- El entorno **no** se compara, porque la clave no lo lleva. Cada entorno **DEBE** tener
+  sus propias claves: quien verifica en producción no tiene las de pruebas y rechaza el
+  evento con `UNKNOWN_SIGNING_KEY`.
+- En la DLQ y en el replay no cambia nada: el evento conserva su `source` y su firma.
 
 ## 6. Rotación de claves
 
@@ -171,12 +195,15 @@ Códigos POISON:
 | Falta `signature` en modo `require` | `MISSING_SIGNATURE` |
 | La firma no verifica | `INVALID_SIGNATURE` |
 | `signkeyid` desconocido | `UNKNOWN_SIGNING_KEY` |
+| La firma verifica, pero la clave es de otro servicio (§5.2) | `SIGNING_KEY_MISMATCH` |
 
 ### 7.1 `warn` DEBE ser observable
 
 Un SDK en modo `warn` **DEBE** emitir
 `flux_events_consumed_total{outcome="invalid_signature"}` para cada evento que habría
-rechazado en `require`. **NO DEBE** limitarse a escribir en el log.
+rechazado en `require`. **NO DEBE** limitarse a escribir en el log. El evento se cuenta
+**una sola vez**: `invalid_signature` ocupa el lugar de `ok`, o del `outcome` con el que
+acabe en la DLQ. Así `sum(...)` sigue siendo el total de eventos consumidos.
 
 Sin esa métrica, `warn` es inútil para lo único que existe: **pilotar la migración**.
 La pregunta que hay que poder responder antes de pasar a `require` es "¿cuántos
@@ -212,6 +239,8 @@ Declarado para que nadie asuma de más:
 - **No impide el replay legítimo.** Una firma válida sigue siéndolo al reinyectar el
   evento. Contra el replay malicioso protege la ACL del broker, no la firma.
 - **No autentica al broker.** Solo al productor.
+- **No protege de quien roba la clave privada.** Quien la tiene firma como ese servicio.
+  §5.2 limita el daño a **ese** servicio: no puede firmar como los demás.
 - **No sustituye a las ACLs.** Un servicio sin permiso de publicación no debería poder
   publicar aunque tenga una clave válida. Las dos capas son complementarias:
   la ACL controla **quién puede escribir**, la firma **quién lo escribió**.

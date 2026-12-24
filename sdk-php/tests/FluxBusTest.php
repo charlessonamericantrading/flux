@@ -135,7 +135,7 @@ final class FluxBusTest extends TestCase
         $bus = $this->bus();
         $bus->subscribe(self::SUBJECT, static fn () => null);
 
-        $config = $this->transport->consumers['facturacion-api__pedidos_pedido_v1_creado'];
+        $config = $this->transport->consumers['facturacion-api__pedidos_pedido_v1_creado__acme'];
 
         self::assertSame('explicit', $config['ack_policy']);
         self::assertSame(6, $config['max_deliver']);
@@ -183,7 +183,7 @@ final class FluxBusTest extends TestCase
 
         $subscription = $this->bus()->subscribe(self::SUBJECT, static fn () => null);
 
-        self::assertSame('facturacion-api__pedidos_pedido_v1_creado', $subscription->durable);
+        self::assertSame('facturacion-api__pedidos_pedido_v1_creado__acme', $subscription->durable);
     }
 
     public function testUnAckWaitReportadoDistintoSiEsUnDesajusteAunqueFalteElResto(): void
@@ -324,7 +324,7 @@ final class FluxBusTest extends TestCase
         self::assertSame('permanent', $dead['dlqreason']);
         self::assertSame(1, $dead['dlqattempts']);
         self::assertStringStartsWith('PEDIDO_YA_CANCELADO:', $dead['dlqerror']);
-        self::assertSame('facturacion-api__pedidos_pedido_v1_creado', $dead['dlqconsumer']);
+        self::assertSame('facturacion-api__pedidos_pedido_v1_creado__acme', $dead['dlqconsumer']);
         self::assertSame([Ack::TERM], $this->transport->ackTokens());
     }
 

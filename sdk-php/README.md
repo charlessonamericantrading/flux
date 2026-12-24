@@ -304,10 +304,12 @@ new ConnectOptions(
 |---|---|---|
 | `Off` (**default**) | Se acepta | Se acepta (no se mira) |
 | `Warn` | Se registra por el `LoggerInterface` y se acepta | Se registra y se acepta |
-| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` |
+| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` / `SIGNING_KEY_MISMATCH` |
 
-Cuatro cosas que un port suele dar por hechas y no lo están:
+Cinco cosas que un port suele dar por hechas y no lo están:
 
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - **`Warn` no es un adorno.** Adoptar la firma en un ecosistema en marcha exige un periodo
   en el que unos productores firman y otros no; pasar directo a `Require` convierte en
   POISON todo evento de un servicio aún no migrado — es decir, tumba a los consumidores de
@@ -664,6 +666,11 @@ new ConnectOptions(
   defecto** de `ConnectOptions::$tenantId`, si contase, el modo estricto no protegería
   precisamente en el caso más probable: el de quien olvidó configurar el tenant.
 
+Con filtro, **cada tenant tiene su propio consumidor** (`…__acme`): compartir uno reparte los
+eventos y cada copia perdería los de la otra. Declara el tenant en el manifiesto
+(`"consumes": [{ "subject": "…", "tenants": ["acme"] }]`) o la ACL no lo concede. Al estrenar
+consumidor se vuelve a recibir la historia del stream.
+
 Lo que `Strict` **no** hace: cerrar las dos amenazas que §1 declara descubiertas —un
 productor legítimo comprometido que publica con el `tenantid` de otro, y un consumidor
 comprometido que lee el subject entero—. Para eso hace falta el Modelo B (una account de
@@ -955,6 +962,7 @@ Y con `signing.verify` distinto de `Off`, tres más — [07-signing.md §7](../s
 | `MISSING_SIGNATURE` | Falta `signature` en modo `require` |
 | `INVALID_SIGNATURE` | La firma no verifica (evento alterado, o no lo emitió quien dice) |
 | `UNKNOWN_SIGNING_KEY` | `signkeyid` desconocido, o `signature` sin `signkeyid` |
+| `SIGNING_KEY_MISMATCH` | La firma es buena, pero la clave es de otro servicio que el de `source` |
 
 Dos reglas que un port suele dar por hechas y no lo están:
 

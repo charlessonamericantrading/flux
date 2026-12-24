@@ -115,6 +115,37 @@ impl SigningOptions {
 
 // ─── Bytes canónicos ─────────────────────────────────────────────────────────
 
+/// Rechaza al arrancar una clave de otro servicio: nadie aceptaría sus eventos
+/// — 07-signing.md §5.2.
+pub(crate) fn require_own_key(signer: Option<&Signer>, service: &str) -> Result<(), FluxError> {
+    match signer {
+        Some(s) if signing_key_service(s.key_id()) != Some(service) => {
+            Err(FluxError::Signing(format!(
+                "signing.key_id = `{}` no es una clave de este servicio: DEBE ser `{service}-<n>`. \
+                 Quien verifica rechaza un evento firmado con la clave de otro (07-signing.md §5.2)",
+                s.key_id(),
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// El servicio dueño de un `signkeyid` (`pedidos-api-3` → `pedidos-api`), o `None` si no tiene
+/// la forma `<servicio>-<n>` — 07-signing.md §4.
+#[must_use]
+pub fn signing_key_service(key_id: &str) -> Option<&str> {
+    let (service, n) = key_id.rsplit_once('-')?;
+    let numero = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    (numero && crate::protocol::validate_service_name(service).is_ok()).then_some(service)
+}
+
+/// Si `source` (`/<entorno>/<servicio>`) es del servicio dueño de la clave — 07-signing.md §5.2.
+fn key_owns_source(key_id: &str, source: &str) -> bool {
+    let partes: Vec<&str> = source.split('/').collect();
+    matches!(partes.as_slice(), ["", entorno, servicio]
+        if !entorno.is_empty() && signing_key_service(key_id) == Some(servicio))
+}
+
 /// Los bytes que se firman: el evento **sin `signature` y sin las extensiones `dlq*`**
 /// — 07-signing.md §5.
 ///
@@ -272,8 +303,8 @@ impl Verifier {
     ///
     /// # Errores
     ///
-    /// En modo `require`, [`FluxError::Poison`] con uno de los tres códigos de
-    /// 07-signing.md §7: `MISSING_SIGNATURE`, `INVALID_SIGNATURE` o `UNKNOWN_SIGNING_KEY`.
+    /// En modo `require`, [`FluxError::Poison`] con uno de los cuatro códigos de 07-signing.md
+    /// §7: `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` o `SIGNING_KEY_MISMATCH`.
     pub fn check(&self, event: &Event) -> Result<Option<&'static str>, FluxError> {
         let Some(firma_b64) = event.signature.as_deref() else {
             return self.fail(
@@ -320,6 +351,18 @@ impl Verifier {
             // No afecta a nada legítimo y cierra una ambigüedad conocida de Ed25519.
             .is_some_and(|(sig, payload)| key.verify_strict(&payload, &sig).is_ok());
 
+        // La firma es buena, pero ¿de quién? Sin esto, cualquier servicio con una clave válida
+        // puede firmar eventos en nombre de otro — 07-signing.md §5.2.
+        if ok && !key_owns_source(key_id, &event.source) {
+            return self.fail(
+                "SIGNING_KEY_MISMATCH",
+                format!(
+                    "el evento {} dice ser de `{}`, pero está firmado con `{key_id}`, que es la clave \
+                     de otro servicio: alguien publica en su nombre",
+                    event.id, event.source
+                ),
+            );
+        }
         if ok {
             return Ok(None);
         }
@@ -764,6 +807,67 @@ mod tests {
     fn una_firma_valida_verifica() {
         let firmado = signer().sign(vector_event()).unwrap();
         verifier(VerificationMode::Require).check(&firmado).unwrap();
+    }
+
+    #[test]
+    fn una_clave_de_otro_servicio_no_arranca() {
+        let s =
+            Signer::new(&SigningOptions::default().with_private_key(PRIVATE_PEM, "pedidos-api-1"))
+                .unwrap();
+        assert!(require_own_key(s.as_ref(), "pedidos-api").is_ok());
+        assert!(require_own_key(None, "pagos-api").is_ok());
+        let e = require_own_key(s.as_ref(), "pagos-api")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("pagos-api-<n>"), "{e}");
+    }
+
+    /// §5.2, con los ejemplos de `protocol.json`. La firma es BUENA en todos: solo pasa la del
+    /// servicio que figura en `source`.
+    #[test]
+    fn la_clave_es_del_servicio_de_source() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../protocol.json")).expect("protocol.json");
+        let ejemplos = &doc["signing"]["sourceBinding"]["examples"];
+        for (grupo, esperado) in [
+            ("accepted", None),
+            ("rejected", Some("SIGNING_KEY_MISMATCH")),
+        ] {
+            for c in ejemplos[grupo].as_array().unwrap() {
+                let (id, source) = (c[0].as_str().unwrap(), c[1].as_str().unwrap());
+                let mut e = vector_event();
+                e.source = source.into();
+                let firmado =
+                    Signer::new(&SigningOptions::default().with_private_key(PRIVATE_PEM, id))
+                        .unwrap()
+                        .unwrap()
+                        .sign(e)
+                        .unwrap();
+                let con = |modo| {
+                    Verifier::new(
+                        &SigningOptions::default()
+                            .with_public_key(id, PUBLIC_PEM)
+                            .with_verify(modo),
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
+                let estricto = con(VerificationMode::Require).check(&firmado);
+                match esperado {
+                    None => assert_eq!(estricto.unwrap(), None, "{id} {source}"),
+                    Some(codigo) => {
+                        assert_eq!(code_of(&estricto.unwrap_err()), codigo, "{id} {source}");
+                    }
+                }
+                // En `warn` se acepta, pero el código sale para poder contarlo — §7.1.
+                assert_eq!(
+                    con(VerificationMode::Warn).check(&firmado).unwrap(),
+                    esperado,
+                    "{id} {source}"
+                );
+            }
+        }
     }
 
     /// §4: ambas van entre las extensiones, **antes de `data`**.

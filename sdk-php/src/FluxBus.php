@@ -9,7 +9,10 @@ use Flux\Metrics\ConsumeOutcome;
 use Flux\Metrics\MetricsSink;
 use Flux\Metrics\NoMetrics;
 use Flux\Metrics\PublishOutcome;
+use Flux\Metrics\TenantLabels;
+use Flux\Signing\Keys;
 use Flux\Signing\Signer;
+use Flux\Signing\SigningKeyException;
 use Flux\Signing\Verifier;
 use Flux\Transport\Ack;
 use Flux\Transport\NatsTransport;
@@ -47,7 +50,7 @@ final class FluxBus
 
     private readonly Classifier $classifier;
     private readonly string $source;
-    private readonly MetricsSink $metrics;
+    private readonly TenantLabels $metrics;
     private readonly ?Signer $signer;
     private readonly ?Verifier $verifier;
     private readonly ?Validator $validator;
@@ -83,13 +86,13 @@ final class FluxBus
     ) {
         $this->classifier = new Classifier($options->classifier);
         $this->source = Protocol::sourceUri($options->environment, $options->service);
-        $this->metrics = $options->metrics ?? new NoMetrics();
+        $this->metrics = new TenantLabels($options->metrics ?? new NoMetrics());
 
         // El firmante y el verificador se construyen al CONECTAR, no al primer evento: una
         // clave mal configurada es un fallo de arranque. Si se construyeran perezosamente,
         // un servicio con la clave equivocada pasaría el healthcheck y solo fallaría al
         // llegar el primer mensaje — 07-signing.md §7.
-        $this->signer = Signer::fromOptions($options->signing);
+        $this->signer = self::signerFor($options);
         $this->verifier = Verifier::fromOptions($options->signing, $options->logger);
 
         // Los esquemas se compilan UNA vez, aquí, y no por evento: parsear un JSON Schema
@@ -133,7 +136,7 @@ final class FluxBus
      */
     public function metrics(): MetricsSink
     {
-        return $this->metrics;
+        return $this->options->metrics ?? new NoMetrics();
     }
 
     /**
@@ -157,9 +160,26 @@ final class FluxBus
             );
         }
 
+        // Antes de abrir la conexión: una clave ajena no llega a dialar.
+        self::signerFor($options);
+
         // Sin transporte, el de por defecto: `SocketTransport` (el protocolo de NATS sobre un socket, sin dependencias). Valida
         // `credentials` y `tls` SIN abrir ningún socket y falla pronto ante lo que reintentar no arregla (03-delivery.md §6.1).
         return new self($transport ?? Transport\SocketTransport::connect($options), $options);
+    }
+
+    private static function signerFor(ConnectOptions $options): ?Signer
+    {
+        $signer = Signer::fromOptions($options->signing);
+        if ($signer !== null && Keys::serviceOf($signer->keyId) !== $options->service) {
+            throw new SigningKeyException(
+                "signing.keyId = \"{$signer->keyId}\" no es una clave de este servicio: DEBE ser "
+                . "\"{$options->service}-<n>\". Quien verifica rechaza un evento firmado con la clave de "
+                . 'otro (07-signing.md §5.2)'
+            );
+        }
+
+        return $signer;
     }
 
     /**
@@ -408,7 +428,11 @@ final class FluxBus
         $this->ensureDlqStream($parsed->domain);
 
         $stream = Protocol::streamName($parsed->domain);
-        $durable ??= Protocol::durableName($this->options->service, $subject);
+        if ($durable === null) {
+            // Cada tenant, su consumidor: uno compartido se reparte los eventos.
+            $durable = Protocol::durableNameForTenant($this->options->service, $subject, $tenantFilter);
+            $this->metrics->set($durable, Protocol::durableName($this->options->service, $subject));
+        }
 
         $requested = [
             'durable_name' => $durable,
@@ -425,13 +449,29 @@ final class FluxBus
             'replay_policy' => Protocol::REPLAY_POLICY,
         ];
 
-        $effective = $this->transport->createDurableConsumer($stream, $durable, $requested);
-        $this->assertConfigHonored($durable, $requested, $effective);
+        // El durable de un tenant solo existe si el manifiesto lo declara (04-errors.md §5).
+        $hint = $tenantFilter !== null && $durable === Protocol::durableNameForTenant($this->options->service, $subject, $tenantFilter)
+            ? " Esta suscripción filtra por el tenant \"{$tenantFilter}\" y tiene su propio durable: el manifiesto tiene que declararlo en "
+                . "`consumes[].tenants` —{\"subject\": \"{$subject}\", \"tenants\": [\"{$tenantFilter}\"]}— y hay que regenerar la ACL y ejecutar "
+                . '`flux provision` (06-security.md §3.0). Si el servicio atiende a todos los tenants, no debe conectar con uno.'
+            : '';
+        try {
+            $effective = $this->transport->createDurableConsumer($stream, $durable, $requested);
+            $this->assertConfigHonored($durable, $requested, $effective);
 
-        // Un pull denegado no da error y deja un consumidor inerte que parece sano: `subscribe()` DEBE fallar con PERMISSION_DENIED
-        // antes de devolver (06-security.md §3.7). No se registra nada si falla.
-        if ($this->transport instanceof Transport\ProbesPull) {
-            $this->transport->assertPullAllowed($stream, $durable);
+            // Un pull denegado no da error y deja un consumidor inerte que parece sano: `subscribe()` DEBE fallar con PERMISSION_DENIED
+            // antes de devolver (06-security.md §3.7). No se registra nada si falla.
+            if ($this->transport instanceof Transport\ProbesPull) {
+                $this->transport->assertPullAllowed($stream, $durable);
+            }
+        } catch (NotProvisionedException $e) {
+            throw $hint === '' || $e->kind !== 'consumer' ? $e : new NotProvisionedException(
+                $e->kind, $e->resource, $e->stream, $this->options->service, $e->deniedSubject,
+                "el consumidor \"{$e->resource}\" del stream \"{$e->stream}\" no existe y \"{$this->options->service}\" no puede crearlo." . $hint,
+                $e,
+            );
+        } catch (PermissionDeniedException $e) {
+            throw $hint === '' ? $e : new PermissionDeniedException($e->service, $e->operation, $e->subject, ltrim($hint), $e);
         }
 
         $subscription = new Subscription(
@@ -496,7 +536,9 @@ final class FluxBus
         /** @var list<array{field: string, requested: mixed, effective: mixed}> $differences */
         $differences = [];
 
-        foreach (['ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
+        // `filter_subject`: un durable que ya es de otro subject entregaría los eventos del
+        // otro a este handler, y los suyos no llegarían nunca (A-262).
+        foreach (['filter_subject', 'ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
             // Un campo ausente en la respuesta se ignora: significa "el servidor no lo
             // reporta", no "lo cambió". Tratar la ausencia como desajuste haría fallar el
             // arranque de todo servicio contra una versión de NATS ligeramente distinta.
@@ -570,6 +612,13 @@ final class FluxBus
             }
             if ($shouldStop !== null && $shouldStop()) {
                 return $processed;
+            }
+
+            // Los pendientes de una suscripción cancelada no siguen sumando.
+            foreach ($this->subscriptions as $s) {
+                if (!$s->active) {
+                    $this->metrics->forget($s->durable);
+                }
             }
 
             $active = array_values(array_filter(
@@ -942,7 +991,7 @@ final class FluxBus
             $subscription->subject,
             $subscription->durable,
             match (true) {
-                $signatureWarning || self::isSignatureCode($classification->code)
+                $signatureWarning || Verifier::isSignatureCode($classification->code)
                     => ConsumeOutcome::InvalidSignature,
                 self::isSchemaCode($classification->code) => ConsumeOutcome::InvalidSchema,
                 default => ConsumeOutcome::fromErrorClass($reason),
@@ -971,16 +1020,6 @@ final class FluxBus
         ));
 
         $this->acknowledge($message, Ack::TERM);
-    }
-
-    /** Los tres códigos POISON de la firma — 07-signing.md §7. */
-    private static function isSignatureCode(string $code): bool
-    {
-        return in_array(
-            $code,
-            ['MISSING_SIGNATURE', 'INVALID_SIGNATURE', 'UNKNOWN_SIGNING_KEY'],
-            true,
-        );
     }
 
     /** Los códigos de la validación L3 — 00-protocol.md §5. */

@@ -516,10 +516,13 @@ describeBroker(describe, test, "gateway de extremo a extremo: HTTP → flux", ()
       assert.equal(await antes(), n0);
     });
 
-    test("un cuerpo de 1 MiB menos el sobre sí se publica (el límite es el del evento)", async () => {
-      const cabe = { pedidoId: "y".repeat(1_040_000) };
-      const r = await e.llamar("POST", "/v1/events/pedidos.pedido.v1.creado", { token: t()["tienda-web"], cuerpo: cabe });
-      assert.equal(r.status, 202);
+    test("el límite del EVENTO es 1 MiB menos 8 KiB: un cuerpo de 1 039 800 bytes se publica y uno de 1 040 400, no (12-edge.md §7.1)", async () => {
+      const de = (bytes) => ({ pedidoId: "y".repeat(bytes - JSON.stringify({ pedidoId: "" }).length) });
+      const enviar = (cuerpo) => e.llamar("POST", "/v1/events/pedidos.pedido.v1.creado", { token: t()["tienda-web"], cuerpo });
+      assert.equal((await enviar(de(1_039_800))).status, 202);
+      const r = await enviar(de(1_040_400));
+      assert.equal(r.status, 413);
+      assert.equal(r.json.error.code, "EDGE_BODY_TOO_LARGE");
     });
 
     test("la conexión de un 413 se cierra; las demás siguen sirviendo", async () => {

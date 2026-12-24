@@ -376,36 +376,23 @@ final class StateSemanticsIntegrationTest extends TestCase
     {
         $procs = [];
         for ($n = 0; $n < $a['instances']; $n++) {
-            $args = json_encode([
+            $procs[] = ChildProcess::start('StateRaceWorker.php', [
                 'service' => "crm-{$n}", 'servers' => $this->broker->servers(), 'contract' => $a['contract'], 'tenant' => $a['tenant'], 'key' => $a['key'],
                 'from' => $a['from'], 'to' => $a['to'], 'instances' => $a['instances'], 'n' => $n, 'pauseMs' => $a['pauseMs'] ?? null,
             ]);
-            $p = proc_open([PHP_BINARY, __DIR__ . '/StateRaceWorker.php', $args], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-            $procs[] = [$p, $pipes];
         }
         // Todos conectan y esperan; cuando el último está listo, arrancan A LA VEZ.
-        foreach ($procs as [, $pipes]) {
-            $line = fgets($pipes[1]);
-            self::assertSame("ready\n", $line, 'un escritor no llegó a conectar: ' . json_encode($line) . ' ' . (string) stream_get_contents($pipes[2]));
+        foreach ($procs as $p) {
+            $p->waitLine('ready');
         }
-        foreach ($procs as [, $pipes]) {
-            fwrite($pipes[0], "go\n");
-            fclose($pipes[0]);
+        foreach ($procs as $p) {
+            $p->send("go\n");
         }
         $total = ['ok' => 0, 'stale' => 0, 'conflict' => 0, 'other' => 0];
         $errors = [];
-        foreach ($procs as [$p, $pipes]) {
-            $out = stream_get_contents($pipes[1]);
-            $err = stream_get_contents($pipes[2]);
-            fclose($pipes[1]);
-            fclose($pipes[2]);
-            proc_close($p);
-            $r = str_starts_with($out, 'result ') ? json_decode(substr($out, 7), true) : null;
-            if (!is_array($r)) {
-                $total['other']++;
-                $errors[] = "el escritor no dio JSON: {$out} {$err}";
-                continue;
-            }
+        foreach ($procs as $p) {
+            $r = json_decode(substr($p->waitLine('result ', 120.0), 7), true, 512, JSON_THROW_ON_ERROR);
+            $p->wait();
             foreach (['ok', 'stale', 'conflict', 'other'] as $k) {
                 $total[$k] += $r[$k];
             }

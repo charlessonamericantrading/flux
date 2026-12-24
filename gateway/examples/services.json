@@ -20,8 +20,18 @@
     {
       "name": "contabilidad-api",
       "consumes": [
-        "pagos.cobro.v1.recibido",
-        "pedidos.pedido.v1.creado"
+        {
+          "subject": "pagos.cobro.v1.recibido",
+          "tenants": [
+            "acme"
+          ]
+        },
+        {
+          "subject": "pedidos.pedido.v1.creado",
+          "tenants": [
+            "acme"
+          ]
+        }
       ]
     },
     {
@@ -31,7 +41,12 @@
         "pedidos"
       ],
       "consumes": [
-        "inventario.stock.v1.ajustado"
+        {
+          "subject": "inventario.stock.v1.ajustado",
+          "tenants": [
+            "acme"
+          ]
+        }
       ],
       "calls": [
         "precios.tarifa.v1.calcular"

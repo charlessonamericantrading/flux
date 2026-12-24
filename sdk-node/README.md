@@ -59,11 +59,15 @@ await bus.subscribe("pedidos.pedido.v1.creado", async (evento, ctx) => {
 |---|---|
 | Envelope | Rellena `id` (UUIDv7), `source`, `time`, `type`, `dataschema`, `specversion` |
 | Contexto | Propaga `correlationid`, `causationid` y `traceparent` vía `AsyncLocalStorage` — un `publish()` dentro de un handler los hereda solo |
-| Naming | Deriva `type`, nombres de stream y de durable consumer desde el subject |
+| Naming | Deriva `type`, nombres de stream y de durable consumer desde el subject —y del tenant, si la suscripción filtra por uno— |
 | Streams | En desarrollo, crea `EVT_<DOMINIO>` y `DLQ_<DOMINIO>` si no existen, con la config canónica. **En producción no puede**: se aprovisionan con `flux provision` y el SDK falla con `NotProvisionedError` — ver [Seguridad](#seguridad-permisos-inbox-tls-y-credenciales) |
-| Entrega | Ack explícito, WIP automático, backoff canónico, enrutado a DLQ |
+| Entrega | Ack explícito, backoff canónico, y pide solo lo que el handler procesará en ~1 s, con WIP por **todo** lo que tiene en la mano: un handler lento no ejecuta nada dos veces |
+| DLQ | En la última entrega insiste hasta guardar el evento: no se pierde aunque la DLQ no conteste |
+| Retención | Un evento `confidential` se publica con caducidad de 7 días y uno `restricted`, de 24 h, también en la DLQ |
+| Conexión | Reconecta sin límite, y mientras tanto `bus.connected` es `false`, lo dicen `flux_connection_state` y el log |
+| Parada | `bus.close()` espera a los handlers en curso (25 s como máximo) y devuelve lo que tenía pedido sin empezar |
 | Errores | Clasifica en RETRYABLE / PERMANENT / POISON y actúa en consecuencia |
-| Validación | Rechaza subjects inválidos, atributos raíz desconocidos y payloads > 1 MiB |
+| Validación | Rechaza subjects inválidos, atributos raíz desconocidos y eventos de más de 1 MiB − 8 KiB (el sitio de las extensiones `dlq*`) |
 
 ## Lo que NO hace, y es tu responsabilidad
 
@@ -73,6 +77,19 @@ await bus.subscribe("pedidos.pedido.v1.creado", async (evento, ctx) => {
   `WHERE aggregate_version < $n`.
 - **Aislamiento entre tenants.** El SDK filtra, pero el modelo por defecto no resiste a
   un servicio legítimo comprometido. Ver [09-multitenancy.md](../specification/09-multitenancy.md).
+
+## Un consumidor nuevo recibe toda la historia
+
+`subscribe()` con un durable que no existe empieza por **lo más antiguo** que guarda el stream: hasta 30 días. Es lo que quiere una
+proyección, y un desastre para quien **actúa**: un servicio de avisos recién desplegado enviaría un correo por cada pedido del mes.
+Si el tuyo actúa, dilo:
+
+```ts
+await bus.subscribe("pedidos.pedido.v1.creado", enviarCorreo, { from: "new" });
+```
+
+En producción el durable lo crea `flux provision`, y se declara en el manifiesto:
+`{ "subject": "pedidos.pedido.v1.creado", "from": "new" }`. Si no coinciden, `subscribe()` falla al arrancar.
 
 ## Clasificación de errores — la decisión que es vuestra
 
@@ -102,7 +119,8 @@ const bus = await connect({
 ## Verificación de configuración de consumidor
 
 Al crear un consumidor, el SDK **compara la config devuelta por el servidor con la
-solicitada** y lanza `ConsumerConfigMismatchError` si difieren.
+solicitada** y lanza `ConsumerConfigMismatchError` si difieren. También si el durable ya existe **con otro subject**: dos
+`subscribe()` con el mismo `durable` explícito dejaban a uno recibiendo los eventos del otro, sin ningún error.
 
 No es paranoia: JetStream sobrescribe `ack_wait` con `backoff[0]` sin devolver ningún
 error. Sin esta comprobación, un `ack_wait` de 1 segundo pasa inadvertido hasta que en
@@ -162,6 +180,8 @@ const consumidor = await connect({
 ```
 
 - **Ed25519 sin negociación de algoritmo**, desde `node:crypto`. Sin dependencias.
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - Modos `off` (default) | `warn` | `require`.
 - **Conserva la pública de las claves retiradas** mientras existan eventos firmados con
   ellas — mínimo 90 días, la retención de la DLQ. Retirar una clave impide *emitir* con
@@ -212,7 +232,10 @@ olvidará, y el fallo —ver los datos de otro tenant— **no produce ningún er
 produce un incidente de privacidad que se descubre semanas después.
 
 El evento de otro tenant se descarta con `ack` antes de llegar al handler: no es un
-fallo, no es para nosotros.
+fallo, no es para nosotros. Por eso cada tenant tiene **su durable**
+(`facturacion-api__pedidos_pedido_v1_creado__acme`): en uno compartido, lo que una copia descarta es
+justo lo que la otra necesitaba. En producción se declaran en el manifiesto:
+`{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme", "globex"] }`.
 
 > El modelo por defecto **no resiste a un servicio legítimo comprometido**. Si necesitas
 > esa garantía, es account de NATS por tenant — ver
@@ -281,7 +304,8 @@ sigue borrada, sin error**; su contador tiene que sobrevivir al borrado (`delete
 | `aggregateVersion` | Entero ≥ 1 y ≤ 2^53 − 1, **siempre** (con o sin L3). **En Node `7.0` es el entero 7**: `JSON.parse("7.0")` y `7` son el mismo `number`, así que no se puede rechazar. Es un límite conocido del lenguaje (10-state.md §3.4), no un fallo: un SDK cuyo parser distingue entero de flotante (Rust) sí lo rechaza |
 | Dominios | `dlq`, `state`, `rpc` y `system` no son dominios: `publish()`, `subscribe()` y todo `bus.state.*` lanzan `RESERVED_DOMAIN` |
 | `watch` | Durable `<servicio>__state_<dom>_<agr>_v<M>` (+ `__<tenant>`), `deliver_policy: last_per_subject`; con `tenantIsolation: "strict"` exige tenant |
-| `onSynced` | **Una vez** por `watch()` (ni por reconexión ni tras un `resync`): con el contrato vacío, de inmediato y antes de entregar nada; si no, cuando llega una entrega con `pending == 0` **y** el handler ha terminado. No promete que no lleguen entradas después. **`watch` toma un tenant**: un servicio que observa N tenants hace N llamadas y recibe N `onSynced`; combinarlas es de la aplicación |
+| ⚠️ Varias copias del servicio | **Se reparten las claves**: es lo correcto si todas escriben en la misma base de datos. Si cada copia guarda **su** réplica (en memoria), cada una vería solo una parte: abre `watch(…, { replica: n })` con `n` = 0, 1, 2… distinto en cada copia, y declara `"replicas": N` en `watches` del manifiesto |
+| `onSynced` | **Una vez** por `watch()` (ni por reconexión ni tras un `resync`): con el contrato vacío, de inmediato y antes de entregar nada; si no, cuando llega una entrega con `pending == 0` **y** el handler ha terminado, o cuando lo que estaba pendiente lo termina otra copia. No promete que no lleguen entradas después. **`watch` toma un tenant**: un servicio que observa N tenants hace N llamadas y recibe N `onSynced`; combinarlas es de la aplicación |
 | `watch` y `flux state resync` | Si el durable se **borra** con el `watch` abierto, el SDK reabre el consumo (`CONSUMER.INFO` por nombre, sin `CONSUMER.CREATE`, comprobando la configuración) y la foto vuelve a entregarse. Medido con `nats.js` 3.4.0 (tres veces): **43 s** hasta la primera entrada sin esto, 0,1 s con ello |
 
 **Los siete códigos** ([04-errors.md §6](../specification/04-errors.md)) — `code` fijo, clase fija:
@@ -573,7 +597,7 @@ tests (`test/integration/acl.ts`), y cada fila se probó **quitándola**: sin el
 falla de forma visible (`acl.test.ts`, «cada permiso de la lista es NECESARIO»).
 
 `<DOM>` = dominio en mayúsculas con `_` (`EVT_PEDIDOS`); `<durable>` =
-`<servicio>__<subject con . y - → _>`.
+`<servicio>__<subject con . y - → _>`, más `__<tenant>` si la suscripción filtra por uno.
 
 | Rol | `publish` | `subscribe` |
 |---|---|---|
@@ -627,7 +651,9 @@ aprovisiona con `flux provision <services.json>`, usando credenciales de operaci
 del servicio (06-security.md §3).
 ```
 
-Con permiso de creación (desarrollo), el SDK sigue creándolos con la config canónica.
+Con permiso de creación (desarrollo), el SDK sigue creándolos con la config canónica. **No modifica uno que ya existe**: si le
+falta `allow_msg_ttl`, publicar un evento `confidential` o `restricted` lanza `NotProvisionedError` y no se publica; `flux
+provision` lo activa sin tocar los mensajes.
 
 ### TLS
 

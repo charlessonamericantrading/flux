@@ -696,8 +696,8 @@ describeBroker("SDK Node: petición/respuesta bajo ACL exacta", () => {
     assert.deepEqual(await llama.request(OP, PETICION), DESCUENTO);
 
     const firmante = createSigner({ privateKeyPem: f.privateKeyPem, keyId: "facturacion-api-1" })!;
-    const cruda = (desplazaMs: number) => encodeRpcMessage(firmante.sign(buildRpcRequest({
-      operation: OP, tenantId: "acme", id: "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e10", source: "/test/crudo", time: new Date(Date.now() + desplazaMs).toISOString(),
+    const cruda = (desplazaMs: number, source = "/test/facturacion-api") => encodeRpcMessage(firmante.sign(buildRpcRequest({
+      operation: OP, tenantId: "acme", id: "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e10", source, time: new Date(Date.now() + desplazaMs).toISOString(),
       correlationid: "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e10", producerversion: "1", classification: "internal", data: PETICION, dataschema: rpcDataschema(OP, "request") })));
     const respuesta = async (bytes: Uint8Array) => JSON.parse(dec.decode((await opsNc.request(SUBJECT, bytes, { timeout: 2000 })).data));
     const dentro = await respuesta(cruda(-299_000));
@@ -708,6 +708,8 @@ describeBroker("SDK Node: petición/respuesta bajo ACL exacta", () => {
       assert.deepEqual([fuera.data.class, fuera.data.code], ["permanent", "STALE_REQUEST"]);
       assert.equal(fuera.signkeyid, "crm-api-1", "el error va firmado");
     }
+    const deOtro = await respuesta(cruda(0, "/test/pagos-api"));
+    assert.equal(deOtro.data.code, "SIGNING_KEY_MISMATCH", "la firma es buena, pero la clave no es de quien dice llamar (07-signing.md §5.2)");
     const sinFirma = await respuesta(encodeRpcMessage(buildRpcRequest({
       operation: OP, tenantId: "acme", id: "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e11", source: "/test/crudo", time: new Date().toISOString(),
       correlationid: "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e11", producerversion: "1", classification: "internal", data: PETICION, dataschema: rpcDataschema(OP, "request") })));

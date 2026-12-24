@@ -558,7 +558,7 @@ final class StateClient
         $warn = false;
 
         try {
-            ['entry' => $entry, 'signatureWarning' => $warn] = $this->decode($m->payload, $w->contract, $tenant, $key, $revision, $m->subject, $event);
+            ['entry' => $entry] = $this->decode($m->payload, $w->contract, $tenant, $key, $revision, $m->subject, $event, $warn);
             $ctx = new StateHandlerContext($attempt, $maxAttempts, $m->subject, $w->contract);
             EventContext::run(EventContext::fromEvent($event), fn () => ($w->handler)($entry, $ctx));
             $this->respond($m, Ack::ACK);
@@ -600,7 +600,7 @@ final class StateClient
 
         $reason = $c->errorClass;
         $outcome = match (true) {
-            $signatureWarning, in_array($c->code, ['MISSING_SIGNATURE', 'UNKNOWN_SIGNING_KEY', 'INVALID_SIGNATURE'], true) => ConsumeOutcome::InvalidSignature,
+            $signatureWarning, Verifier::isSignatureCode($c->code) => ConsumeOutcome::InvalidSignature,
             in_array($c->code, [SchemaValidationError::CODE, SchemaNotFoundError::CODE], true) => ConsumeOutcome::InvalidSchema,
             default => ConsumeOutcome::fromErrorClass($reason),
         };
@@ -688,7 +688,7 @@ final class StateClient
      *
      * @return array{event:FluxEvent,entry:StateEntry,signatureWarning:bool}
      */
-    private function decode(string $bytes, string $contract, string $tenant, string $key, int $revision, string $subject, ?FluxEvent &$holder = null): array
+    private function decode(string $bytes, string $contract, string $tenant, string $key, int $revision, string $subject, ?FluxEvent &$holder = null, bool &$warning = false): array
     {
         // 1. Un CloudEvent válido con las cuatro extensiones (POISON, los códigos de siempre).
         $event = Envelope::parse($bytes);
@@ -725,7 +725,6 @@ final class StateClient
 
         return [
             'event' => $event,
-            'signatureWarning' => $warning,
             'entry' => new StateEntry($key, $tenant, $deleted, $deleted ? null : $event->data, $version, $revision),
         ];
     }

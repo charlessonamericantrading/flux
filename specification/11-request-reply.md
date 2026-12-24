@@ -382,7 +382,7 @@ const r = await bus.request("clientes.cliente.v1.calcular-descuento",
      · un mensaje de respuesta                       → paso 3
      · se agota el timeout                           → RPC_TIMEOUT
 3. Comprobar que es la respuesta a ESTA petición (§4.3): si no, RPC_INVALID_REPLY.
-   Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY).
+   Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY, SIGNING_KEY_MISMATCH).
 4. Si es un error (`com.flux.rpc.error.v1`): lanzar RetryableError o PermanentError según su `class`.
 5. Si es una respuesta: con L3, validar `data` contra el esquema de la respuesta (INVALID_SCHEMA); devolverla.
 ```
@@ -492,7 +492,7 @@ límite efectivo es el del cuerpo.
 3. Interpretar el sobre (01-envelope.md): JSON, atributos obligatorios, extensiones, tipos exactos.
      Falla → error `permanent` con el código del sobre (MALFORMED_JSON, MISSING_REQUIRED_EXTENSION, …). outcome `poison`.
 4. `type` = el de la petición de ESTA operación. Si no → error `permanent` INVALID_RPC_CALL. outcome `poison`.
-5. Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY → error
+5. Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY, SIGNING_KEY_MISMATCH → error
      `permanent`, outcome `invalid_signature`) y comprobar que |ahora − time| ≤ 300 s (si no, STALE_REQUEST, outcome `stale_request`).
 6. Con L3: validar `data` contra el esquema de la petición. Falla → error `permanent` INVALID_SCHEMA con TODAS
      las rutas, el handler NO se invoca. outcome `invalid_schema`. (Modo `warn`: log y métrica, y se sigue.)
@@ -517,7 +517,7 @@ para un fallo que no se arregla esperando —el modo de fallo que la taxonomía 
 | Sin subject de respuesta (`nats pub` a mano) | **No se atiende**; log | — | `poison` |
 | JSON roto, falta una extensión, tipo equivocado, `specversion` desconocido | Error `permanent` con el código del sobre | los de [01-envelope.md §3.1](01-envelope.md) | `poison` |
 | `type` que no es el de la petición de esta operación | Error `permanent` | `INVALID_RPC_CALL` | `poison` |
-| Firma ausente, inválida o con clave desconocida (modo `require`) | Error `permanent` | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` | `invalid_signature` |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio (modo `require`) | Error `permanent` | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` | `invalid_signature` |
 | `time` a más de 300 s del reloj (modo `require`) | Error `permanent` | `STALE_REQUEST` | `stale_request` |
 | `data` que no cumple el esquema (L3) | Error `permanent`, **sin invocar al handler**; **todas** las rutas, **ningún valor** | `INVALID_SCHEMA` | `invalid_schema` |
 | La respuesta del handler no cumple su esquema (L3) | Error `permanent`: el fallo es **del que responde**, no de quien llama | `INVALID_SCHEMA` | `invalid_schema` |
@@ -636,7 +636,7 @@ cuál.
 | `data` no cumple el esquema de la petición o de la respuesta | `INVALID_SCHEMA` |
 | Clasificación fuera del enum | `INVALID_DATACLASSIFICATION` |
 | La ACL deniega la petición o la suscripción | `PERMISSION_DENIED` ([04-errors.md §5](04-errors.md)) |
-| Firma ausente, inválida o con clave desconocida | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` |
 | Sobre ilegible o incompleto | Los de [01-envelope.md §3.1](01-envelope.md) |
 
 `NOT_PROVISIONED` **no aplica**: no hay streams ni consumidores que aprovisionar. Un dueño sin permiso de

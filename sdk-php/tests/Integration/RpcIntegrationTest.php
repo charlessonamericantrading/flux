@@ -652,17 +652,19 @@ final class RpcIntegrationTest extends BrokerTestCase
     {
         $caller = \Flux\Signing\Keys::generateKeyPair();
         $owner = \Flux\Signing\Keys::generateKeyPair();
-        $public = ['pedidos-api-1' => $caller['publicKeyPem'], 'crm-api-1' => $owner['publicKeyPem']];
+        $other = \Flux\Signing\Keys::generateKeyPair();
+        $public = ['pedidos-api-1' => $caller['publicKeyPem'], 'crm-api-1' => $owner['publicKeyPem'], 'facturacion-api-1' => $other['publicKeyPem']];
 
         return [
             ['privateKey' => $owner['privateKeyPem'], 'keyId' => 'crm-api-1', 'publicKeys' => $public, 'verify' => 'require'],
             new SigningOptions(privateKey: $caller['privateKeyPem'], keyId: 'pedidos-api-1', publicKeys: $public, verify: VerificationMode::Require),
+            new SigningOptions(privateKey: $other['privateKeyPem'], keyId: 'facturacion-api-1', publicKeys: $public, verify: VerificationMode::Require),
         ];
     }
 
     public function testFirmaRequireIdaYVueltaFirmadasUnaPeticionSinFirmaLaRechazaQuienResponde(): void
     {
-        [$workerSigning, $callerSigning] = self::firmas();
+        [$workerSigning, $callerSigning, $facturacionSigning] = self::firmas();
         $w = $this->worker([self::OP => 'echo'], ['signing' => $workerSigning]);
         $w->waitLine('ready');
         $firmado = $this->bus('pedidos-api', ['signing' => $callerSigning]);
@@ -677,7 +679,7 @@ final class RpcIntegrationTest extends BrokerTestCase
         // y al revés: quien llama, en `require`, verifica la respuesta. Un responder sin firma la deja sin firmar y quien llama la rechaza.
         $sinFirmar = $this->worker([self::OBTENER => 'echo'], ['instance' => 'sin-firma']);
         $sinFirmar->waitLine('ready');
-        $facturacion = $this->bus('facturacion-api', ['signing' => $callerSigning]);
+        $facturacion = $this->bus('facturacion-api', ['signing' => $facturacionSigning]);
         $e = self::capturar(fn () => $facturacion->request(self::OBTENER, ['clienteId' => 'cli-1']));
         self::assertInstanceOf(RpcPermanentException::class, $e, $e === null ? 'devolvió' : $e::class . ': ' . $e->getMessage());
         self::assertSame('MISSING_SIGNATURE', $e->errorCode);

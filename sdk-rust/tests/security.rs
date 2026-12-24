@@ -38,6 +38,15 @@ use serde_json::json;
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// `FLUX_REQUIRE_BROKER` definida y distinta de `0`/vacío.
+/// El durable de un servicio de estos tests: todos conectan con el tenant `acme`, así que lo lleva
+/// en el nombre (02-naming.md §4).
+fn durable_de(service: &str, subject: &str) -> String {
+    format!(
+        "{}__acme",
+        flux::durable_name(service, subject).expect("durable")
+    )
+}
+
 fn broker_required() -> bool {
     std::env::var("FLUX_REQUIRE_BROKER").is_ok_and(|v| !v.is_empty() && v != "0")
 }
@@ -252,7 +261,7 @@ impl Perms {
     fn consumer(service: &str, subject: &str) -> Self {
         let domain = subject.split('.').next().expect("dominio");
         let evt = flux::stream_name(domain);
-        let durable = flux::durable_name(service, subject).expect("durable");
+        let durable = durable_de(service, subject);
         Self {
             publish: vec![
                 format!("$JS.API.STREAM.INFO.{evt}"),
@@ -386,7 +395,7 @@ async fn provision_consumer(ops: &async_nats::Client, service: &str, subject: &s
     jetstream::new(ops.clone())
         .create_consumer_on_stream(
             consumer::pull::Config {
-                durable_name: Some(flux::durable_name(service, subject).expect("durable")),
+                durable_name: Some(durable_de(service, subject)),
                 filter_subject: subject.to_string(),
                 ack_policy: consumer::AckPolicy::Explicit,
                 ack_wait: flux::DEFAULT_ACK_WAIT,
@@ -415,7 +424,7 @@ async fn consumer_state(
         .await
         .expect("stream");
     let info = stream
-        .consumer_info(flux::durable_name(service, subject).expect("durable"))
+        .consumer_info(durable_de(service, subject))
         .await
         .expect("info del consumidor");
     (
@@ -1088,7 +1097,7 @@ async fn c_consumidor_no_aprovisionado_y_sin_permiso_de_crear() {
     assert_not_provisioned(
         &err,
         flux::ResourceKind::Consumer,
-        "facturacion-api__pedidos_pedido_v1_creado",
+        "facturacion-api__pedidos_pedido_v1_creado__acme",
         t,
     );
 }
@@ -1169,7 +1178,7 @@ fn publicados_por(seen: &Arc<Mutex<Vec<Seen>>>, servicio: &str) -> Vec<String> {
 #[tokio::test]
 async fn c_info_antes_de_crear_en_los_dos_sentidos() {
     let bin = broker_bin!();
-    let durable = flux::durable_name("facturacion-api", SUBJECT).expect("durable");
+    let durable = durable_de("facturacion-api", SUBJECT);
     let info = format!("$JS.API.CONSUMER.INFO.EVT_PEDIDOS.{durable}");
     let create = format!("$JS.API.CONSUMER.CREATE.EVT_PEDIDOS.{durable}.{SUBJECT}");
 
@@ -1290,7 +1299,7 @@ async fn c_sin_permiso_de_consultar_el_consumidor_es_permission_denied() {
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert!(matches!(err, FluxError::PermissionDenied { .. }), "{err:?}");
     assert_eq!(err.code(), Some("PERMISSION_DENIED"));
-    let durable = flux::durable_name("facturacion-api", SUBJECT).expect("durable");
+    let durable = durable_de("facturacion-api", SUBJECT);
     assert!(
         err.to_string().contains(&format!(
             "Publish to \"$JS.API.CONSUMER.INFO.EVT_PEDIDOS.{durable}\""
@@ -1412,7 +1421,7 @@ async fn escenario_espia(bin: &Path, espia_sub: &[&str]) -> Espia {
     assert!(wait_for(Duration::from_secs(5), || !calls.lock().unwrap().is_empty()).await);
 
     // El espía también intenta pedir mensajes del consumidor ajeno (evidencia A-8).
-    let durable = flux::durable_name("facturacion-api", SUBJECT).expect("durable");
+    let durable = durable_de("facturacion-api", SUBJECT);
     let _ = tokio::time::timeout(
         Duration::from_millis(400),
         espia.request(
@@ -1453,7 +1462,7 @@ async fn d_el_espia_confinado_no_lee_nada() {
         "Subscription to \"_INBOX.>\"",
         "Subscription to \"_INBOX.facturacion-api.>\"",
         "Subscription to \"pedidos.>\"",
-        "Publish to \"$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado\"",
+        "Publish to \"$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado__acme\"",
     ] {
         assert!(
             r.violaciones.iter().any(|v| v.contains(denegado)),
@@ -1598,7 +1607,7 @@ async fn e_el_aislamiento_estricto_de_tenant_funciona_bajo_acl() {
             .get_stream("EVT_PEDIDOS")
             .await
             .expect("stream")
-            .consumer_info("facturacion-api__pedidos_pedido_v1_creado")
+            .consumer_info("facturacion-api__pedidos_pedido_v1_creado__acme")
             .await
             .is_err(),
         "strict sin tenant no debe haber creado ningún consumidor"
@@ -2446,7 +2455,7 @@ async fn g_sin_permiso_de_pull_subscribe_falla_con_permission_denied() {
 
     // Accionable: el subject denegado COMPLETO y sin normalizar, lo que se intentaba y dónde
     // se arregla.
-    let durable = flux::durable_name("facturacion-api", SUBJECT).expect("durable");
+    let durable = durable_de("facturacion-api", SUBJECT);
     let denegado = format!("$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.{durable}");
     let texto = err.to_string();
     assert!(
@@ -2575,7 +2584,7 @@ async fn g_la_sonda_del_pull_es_inocua_y_un_pull_valido_no_lo_seria() {
         .expect("publicar")
         .await
         .expect("acuse");
-    let durable = flux::durable_name("facturacion-api", SUBJECT).expect("durable");
+    let durable = durable_de("facturacion-api", SUBJECT);
     let pull = format!("$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.{durable}");
     let info = || async {
         js.get_stream("EVT_PEDIDOS")

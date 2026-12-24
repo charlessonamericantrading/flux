@@ -58,7 +58,7 @@ final class SecurityIntegrationTest extends BrokerTestCase
     {
         $productor = $this->bus('pedidos-api');
         $recibidos = [];
-        $consumidor = $this->bus('inventario-api');
+        $consumidor = $this->bus('inventario-api', ['tenantId' => null]);
         $consumidor->subscribe('pedidos.pedido.v1.creado', function (FluxEvent $e, HandlerContext $ctx) use (&$recibidos): void {
             $recibidos[] = $e;
         });
@@ -81,7 +81,7 @@ final class SecurityIntegrationTest extends BrokerTestCase
     public function testUnEventoPermanenteVaALaDlqSinReintentos(): void
     {
         $productor = $this->bus('pedidos-api');
-        $consumidor = $this->bus('facturacion-api');
+        $consumidor = $this->bus('facturacion-api', ['tenantId' => null]);
         $consumidor->subscribe('pedidos.pedido.v1.cancelado', static function (): void {
             throw new PermanentError('pedido ya cancelado', 'PEDIDO_YA_CANCELADO');
         });
@@ -209,7 +209,7 @@ final class SecurityIntegrationTest extends BrokerTestCase
     public function testSubscribeFallaConPermissionDeniedSiSeDeniegaElPull(): void
     {
         $logger = new ArrayLogger();
-        $bus = $this->bus('pedidos-api', [], self::$broker->variantSeed('sin-pull'), $logger);
+        $bus = $this->bus('pedidos-api', ['tenantId' => null], self::$broker->variantSeed('sin-pull'), $logger);
         [$ms, $error] = self::medir(fn () => $bus->subscribe(self::SUBJECT_AJUSTADO, static function (): void {}));
 
         self::assertInstanceOf(PermissionDeniedException::class, $error, 'el pull denegado deja un consumidor inerte que parece sano: DEBE fallar');
@@ -223,7 +223,7 @@ final class SecurityIntegrationTest extends BrokerTestCase
     {
         // El otro sentido: ninguna denegación que no existe.
         $logger = new ArrayLogger();
-        $bus = $this->bus('pedidos-api', [], null, $logger);
+        $bus = $this->bus('pedidos-api', ['tenantId' => null], null, $logger);
         $sub = $bus->subscribe(self::SUBJECT_AJUSTADO, static function (): void {});
 
         self::assertSame(self::PEDIDOS_DURABLE, $sub->durable);
@@ -233,7 +233,7 @@ final class SecurityIntegrationTest extends BrokerTestCase
     public function testElAckDenegadoSeRegistraUnaVezPorSubjectYElEventoNoQuedaConfirmado(): void
     {
         $logger = new ArrayLogger();
-        $bus = $this->bus('pedidos-api', [], self::$broker->variantSeed('sin-ack'), $logger);
+        $bus = $this->bus('pedidos-api', ['tenantId' => null], self::$broker->variantSeed('sin-ack'), $logger);
         $bus->subscribe(self::SUBJECT_AJUSTADO, static function (): void {});
         $inventario = $this->bus('inventario-api');
         $inventario->publish(self::SUBJECT_AJUSTADO, ['sku' => 'A-1']);
@@ -259,7 +259,7 @@ final class SecurityIntegrationTest extends BrokerTestCase
     public function testSinPermisoDeConsultarElConsumidorEsPermissionDeniedYNoNotProvisioned(): void
     {
         // La frontera de 04-errors.md §5: si ni siquiera se puede CONSULTAR el recurso no se sabe si falta. El consumidor EXISTE.
-        $bus = $this->bus('pedidos-api', [], self::$broker->variantSeed('sin-info-consumidor'));
+        $bus = $this->bus('pedidos-api', ['tenantId' => null], self::$broker->variantSeed('sin-info-consumidor'));
         [, $error] = self::medir(fn () => $bus->subscribe(self::SUBJECT_AJUSTADO, static function (): void {}));
 
         self::assertInstanceOf(PermissionDeniedException::class, $error, (string) $error);

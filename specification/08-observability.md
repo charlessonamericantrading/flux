@@ -43,7 +43,8 @@ code     = el código estable de la clasificación   ("HTTP_503", "PEDIDO_YA_CAN
 attempt  = 1..max_deliver
 ```
 
-`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando.
+`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando. **DEBE** cambiar con cada caída y cada vuelta, no solo en `connect()` y
+`close()`: una métrica fija en `1` con el broker muerto es peor que no tenerla ([03-delivery.md §6](03-delivery.md)).
 
 **`invalid_schema` e `invalid_signature` NO son opcionales.** Un SDK **DEBE** emitirlos
 siempre que un evento muera por esas causas, incluido cuando `publish()` **lanza**.
@@ -66,6 +67,9 @@ sirve al desarrollador que la provoca; la métrica, a quien opera el ecosistema.
   [04-errors.md](04-errors.md) exige códigos estables para `dlqerror`.
 - **NUNCA** se etiqueta con `tenantid`, `id` ni `correlationid`. Un tenant nuevo no
   debe crear series temporales nuevas; para eso están las trazas.
+
+- **La etiqueta `consumer` es el durable sin el sufijo de tenant ni el de réplica**, también en los eventos, y `flux_consumer_pending` es la
+  suma de los durables de la serie (§2.4).
 
 > La cardinalidad no avisa: el sistema funciona en desarrollo con tres tenants y muere
 > en producción con diez mil. Y el fallo se manifiesta como "Prometheus se ha quedado
@@ -203,7 +207,7 @@ exactamente siete, y una capacidad opcional no puede cambiar esa cuenta (la de e
 | `retryable` / `permanent` | El handler falló con un error de esa clase (un error **desconocido** es `permanent`) |
 | `poison` | La petición **no se pudo interpretar**, o no traía subject de respuesta. **Es lo que debe despertar a alguien**: alguien publica a mano, o hay un SDK roto |
 | `invalid_schema` | La petición no cumple su esquema, o la respuesta del handler no cumple el suyo |
-| `invalid_signature` | Firma ausente o inválida en modo `require` |
+| `invalid_signature` | Firma ausente, inválida o de otro servicio en modo `require` |
 | `stale_request` | `STALE_REQUEST`: `time` a más de 300 s |
 
 **`invalid_schema` se emite también cuando la llamada lanza**, por la misma razón que en [§2.1](#21-valores-de-las-etiquetas).

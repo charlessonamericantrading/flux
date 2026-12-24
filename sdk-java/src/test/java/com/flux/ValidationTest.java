@@ -42,7 +42,7 @@ class ValidationTest {
      * del repositorio, y cualquier ruta relativa fija es correcta en uno de los dos casos y
      * silenciosamente incorrecta en el otro.
      */
-    private static Path repoRoot() {
+    static Path repoRoot() {
         Path dir = Path.of("").toAbsolutePath();
         for (int i = 0; i < 6 && dir != null; i++) {
             if (Files.exists(dir.resolve("protocol.json"))) {

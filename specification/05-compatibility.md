@@ -28,6 +28,18 @@ nadie haya leído esta página. El enrutado es el mecanismo de aplicación.
 Dentro de `v1`, todo cambio **DEBE** ser BACKWARD-compatible: **un consumidor escrito
 contra 1.0.0 debe seguir funcionando con 1.9.0 sin tocar una línea.**
 
+**Quien valida al leer también tiene que cumplirlo.** Los esquemas se cierran con `additionalProperties: false`, y el lector lleva los suyos en su
+propio despliegue, así que un `1.1.0` con un campo nuevo no existe en el bundle de quien sigue en `1.0.0`. Validarlo a la letra mandaba a la DLQ el
+100 % de los eventos de un cambio «compatible» (A-271). Un SDK L3, al **leer** (un evento, un estado o la respuesta de una petición), **DEBE**:
+
+1. Si su bundle tiene **ese** `dataschema`, validar con él, tal cual.
+2. Si no, pero conoce **el mismo contrato y el mismo mayor**, validar con el MINOR más alto que tenga en **modo lector**: las propiedades que
+   no conoce se aceptan, y un enum con `x-extensible-enum: true` admite cualquier valor de su tipo. Todo lo demás —campos
+   obligatorios, tipos, patrones— se exige igual.
+3. Si no conoce el contrato o el mayor, `SCHEMA_NOT_FOUND`, como siempre.
+
+Al **escribir** no cambia nada: se valida con el esquema exacto. El modo lector no se publica ni se guarda: lo deriva el SDK del esquema cerrado.
+
 ### 2.1 Permitido (sube MINOR)
 
 | Cambio | Condición |

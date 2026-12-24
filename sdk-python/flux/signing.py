@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Mapping, TypeVar
 
@@ -31,6 +32,7 @@ __all__ = [
     "Signer",
     "Verifier",
     "create_signer",
+    "signing_key_service",
     "create_verifier",
     "generate_key_pair",
 ]
@@ -99,6 +101,29 @@ def _crypto() -> tuple[Any, Any]:
             ) from cause
         _ed25519_module, _serialization_module = ed25519, serialization
     return _ed25519_module, _serialization_module
+
+
+_KEY_ID = re.compile(r"([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9]+")
+
+
+def signing_key_service(key_id: str) -> str | None:
+    """
+    El servicio dueño de un `signkeyid` (`pedidos-api-3` → `pedidos-api`), o `None` si no
+    tiene la forma `<servicio>-<n>` — 07-signing.md §4.
+    """
+    m = _KEY_ID.fullmatch(key_id)
+    return m.group(1) if m else None
+
+
+def _key_owns_source(key_id: str, source: str) -> bool:
+    """Si `source` (`/<entorno>/<servicio>`) es del dueño de la clave — 07-signing.md §5.2."""
+    partes = source.split("/")
+    return (
+        len(partes) == 3
+        and partes[0] == ""
+        and partes[1] != ""
+        and partes[2] == signing_key_service(key_id)
+    )
 
 
 # ─── Payload firmado ─────────────────────────────────────────────────────────
@@ -200,37 +225,55 @@ class Verifier:
     def mode(self) -> VerificationMode:
         return self._mode
 
-    def _fail(self, code: str, message: str) -> None:
+    def _fail(self, code: str, message: str) -> str:
         if self._mode == "require":
             raise PoisonError(message, code=code)
         # `warn` existe porque adoptar la firma en un ecosistema en marcha exige un
         # periodo en el que unos productores firman y otros no. Pasar directo a
         # `require` convierte en POISON todo evento de un servicio aún no migrado.
         self._logger.warning("[flux] %s", message)
+        return code
 
-    def check(self, event: FluxEvent[Any]) -> None:
-        """Lanza `PoisonError` en modo `require`; registra y acepta en modo `warn`."""
+    def check(self, event: FluxEvent[Any]) -> str | None:
+        """
+        Lanza `PoisonError` en modo `require`; registra y acepta en modo `warn`.
+
+        Devuelve el código que `require` habría rechazado, o `None` si la firma es buena.
+        Quien llama DEBE contarlo como `outcome="invalid_signature"`: sin esa métrica, `warn`
+        no sirve para pilotar la migración — 07-signing.md §7.1.
+        """
         if event.signature is None:
-            self._fail("MISSING_SIGNATURE", f"evento {event.id} sin firma")
-            return
+            return self._fail("MISSING_SIGNATURE", f"evento {event.id} sin firma")
 
         key = self._keys.get(event.signkeyid) if event.signkeyid else None
         if key is None:
             # Una clave desconocida NO es lo mismo que una retirada: si el id no está en
             # el mapa, el operador olvidó conservarla o el evento viene de fuera.
-            self._fail(
+            return self._fail(
                 "UNKNOWN_SIGNING_KEY",
                 f"evento {event.id} firmado con signkeyid={event.signkeyid!r}, que no está "
                 f"entre las claves conocidas. ¿Se retiró sin conservar la pública?",
             )
-            return
 
         try:
             key.verify(_unb64url(event.signature), _signable_payload(event))
         except Exception:
             # Cualquier fallo —firma alterada, base64 corrupto, evento manipulado— es el
             # mismo hecho para el operador: esos bytes no los firmó esa clave.
-            self._fail("INVALID_SIGNATURE", f"la firma del evento {event.id} no verifica")
+            return self._fail(
+                "INVALID_SIGNATURE", f"la firma del evento {event.id} no verifica"
+            )
+
+        # La firma es buena, pero ¿de quién? Sin esto, cualquier servicio con una clave
+        # válida puede firmar eventos en nombre de otro — 07-signing.md §5.2.
+        if not _key_owns_source(str(event.signkeyid), event.source):
+            return self._fail(
+                "SIGNING_KEY_MISMATCH",
+                f"evento {event.id} con source={event.source!r}, firmado con "
+                f"{event.signkeyid!r}, que es la clave de otro servicio: alguien publica en "
+                f"su nombre",
+            )
+        return None
 
 
 def create_verifier(

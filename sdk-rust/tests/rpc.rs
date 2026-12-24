@@ -2788,10 +2788,18 @@ mod firma {
                 Some((k.crm_priv.clone(), "crm-1")),
                 "",
             ),
+            (
+                "firmada bien por `crm`, en nombre de otro servicio",
+                Some((k.crm_priv.clone(), "crm-1")),
+                "SIGNING_KEY_MISMATCH",
+            ),
         ];
         for (nombre, firmante, esperado) in casos {
             let tarea = responder_en_bruto(&broker.url(), OBTENER, move |peticion| {
-                let e = respuesta_buena(peticion);
+                let mut e = respuesta_buena(peticion);
+                if esperado != "SIGNING_KEY_MISMATCH" {
+                    e.source = "/produccion/crm".into();
+                }
                 let e = match &firmante {
                     Some((privada, id)) => {
                         Signer::new(&SigningOptions::default().with_private_key(privada, *id))

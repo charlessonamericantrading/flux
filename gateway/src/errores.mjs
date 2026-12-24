@@ -123,7 +123,7 @@ export function traducir(e) {
     return errorEdge("EDGE_INVALID_REQUEST", mensaje);
   }
   if (e instanceof EnvelopeError) {
-    // El SDK dice «supera el límite» cuando el EVENTO (el sobre y `data`) pasa de 1 MiB: es un cuerpo grande aunque el HTTP
+    // El SDK dice «supera el límite» cuando el EVENTO (el sobre y `data`) pasa del suyo, 1 MiB menos 8 KiB: es un cuerpo grande aunque el HTTP
     // estuviera por debajo del límite (A-152). Un test fija el texto del SDK, para que un cambio no lo convierta en un 422.
     return /supera el l[ií]mite/.test(mensaje) ? errorEdge("EDGE_BODY_TOO_LARGE", mensaje) : errorEdge("EDGE_INVALID_REQUEST", mensaje);
   }

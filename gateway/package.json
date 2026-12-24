@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node src/index.mjs",
     "check": "node src/index.mjs --check",
-    "test": "node --test --test-force-exit --test-concurrency=1 test/*.test.mjs"
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
   },
   "dependencies": {
     "@flux/sdk": "file:../sdk-node"

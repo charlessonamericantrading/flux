@@ -8,6 +8,7 @@ export {
   connect,
   FluxBus,
   ConsumerConfigMismatchError,
+  InvalidReplicaError,
   TenantIsolationError,
 } from "./client.js";
 export type {
@@ -64,10 +65,12 @@ export type { ExternalIdInput } from "./external-id.js";
 export {
   CONSUMER_DEFAULTS,
   STREAM_DEFAULTS,
+  MAX_EVENT_BYTES,
   MAX_MESSAGE_BYTES,
   SUBJECT_PATTERN,
   InvalidSubjectError,
   InvalidServiceNameError,
+  InvalidTenantFilterError,
   SERVICE_PATTERN,
   parseSubject,
   isValidSubject,

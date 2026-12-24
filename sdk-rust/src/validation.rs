@@ -47,6 +47,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -257,7 +258,94 @@ impl ValidationOptions {
 pub struct Validator {
     mode: ValidationMode,
     compiled: HashMap<String, jsonschema::Validator>,
+    /// El MINOR más alto de cada contrato y mayor, para leer con él lo que un productor más nuevo
+    /// escribió: la clave es (URI sin versión, mayor).
+    readers: HashMap<(String, u64), Reader>,
     logger: Option<LogFn>,
+}
+
+/// Un esquema que se usa en **modo lector** — 05-compatibility.md §2.
+struct Reader {
+    version: [u64; 3],
+    schema: Value,
+    /// Se compila la primera vez que hace falta: en un despliegue al día, nunca.
+    compiled: OnceLock<Option<jsonschema::Validator>>,
+}
+
+/// `…/<evento>/1.2.0.json` → (`…/<evento>`, [1, 2, 0]).
+fn family(uri: &str) -> Option<(&str, [u64; 3])> {
+    let (prefix, file) = uri.rsplit_once('/')?;
+    let mut numbers = file
+        .strip_suffix(".json")?
+        .split('.')
+        .map(str::parse::<u64>);
+    let version = [
+        numbers.next()?.ok()?,
+        numbers.next()?.ok()?,
+        numbers.next()?.ok()?,
+    ];
+    numbers.next().is_none().then_some((prefix, version))
+}
+
+/// El esquema cerrado, abierto para leer: se aceptan las propiedades que no conoce y cualquier
+/// valor (de su tipo) en un enum extensible. Lo demás se exige igual. Solo se tocan posiciones de
+/// esquema: dentro de `const`, `default` o `examples` hay datos, no reglas. `not` e `if` se dejan:
+/// relajarlos los volvería **más** estrictos.
+fn relax(schema: &mut Value) {
+    let Value::Object(map) = schema else { return };
+    for keyword in ["additionalProperties", "unevaluatedProperties"] {
+        if map.get(keyword) == Some(&Value::Bool(false)) {
+            map.shift_remove(keyword);
+        }
+    }
+    if map.get("x-extensible-enum") == Some(&Value::Bool(true)) {
+        if let Some(Value::Array(values)) = map.shift_remove("enum") {
+            if !map.contains_key("type") {
+                let mut types: Vec<Value> = Vec::new();
+                for v in &values {
+                    let t = Value::from(match v {
+                        Value::Null => "null",
+                        Value::Bool(_) => "boolean",
+                        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                        Value::Object(_) => "object",
+                    });
+                    if !types.contains(&t) {
+                        types.push(t);
+                    }
+                }
+                map.insert("type".to_string(), Value::Array(types));
+            }
+        }
+    }
+    for (keyword, value) in map.iter_mut() {
+        match keyword.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Value::Object(children) = value {
+                    children.values_mut().for_each(relax);
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Value::Array(children) = value {
+                    children.iter_mut().for_each(relax);
+                }
+            }
+            "items" => match value {
+                Value::Array(children) => children.iter_mut().for_each(relax),
+                child => relax(child),
+            },
+            "additionalItems"
+            | "contains"
+            | "then"
+            | "else"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems" => relax(value),
+            _ => {}
+        }
+    }
 }
 
 impl std::fmt::Debug for Validator {
@@ -310,9 +398,28 @@ impl Validator {
             compiled.insert(uri.clone(), validator);
         }
 
+        let mut readers: HashMap<(String, u64), Reader> = HashMap::new();
+        for (uri, schema) in &bundle.schemas {
+            let Some((prefix, version)) = family(uri) else {
+                continue;
+            };
+            let key = (prefix.to_string(), version[0]);
+            if readers.get(&key).is_none_or(|r| r.version < version) {
+                readers.insert(
+                    key,
+                    Reader {
+                        version,
+                        schema: schema.clone(),
+                        compiled: OnceLock::new(),
+                    },
+                );
+            }
+        }
+
         Ok(Some(Self {
             mode: options.mode,
             compiled,
+            readers,
             logger,
         }))
     }
@@ -325,7 +432,19 @@ impl Validator {
     /// y [`FluxError::SchemaNotFound`] si el `dataschema` no está en el bundle. En modo
     /// `warn` ninguna de las dos: se registran y se devuelve `Ok`.
     pub fn validate(&self, event: &Event, subject: &str) -> Result<(), FluxError> {
-        self.run(event, subject, false)
+        self.run(event, subject, false, false)
+    }
+
+    /// Como [`Validator::validate`], **al leer**: si el `dataschema` no está en el bundle pero sí
+    /// otro MINOR del mismo contrato y mayor, se valida con el más alto en modo lector
+    /// (05-compatibility.md §2). Sin eso, un MINOR compatible mandaba a la DLQ todo lo que un
+    /// consumidor sin actualizar recibiera (A-271).
+    ///
+    /// # Errores
+    ///
+    /// Los de [`Validator::validate`].
+    pub(crate) fn validate_read(&self, event: &Event, subject: &str) -> Result<(), FluxError> {
+        self.run(event, subject, false, true)
     }
 
     /// Como [`Validator::validate`], para una **entrada de estado**: el mensaje de cada error
@@ -342,7 +461,37 @@ impl Validator {
     ///
     /// Los de [`Validator::validate`].
     pub(crate) fn validate_state(&self, event: &Event, contract: &str) -> Result<(), FluxError> {
-        self.run(event, &format!("state.{contract}"), true)
+        self.run(event, &format!("state.{contract}"), true, false)
+    }
+
+    /// [`Validator::validate_state`] al leer: con modo lector, como [`Validator::validate_read`].
+    pub(crate) fn validate_state_read(
+        &self,
+        event: &Event,
+        contract: &str,
+    ) -> Result<(), FluxError> {
+        self.run(event, &format!("state.{contract}"), true, true)
+    }
+
+    /// La respuesta de una petición, **en quien la recibe**. `local` es el esquema de la respuesta
+    /// según el bundle propio y `declared` el que trae el mensaje, que solo cuenta si es del mismo
+    /// contrato y mayor: si está en el bundle se usa tal cual, y si no, modo lector.
+    pub(crate) fn validate_rpc_reply(
+        &self,
+        operation: &str,
+        local: &str,
+        declared: &str,
+        data: &serde_json::value::RawValue,
+    ) -> Result<bool, FluxError> {
+        let same_family = match (family(local), family(declared)) {
+            (Some((a, x)), Some((b, y))) => a == b && x[0] == y[0],
+            _ => false,
+        };
+        let uri = if same_family { declared } else { local };
+        match self.check_raw(operation, uri, data.get(), true, true) {
+            None => Ok(true),
+            Some(error) => self.report(error).map(|()| false),
+        }
     }
 
     /// ¿Tiene compilado el esquema `uri`? Lo usa `respond()` para fallar al arrancar con un bundle
@@ -370,7 +519,7 @@ impl Validator {
         schema_uri: &str,
         data: &serde_json::value::RawValue,
     ) -> Result<bool, FluxError> {
-        match self.check_raw(operation, schema_uri, data.get(), true) {
+        match self.check_raw(operation, schema_uri, data.get(), true, false) {
             None => Ok(true),
             // En `strict` lanza; en `warn` registra y devuelve `false`: el llamante cuenta el
             // fallo (`outcome="invalid_schema"`) aunque deje seguir al handler — §5.2.
@@ -378,8 +527,20 @@ impl Validator {
         }
     }
 
-    fn run(&self, event: &Event, subject: &str, redact: bool) -> Result<(), FluxError> {
-        match self.check_raw(subject, &event.dataschema, event.data.get(), redact) {
+    fn run(
+        &self,
+        event: &Event,
+        subject: &str,
+        redact: bool,
+        reading: bool,
+    ) -> Result<(), FluxError> {
+        match self.check_raw(
+            subject,
+            &event.dataschema,
+            event.data.get(),
+            redact,
+            reading,
+        ) {
             None => Ok(()),
             Some(error) => self.report(error),
         }
@@ -392,8 +553,13 @@ impl Validator {
         dataschema: &str,
         data: &str,
         redact: bool,
+        reading: bool,
     ) -> Option<FluxError> {
-        let Some(validator) = self.compiled.get(dataschema) else {
+        let found = self
+            .compiled
+            .get(dataschema)
+            .or_else(|| reading.then(|| self.reader(dataschema)).flatten());
+        let Some(validator) = found else {
             return Some(FluxError::SchemaNotFound(SchemaNotFoundError {
                 subject: subject.to_string(),
                 dataschema: dataschema.to_string(),
@@ -441,6 +607,20 @@ impl Validator {
             dataschema: dataschema.to_string(),
             errors,
         }))
+    }
+
+    /// El validador en modo lector para un `dataschema` que no está en el bundle.
+    fn reader(&self, dataschema: &str) -> Option<&jsonschema::Validator> {
+        let (prefix, version) = family(dataschema)?;
+        let reader = self.readers.get(&(prefix.to_string(), version[0]))?;
+        reader
+            .compiled
+            .get_or_init(|| {
+                let mut schema = reader.schema.clone();
+                relax(&mut schema);
+                jsonschema::options().build(&schema).ok()
+            })
+            .as_ref()
     }
 
     /// En `strict` devuelve el error; en `warn` lo registra y sigue.

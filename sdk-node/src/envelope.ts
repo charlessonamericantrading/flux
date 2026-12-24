@@ -224,12 +224,13 @@ export function buildEvent<T>(input: BuildEventInput<T>): FluxEvent<T> {
 
 const encoder = new TextEncoder();
 
-export function serialize(event: FluxEvent): Uint8Array {
+export function serialize(event: FluxEvent, limit: number = MAX_MESSAGE_BYTES): Uint8Array {
   const bytes = encoder.encode(JSON.stringify(event));
-  if (bytes.byteLength > MAX_MESSAGE_BYTES) {
+  if (bytes.byteLength > limit) {
     // Fallar aquí y no en el broker: el mensaje del broker no dice qué hacer.
     throw new EnvelopeError(
-      `evento de ${bytes.byteLength} bytes supera el límite de ${MAX_MESSAGE_BYTES} (1 MiB). ` +
+      `evento de ${bytes.byteLength} bytes supera el límite de ${limit} ` +
+        `(${limit === MAX_MESSAGE_BYTES ? "1 MiB" : "1 MiB menos el sitio de las extensiones dlq*"}). ` +
         `Aplica claim-check: sube el contenido a almacenamiento de objetos y publica ` +
         `{ uri, sha256, bytes } en su lugar (01-envelope.md §6).`,
     );

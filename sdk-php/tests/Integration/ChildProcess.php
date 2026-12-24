@@ -89,6 +89,13 @@ final class ChildProcess
         return (string) @stream_get_contents($this->pipes[2]);
     }
 
+    /** Escribe en la entrada del hijo y la cierra. */
+    public function send(string $data): void
+    {
+        fwrite($this->pipes[0], $data);
+        fclose($this->pipes[0]);
+    }
+
     /** SIGTERM: la bandera de parada. El proceso termina la petición en curso y cierra ordenadamente. */
     public function terminate(): void
     {

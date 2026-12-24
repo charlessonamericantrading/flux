@@ -219,6 +219,36 @@ final class Protocol
         return $service . '__' . str_replace(['.', '-'], '_', $subject);
     }
 
+    /** 02-naming.md §4: el tenant que va en un nombre de NATS. */
+    private const TENANT_MAX_LENGTH = 64;
+
+    /**
+     * El durable de una suscripción filtrada por tenant:
+     * `facturacion-api__pedidos_pedido_v1_creado__acme`. Con `null`, el de `durableName()`.
+     *
+     * Un durable compartido REPARTE los mensajes: dos copias del servicio, una por tenant,
+     * confirmaban y descartaban cada una los de la otra — 24 de 100 perdidos sin error (A-261).
+     *
+     * @throws InvalidSubjectException
+     * @throws \InvalidArgumentException si el servicio o el tenant no pueden ir en un nombre de NATS
+     */
+    public static function durableNameForTenant(string $service, string $subject, ?string $tenantId): string
+    {
+        $base = self::durableName($service, $subject);
+        if ($tenantId === null) {
+            return $base;
+        }
+        if (strlen($tenantId) > self::TENANT_MAX_LENGTH || preg_match('/\A[a-z0-9]+(-[a-z0-9]+)*\z/', $tenantId) !== 1) {
+            throw new \InvalidArgumentException(
+                "el tenant \"{$tenantId}\" no puede ir en el nombre de un consumidor: minúsculas, dígitos y "
+                . 'guiones, ' . self::TENANT_MAX_LENGTH . ' caracteres como máximo (02-naming.md §4). Si no '
+                . 'puedes cambiarlo, pasa un `durable` explícito y distinto por tenant.'
+            );
+        }
+
+        return $base . '__' . str_replace('-', '_', $tenantId);
+    }
+
     /** @throws \InvalidArgumentException */
     public static function assertServiceName(string $service): void
     {

@@ -52,6 +52,9 @@ final class InMemoryTransport implements NatsTransport
      */
     public ?array $consumerConfigOverride = null;
 
+    /** Lo que lanzará `createDurableConsumer`: un broker que niega o no tiene el durable. */
+    public ?\Throwable $consumerError = null;
+
     /**
      * Si es `true`, `createDurableConsumer` devuelve `consumerConfigOverride` **tal cual**
      * en vez de fusionarlo sobre la config solicitada.
@@ -114,6 +117,13 @@ final class InMemoryTransport implements NatsTransport
 
     public function createDurableConsumer(string $stream, string $durable, array $config): array
     {
+        if ($this->consumerError !== null) {
+            throw $this->consumerError;
+        }
+        $existente = $this->consumers[$durable] ?? null;
+        if ($existente !== null && $existente['filter_subject'] !== $config['filter_subject']) {
+            return $existente;
+        }
         $this->consumers[$durable] = $config;
 
         if ($this->consumerConfigOverride === null) {

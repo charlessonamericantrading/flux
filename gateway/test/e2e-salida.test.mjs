@@ -41,7 +41,7 @@ describeBroker(describe, test, "entrega saliente: flux → HTTP firmado", () => 
   const recibidas = (id) => e.receptor.peticiones.filter((p) => p.idempotencyKey === id);
   const dlq = async () => mensajesDe(e.eco.ops.jsm, "DLQ_INVENTARIO");
   const enLaDlq = async (id) => (await dlq()).find((x) => x.id === id);
-  const durable = "tienda-web__inventario_stock_v1_ajustado";
+  const durable = "tienda-web__inventario_stock_v1_ajustado__acme";
   const pendientes = async () => {
     const i = await e.eco.ops.jsm.consumers.info("EVT_INVENTARIO", durable);
     return { ackPending: i.num_ack_pending, pending: i.num_pending };
@@ -276,7 +276,7 @@ describeBroker(describe, test, "entrega saliente: fallos de red", () => {
         assert.ok(!e.registroEntero().includes("/h?"), "no se registra la URL entera, solo el host");
         await dormir(500);
         assert.deepEqual(await mensajesDe(e.eco.ops.jsm, "DLQ_INVENTARIO"), [], "es reintentable: no va a la DLQ");
-        const i = await e.eco.ops.jsm.consumers.info("EVT_INVENTARIO", "tienda-web__inventario_stock_v1_ajustado");
+        const i = await e.eco.ops.jsm.consumers.info("EVT_INVENTARIO", "tienda-web__inventario_stock_v1_ajustado__acme");
         assert.equal(i.num_ack_pending + i.num_pending >= 1, true, "el evento sigue pendiente de reentrega");
         void ev;
       } finally {

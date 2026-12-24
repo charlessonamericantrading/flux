@@ -11,6 +11,7 @@ import { c, OK, FAIL, WARN, fmtDuration, table } from "./ui.mjs";
 import { auditarDlqDeEstado, auditarDurableEstado, auditarStreamEstado, dominioDeStream } from "./doctor-state.mjs";
 import { auditarStreamsRpc } from "./doctor-rpc.mjs";
 import { solapan } from "./rpc-model.mjs";
+import { canon } from "./state-model.mjs";
 
 const S = 1e9;
 
@@ -23,7 +24,6 @@ const CANON = {
 
 const SUBJECT_RE =
   /^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]*\.[a-z0-9]+(-[a-z0-9]+)*$/;
-const DURABLE_RE = /^[a-z0-9]+(-[a-z0-9]+)*__[a-z0-9_]+$/;
 
 /**
  * `json`: no imprime nada (lo hace quien llama con el resultado): la salida de una máquina no
@@ -55,8 +55,10 @@ export async function doctor(jsm, { verbose, json } = {}) {
   const evtStreams = streams.filter((s) => s.config.name.startsWith("EVT_"));
   const dlqStreams = streams.filter((s) => s.config.name.startsWith("DLQ_"));
   const estadoStreams = streams.filter((s) => s.config.name.startsWith("STATE_"));
+  const streamAvisos = streams.find((s) => s.config.name === canon().avisos);
   const otros = streams.filter(
     (s) =>
+      s !== streamAvisos &&
       !s.config.name.startsWith("EVT_") &&
       !s.config.name.startsWith("DLQ_") &&
       !s.config.name.startsWith("STATE_"),
@@ -122,6 +124,15 @@ export async function doctor(jsm, { verbose, json } = {}) {
         "Un stream sin límite es una base de datos que crece sin fin, con sus obligaciones de RGPD — 06-security.md §5",
       );
     }
+    if (/^(EVT|DLQ)_/.test(n) && !s.config.allow_msg_ttl) {
+      add(
+        "error",
+        n,
+        "allow_msg_ttl desactivado: rechaza todo evento confidential o restricted",
+        "Esos eventos llevan su caducidad (7 días y 24 h) en una cabecera que el broker no admite sin él: no se publican.\n" +
+          "`flux provision` lo activa sin tocar los mensajes — 02-naming.md §3.3, 06-security.md §5",
+      );
+    }
     if (n.startsWith("EVT_") && (s.config.duplicate_window ?? 0) === 0) {
       add(
         "warn",
@@ -165,6 +176,25 @@ export async function doctor(jsm, { verbose, json } = {}) {
   }
   for (const o of otros) {
     add("info", o.config.name, "no sigue la convención EVT_/DLQ_/STATE_", "02-naming.md §3");
+  }
+
+  // Un evento cuyo PROCESO muere al tratarlo no llega a la DLQ: solo queda el aviso de JetStream, y solo si alguien lo guarda.
+  if (evtStreams.length || estadoStreams.length) {
+    if (!streamAvisos) {
+      add(
+        "error",
+        canon().avisos,
+        "no existe: un evento abandonado tras agotar sus entregas no deja ningún rastro",
+        "`flux provision` lo crea, y `flux dlq rescue` pasa a la DLQ lo que guarde — 02-naming.md §3.4, 04-errors.md §4.2",
+      );
+    } else if (streamAvisos.state.messages > 0) {
+      add(
+        "error",
+        canon().avisos,
+        `${streamAvisos.state.messages} evento(s) abandonados sin rescatar`,
+        "Agotaron sus entregas sin que nadie los confirmara (¿murió el proceso?) y NO están en la DLQ. Ejecuta `flux dlq rescue`, y déjalo con --watch o en un cron — 04-errors.md §4.2",
+      );
+    }
   }
 
   // Todo dominio con estado necesita que su DLQ capture `dlq.state.<dom>.>` (10-state.md §6):
@@ -241,11 +271,11 @@ export async function doctor(jsm, { verbose, json } = {}) {
         for (const f of e.findings) add(f.level, target, f.message, f.hint);
         problemas.push(...e.problemas);
       }
-      if (cfg.durable_name && !DURABLE_RE.test(cfg.durable_name)) {
+      if (cfg.durable_name && !canon().reDurableEvento.test(cfg.durable_name)) {
         add(
           "warn",
           target,
-          "el durable no sigue <servicio>__<subject_con_guiones>",
+          "el durable no sigue <servicio>__<subject_con_guiones>[__<tenant>]",
           "Sin el patrón no se puede saber qué servicio lo tiene abierto — 02-naming.md §4",
         );
       }
