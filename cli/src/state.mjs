@@ -22,6 +22,7 @@ import { datosOcultos, redactarSobre } from "./privacidad.mjs";
 import {
   CAMPOS_DURABLE,
   ErrorEstado,
+  canon,
   configDurableEstado,
   diferenciasConfig,
   durableDe,
@@ -330,15 +331,18 @@ const legible = (campo, v) => {
  *   · NO crea un durable que no existe. Un nombre mal escrito dejaría un durable fantasma que
  *     acumula pendientes sin que nadie lo lea; si falta, se dice y se enseñan los que hay.
  */
-export async function stateResync(jsm, [servicioTxt, contratoTxt], { tenant, confirm, yes } = {}) {
+export async function stateResync(jsm, [servicioTxt, contratoTxt], { tenant, replica, confirm, yes } = {}) {
   const servicio = validarServicio(servicioTxt);
   const { contrato, dom } = validarContrato(contratoTxt);
   if (tenant !== undefined) validarTenant(tenant);
+  if (replica !== undefined && !(Number.isInteger(replica) && replica >= 0 && replica <= canon().maxReplica)) {
+    throw new ErrorEstado(null, `--replica debe ser un entero de 0 a ${canon().maxReplica}: el número de la copia del servicio (10-state.md §5.2)`);
+  }
   const stream = streamDe(dom);
-  const durable = durableDe(servicio, contrato, tenant);
+  const durable = durableDe(servicio, contrato, tenant, replica);
   const filtro = filtroDe(contrato, tenant);
   const deseada = configDurableEstado(durable, filtro);
-  const orden = `flux state resync ${servicio} ${contrato}${tenant ? ` --tenant ${tenant}` : ""}`;
+  const orden = `flux state resync ${servicio} ${contrato}${tenant ? ` --tenant ${tenant}` : ""}${replica === undefined ? "" : ` --replica ${replica}`}`;
 
   const info = await streamInfoOError(jsm, stream, { subjects_filter: filtro });
   const claves = Object.keys(info.state.subjects ?? {}).length;
@@ -358,7 +362,7 @@ export async function stateResync(jsm, [servicioTxt, contratoTxt], { tenant, con
         `  resync recrea un durable que existe; no inventa uno (un nombre mal escrito dejaría un durable fantasma).\n` +
         (suyos.length
           ? `  Durables de estado de «${servicio}» en ${stream}:\n${suyos.map((n) => `    ${n}`).join("\n")}\n` +
-            `  ¿Falta (o sobra) --tenant? El tenant va en el nombre del durable (10-state.md §5.2).`
+            `  ¿Falta (o sobra) --tenant o --replica? Van en el nombre del durable (10-state.md §5.2).`
           : `  «${servicio}» no tiene ningún durable de estado en ${stream}: ¿el nombre del servicio? ¿se aprovisionó (\`flux provision\`)?`),
     );
   }
@@ -448,9 +452,7 @@ export async function stateResync(jsm, [servicioTxt, contratoTxt], { tenant, con
   console.log(`  ${OK} durable recreado con la configuración canónica · pendientes: ${creado.num_pending}`);
   console.log(
     c.gray(
-      `\n  El servicio recibirá la foto completa por su handler. Un watch() que seguía conectado con nats.js 3.4.0\n` +
-        `  tarda unos 45 s en notarlo (recibe consumer_deleted y no vuelve a pedir hasta detectar la falta de\n` +
-        `  heartbeats): medido. Otros clientes pueden tardar más o requerir reiniciar el servicio.\n` +
+      `\n  El servicio recibirá la foto completa por su handler: los SDKs reabren solos un watch() que seguía conectado.\n` +
         `  Seguimiento: \`flux doctor\` (columna PEND del durable).`,
     ),
   );
@@ -463,7 +465,7 @@ export const USO_STATE =
   "uso: flux state <ls|get|resync>\n" +
   "  flux state ls <contrato> [--tenant t] [--json]\n" +
   "  flux state get <contrato> <tenant> <clave> [--show-data] [--json]\n" +
-  "  flux state resync <servicio> <contrato> [--tenant t] [--confirm]";
+  "  flux state resync <servicio> <contrato> [--tenant t] [--replica n] [--confirm]";
 
 /**
  * Espera a que stdout haya entregado todo lo escrito. Hacia una tubería llena (`| jq`, `| wc`)
@@ -499,7 +501,7 @@ async function despachar({ nc, jsm }, accion, args, opts) {
       if (args.length !== 2) {
         die("uso: flux state resync <servicio> <contrato> [--tenant t] [--confirm]   p.ej. flux state resync tienda-web clientes.cliente.v1 --tenant acme");
       }
-      return stateResync(jsm, args, { tenant: opts.tenant, confirm: opts.confirm, yes: opts.yes });
+      return stateResync(jsm, args, { tenant: opts.tenant, replica: opts.replica, confirm: opts.confirm, yes: opts.yes });
     }
     default:
       die(accion ? `acción desconocida: ${accion}\n${USO_STATE}` : USO_STATE);

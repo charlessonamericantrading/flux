@@ -55,6 +55,8 @@ function incoherencias(cfg, manifiesto, bundle) {
     const permisos = permisosDe(s);
     for (const d of c.deliveries) {
       if (d.kind === "event" && !s.subjects.includes(d.subject)) problemas.push(`${c.service}: entrega ${d.subject}, que el manifiesto no le concede en \`consumes\``);
+      // La conexión del cliente lleva su tenant, así que su durable es el de ese tenant (02-naming.md §4).
+      else if (d.kind === "event" && !s.subscriptions.find((x) => x.subject === d.subject).tenants?.includes(c.tenantId)) problemas.push(`${c.service}: entrega ${d.subject} del tenant ${c.tenantId}, que el manifiesto no declara en \`consumes[].tenants\``);
       if (d.kind === "state" && !s.watches.some((w) => w.contract === d.contract && (!w.tenants || w.tenants.includes(d.tenant)))) problemas.push(`${c.service}: entrega el estado de ${d.contract} (${d.tenant}), que el manifiesto no le concede en \`watches\``);
     }
     for (const t of c.tenants) if (t !== c.tenantId) void t; // los tenants adicionales los confina el broker (watches con tenants): no se comprueban aquí
@@ -100,6 +102,8 @@ describe("el ejemplo del gateway", () => {
       "un cliente que el manifiesto no conoce": (c) => { c.clients.push({ ...structuredClone(c.clients[0]), service: "otro-web", tokens: [{ id: "otro", sha256: "a".repeat(64) }], deliveries: [] }); },
       "un hook que publica en un dominio ajeno": (c) => { c.clients[2].hooks.pasarela.subject = "pedidos.pedido.v1.creado"; },
       "una entrega de un evento que no consume": (c) => { c.clients[0].deliveries[0].subject = "pedidos.pedido.v1.creado"; },
+      "una entrega de un evento sin su tenant en el manifiesto": (c, m) => { m.services.find((s) => s.name === "tienda-web").consumes = ["inventario.stock.v1.ajustado"]; },
+      "una entrega de un evento de otro tenant": (c, m) => { m.services.find((s) => s.name === "tienda-web").consumes[0].tenants = ["globex"]; },
       "una entrega de estado que no observa": (c) => { c.clients[1].deliveries = [{ contract: "catalogo.producto.v1", tenant: "acme", url: "https://x.example.com/h", secretEnv: "OTRO_SECRETO", allowClassifications: ["confidential"] }]; },
       "un cliente de borde del manifiesto sin su entrada en gateway.json": (c) => { c.clients.pop(); },
     };

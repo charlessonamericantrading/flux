@@ -1410,9 +1410,19 @@ struct BusIo<'a> {
 impl RequestIo for BusIo<'_> {
     async fn send(&self, payload: &[u8], timeout: Duration) -> Result<Incoming, FluxError> {
         let p = self.prepared;
+        // Sin conexión no se le entrega nada a `async-nats`: lo guardaría y la petición se
+        // ejecutaría al volver, minutos después de que quien llama recibiera su timeout (A-267).
+        let started = tokio::time::Instant::now();
+        if !self.bus.wait_connected(started + timeout).await {
+            return Err(FluxError::RpcTimeout {
+                operation: p.op.name_with_path(),
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        let left = timeout.saturating_sub(started.elapsed());
         let request = async_nats::Request::new()
             .payload(payload.to_vec().into())
-            .timeout(Some(timeout));
+            .timeout(Some(left));
         // **Carrera con la denegación.** Una petición denegada por la ACL NO falla rápido con
         // `async-nats`: el servidor descarta el mensaje, el `-ERR 'Permissions Violation'` llega
         // solo por el evento de la conexión y la petición espera su timeout entero (A-72). Sin esta
@@ -1521,6 +1531,28 @@ impl Bus {
         }
         #[cfg(not(feature = "validation"))]
         let _ = (op, side, data);
+        Ok(true)
+    }
+
+    /// La respuesta, en quien la recibe: con modo lector para un MINOR que no conoce
+    /// (05-compatibility.md §2).
+    #[cfg_attr(
+        not(feature = "validation"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
+    fn validate_reply_data(&self, op: &RpcOperation, reply: &Event) -> Result<bool, FluxError> {
+        #[cfg(feature = "validation")]
+        if let Some(validator) = &self.inner.validator {
+            let local = self.rpc_schema_uri(op, RpcSide::Reply)?;
+            return validator.validate_rpc_reply(
+                &op.name_with_path(),
+                &local,
+                &reply.dataschema,
+                &reply.data,
+            );
+        }
+        #[cfg(not(feature = "validation"))]
+        let _ = (op, reply);
         Ok(true)
     }
 
@@ -1697,7 +1729,7 @@ impl Bus {
     /// [`FluxError::PermissionDenied`] (la ACL lo deniega: en milisegundos, no por timeout),
     /// [`FluxError::RpcTimeout`] (**RETRYABLE y ambiguo**: la operación PUEDE haberse ejecutado),
     /// [`FluxError::RpcInvalidReply`] (lo que llegó no es la respuesta a esta petición), los de la firma
-    /// (`MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`) y, si quien responde falló, un
+    /// (`MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH`) y, si quien responde falló, un
     /// [`FluxError::Retryable`] o un [`FluxError::Permanent`] con **su** `code` y `message`: un handler de
     /// eventos que llama a una operación hereda la clasificación sin hacer nada.
     pub async fn request_with<T: Serialize + ?Sized>(
@@ -1779,7 +1811,7 @@ impl Bus {
                 if let Err(e) = self.verify_reply(&event) {
                     return (Err(e), false);
                 }
-                match self.validate_rpc_data(&prepared.op, RpcSide::Reply, &event.data) {
+                match self.validate_reply_data(&prepared.op, &event) {
                     Ok(true) => (Ok(event), false),
                     Ok(false) => {
                         self.log(

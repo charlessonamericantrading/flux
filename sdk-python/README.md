@@ -156,6 +156,11 @@ bus = await flux.connect(
 - `"strict"`: suscribirse sin tenant configurado lanza `TenantIsolationError` **al
   arrancar**, antes de tocar el broker.
 
+Con filtro, **cada tenant tiene su propio consumidor** (`…__acme`): compartir uno reparte los
+eventos y cada copia perdería los de la otra. Declara el tenant en el manifiesto
+(`"consumes": [{ "subject": "…", "tenants": ["acme"] }]`) o la ACL no lo concede. Al estrenar
+consumidor se vuelve a recibir la historia del stream.
+
 El filtrado ocurre **antes** del handler: un evento de otro tenant se `ack`ea y se
 descarta — no es un fallo, no es para nosotros
 ([09-multitenancy.md §3](../specification/09-multitenancy.md)).
@@ -202,6 +207,8 @@ bus = await flux.connect(
   canonicalización aparte**: es el mismo `serialize()` del productor, y funciona porque
   [01-envelope.md](../specification/01-envelope.md) §1.1, §2.2 y §6 fijan una única
   representación en bytes.
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - `signkeyid` va **dentro** de lo firmado. Si quedara fuera, un atacante lo cambiaría para
   que la verificación buscara otra clave.
 - Un evento que pasa por la DLQ **sigue verificando**: las `dlq*` se añaden después de
@@ -211,7 +218,7 @@ bus = await flux.connect(
 |---|---|---|
 | `off` (default) | Se acepta | Se acepta (no se mira) |
 | `warn` | Se registra y se acepta | Se registra y se acepta |
-| `require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` |
+| `require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` / `SIGNING_KEY_MISMATCH` |
 
 `warn` existe porque adoptar la firma en un ecosistema en marcha exige un periodo en el
 que unos productores firman y otros no. Pasar directo a `require` convierte en POISON todo
@@ -398,6 +405,7 @@ mismo que dan Node, Go y Java ante el mismo cuerpo.
 | `MISSING_SIGNATURE` | Modo `require` y el evento no va firmado — [07-signing.md §7](../specification/07-signing.md) |
 | `INVALID_SIGNATURE` | La firma no verifica: el evento fue manipulado o no lo emitió esa clave |
 | `UNKNOWN_SIGNING_KEY` | El `signkeyid` no está entre las claves conocidas |
+| `SIGNING_KEY_MISMATCH` | La firma es buena, pero la clave es de otro servicio que el de `source` |
 
 Las tres reglas del medio son las que un port suele dar por hechas y no lo están:
 

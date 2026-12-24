@@ -114,6 +114,10 @@ final class InMemoryTransport implements NatsTransport
 
     public function createDurableConsumer(string $stream, string $durable, array $config): array
     {
+        $existente = $this->consumers[$durable] ?? null;
+        if ($existente !== null && $existente['filter_subject'] !== $config['filter_subject']) {
+            return $existente;
+        }
         $this->consumers[$durable] = $config;
 
         if ($this->consumerConfigOverride === null) {

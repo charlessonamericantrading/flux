@@ -239,7 +239,7 @@ public sealed record SubscribeOptions
 {
     /// <summary>
     /// Nombre de durable explícito. Por defecto se deriva del servicio y el subject con
-    /// <see cref="Protocol.DurableName"/>.
+    /// <see cref="Protocol.DurableName(string, string)"/>.
     /// </summary>
     public string? Durable { get; init; }
 
@@ -340,7 +340,7 @@ public sealed class FluxBus : IAsyncDisposable
     private readonly NatsJSContext _jetStream;
     private readonly ConnectOptions _options;
     private readonly Classifier _classifier;
-    private readonly IMetricsSink _metrics;
+    private readonly TenantLabels _metrics;
     private readonly string _source;
     private readonly ConcurrentDictionary<Subscription, byte> _subscriptions = new();
     private readonly ConcurrentDictionary<string, byte> _ensuredStreams = new(StringComparer.Ordinal);
@@ -351,7 +351,7 @@ public sealed class FluxBus : IAsyncDisposable
         _jetStream = jetStream;
         _options = options;
         _classifier = new Classifier(options.Classifier);
-        _metrics = options.Metrics ?? NoMetrics.Instance;
+        _metrics = new TenantLabels(options.Metrics ?? NoMetrics.Instance);
         _source = Protocol.SourceUri(options.Environment, options.Service);
         _metrics.ConnectionState(Flux.ConnectionState.Connected);
     }
@@ -384,6 +384,15 @@ public sealed class FluxBus : IAsyncDisposable
         // solo se descubriría al parsear nombres de consumidor en una herramienta
         // — protocol.json naming.service.
         Protocol.ValidateService(options.Service);
+
+        if (options.Signer?.KeyId is { } keyId &&
+            !string.Equals(EventSigning.KeyService(keyId), options.Service, StringComparison.Ordinal))
+        {
+            throw new SigningKeyException(
+                $"SigningOptions.KeyId = \"{keyId}\" no es una clave de este servicio: DEBE ser " +
+                $"\"{options.Service}-<n>\". Quien verifica rechaza un evento firmado con la clave de otro " +
+                "(07-signing.md §5.2)");
+        }
 
         // Un modo de validación encendido SIN evaluador no es "validación degradada": es
         // creer que se valida cuando no se valida, que es peor que no validar. Falla aquí,
@@ -643,7 +652,13 @@ public sealed class FluxBus : IAsyncDisposable
         await EnsureStreamAsync(parsed.Domain, cancellationToken).ConfigureAwait(false);
         await EnsureDlqStreamAsync(parsed.Domain, cancellationToken).ConfigureAwait(false);
 
-        var durable = subscribeOptions.Durable ?? Protocol.DurableName(_options.Service, subject);
+        // Cada tenant, su consumidor: uno compartido se reparte los eventos.
+        var durable = subscribeOptions.Durable ?? Protocol.DurableName(_options.Service, subject, tenantFilter);
+        if (subscribeOptions.Durable is null)
+        {
+            _metrics.Set(durable, Protocol.DurableName(_options.Service, subject));
+        }
+
         var maxAckPending = subscribeOptions.MaxAckPending > 0
             ? subscribeOptions.MaxAckPending
             : Protocol.DefaultMaxAckPending;
@@ -664,6 +679,7 @@ public sealed class FluxBus : IAsyncDisposable
         };
 
         var stream = Protocol.StreamName(parsed.Domain);
+        await AssertSameSubjectAsync(stream, durable, subject, cancellationToken).ConfigureAwait(false);
         var consumer = await _jetStream
             .CreateOrUpdateConsumerAsync(stream, requested, cancellationToken)
             .ConfigureAwait(false);
@@ -680,6 +696,31 @@ public sealed class FluxBus : IAsyncDisposable
         return subscription;
     }
 
+    /// <summary>Rechaza un durable que ya es de otro subject (A-262).</summary>
+    /// <remarks>
+    /// Se mira ANTES de crear: <c>CreateOrUpdateConsumerAsync</c> le cambiaría el filtro, y su
+    /// suscripción dejaría de recibir sin que nada fallara.
+    /// </remarks>
+    private async Task AssertSameSubjectAsync(
+        string stream, string durable, string subject, CancellationToken cancellationToken)
+    {
+        string? filtro;
+        try
+        {
+            var existente = await _jetStream.GetConsumerAsync(stream, durable, cancellationToken).ConfigureAwait(false);
+            filtro = existente.Info.Config.FilterSubject;
+        }
+        catch (NatsJSApiException e) when (e.Error.ErrCode == 10014)
+        {
+            return; // el consumidor no existe todavía
+        }
+
+        if (!string.Equals(filtro, subject, StringComparison.Ordinal))
+        {
+            throw new ConsumerConfigMismatchException(
+                durable, [new ConfigDifference("filter_subject", subject, filtro ?? "(ninguno)")]);
+        }
+    }
 
     /// <summary>
     /// Traduce la config que devuelve el servidor al snapshot que sabe verificar
@@ -778,6 +819,7 @@ public sealed class FluxBus : IAsyncDisposable
 
         var comienzo = Stopwatch.GetTimestamp();
         Exception? handlerError = null;
+        var avisoFirma = false;
         try
         {
             var delivery = new Delivery(attempt, Protocol.DefaultMaxDeliver, subject, durable);
@@ -788,7 +830,8 @@ public sealed class FluxBus : IAsyncDisposable
             // ruta que un fallo del handler —clasificación, DLQ, métricas y term— porque un
             // camino aparte sería un segundo sitio donde arreglar el enrutado a la DLQ
             // — 07-signing.md §7.
-            _options.Verifier?.Check(evento);
+            // En modo Warn se acepta, pero SE CUENTA (§7.1).
+            avisoFirma = _options.Verifier?.CheckCode(evento) is not null;
 
             // L3 al consumir (opt-in): el evento es sintácticamente válido —ha llegado a
             // parsearse, así que no es POISON— pero incumple su contrato. Reintentarlo dará
@@ -827,13 +870,15 @@ public sealed class FluxBus : IAsyncDisposable
         if (handlerError is null)
         {
             await message.AckAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-            _metrics.EventConsumed(subject, durable, ConsumeOutcome.Ok);
+            // Una vez por evento, y el aviso de firma gana sobre el `ok`.
+            _metrics.EventConsumed(
+                subject, durable, avisoFirma ? ConsumeOutcome.InvalidSignature : ConsumeOutcome.Ok);
             _metrics.HandlerDuration(subject, durable, Elapsed(comienzo));
             return;
         }
 
         await ResolveFailureAsync(
-            message, subject, durable, evento, attempt, handlerError, comienzo, cancellationToken)
+            message, subject, durable, evento, attempt, handlerError, avisoFirma, comienzo, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -867,6 +912,7 @@ public sealed class FluxBus : IAsyncDisposable
         FluxEvent evento,
         int attempt,
         Exception handlerError,
+        bool avisoFirma,
         long comienzo,
         CancellationToken cancellationToken)
     {
@@ -916,7 +962,10 @@ public sealed class FluxBus : IAsyncDisposable
             return;
         }
 
-        _metrics.EventConsumed(subject, durable, MetricLabels.ConsumeOutcomeFor(reason, classification.Code));
+        _metrics.EventConsumed(
+            subject,
+            durable,
+            avisoFirma ? ConsumeOutcome.InvalidSignature : MetricLabels.ConsumeOutcomeFor(reason, classification.Code));
         _metrics.EventDlq(subject, durable, reason, classification.Code);
         _metrics.HandlerDuration(subject, durable, Elapsed(comienzo));
         _options.OnDlq?.Invoke(new DlqEventInfo(subject, dlqEvent, classification));
@@ -1147,7 +1196,11 @@ public sealed class FluxBus : IAsyncDisposable
 
     // ─── ciclo de vida ───────────────────────────────────────────────────────
 
-    internal void Forget(Subscription subscription) => _subscriptions.TryRemove(subscription, out _);
+    internal void Forget(Subscription subscription)
+    {
+        _subscriptions.TryRemove(subscription, out _);
+        _metrics.Forget(subscription.Durable);
+    }
 
     /// <summary>Detiene todas las suscripciones y cierra la conexión.</summary>
     /// <remarks>
@@ -1196,7 +1249,8 @@ public sealed class FluxBus : IAsyncDisposable
 
             // Segunda fuente de flux_consumer_pending. Ver PollPendingAsync y
             // 08-observability.md §2.3.
-            if (PendingPollEnabled(_bus._options.PendingPollInterval, _bus._metrics))
+            if (PendingPollEnabled(
+                    _bus._options.PendingPollInterval, _bus._options.Metrics ?? NoMetrics.Instance))
             {
                 _pendingPoll = Task.Run(PollPendingAsync, CancellationToken.None);
             }

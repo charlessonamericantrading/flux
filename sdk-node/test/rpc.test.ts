@@ -1682,6 +1682,22 @@ describe("L3 — la operación se resuelve en el índice `rpc` del bundle (sin r
     assert.equal(metricas.snapshot().counters.get(`flux_rpc_client_requests_total{operation="${OP}",outcome="invalid_schema"}`), 1);
   });
 
+  test("quien responde va un MINOR por delante: su campo opcional nuevo NO es una respuesta inválida; un dato roto, sí (A-271)", async () => {
+    const red = new RedEnMemoria();
+    const uri = `${bundle.rpc![OP].reply}`.replace(/\/1\.\d+\.\d+\.json$/, "/1.99.0.json");
+    let respuesta: object = { descuentoCents: 500, moneda: "EUR", nuevoCampo: "x" };
+    const esquema = structuredClone(bundle.schemas[bundle.rpc![OP].reply]) as { $id: string; properties: Record<string, object> };
+    esquema.$id = uri;
+    esquema.properties.nuevoCampo = { type: "string" };
+    const posterior = { ...bundle, rpc: { ...bundle.rpc, [OP]: { ...bundle.rpc![OP], reply: uri } }, schemas: { ...bundle.schemas, [uri]: esquema } };
+    const crm = await servicio(red, { ...CRM, validation: { mode: "off", bundle: posterior }, schemaBaseUrl: undefined });
+    await crm.bus.respond(OP, () => respuesta as never);
+    const { bus } = await servicio(red, L3);
+    assert.deepEqual(await bus.request(OP, PETICION), respuesta);
+    respuesta = { descuentoCents: -5, moneda: "EUR", nuevoCampo: "x" };
+    await assert.rejects(bus.request(OP, PETICION), RpcSchemaError);
+  });
+
   test("SDK ↔ SDK con L3 a los dos lados: lo válido pasa; el error de esquema del que responde llega como PermanentError INVALID_SCHEMA", async () => {
     const red = new RedEnMemoria();
     const crm = await servicio(red, { ...CRM, ...L3 });
@@ -2214,14 +2230,14 @@ describe("métricas flux_rpc_* — nombres y etiquetas son contrato", () => {
       vistos.add(outcome);
     };
     const kp = generateKeyPair();
-    const firmado: Partial<ConnectOptions> = { signing: { publicKeys: { "x-1": kp.publicKeyPem }, verify: "require" } };
+    const firmado: Partial<ConnectOptions> = { signing: { publicKeys: { "y-1": kp.publicKeyPem }, verify: "require" } };
     await registra("ok", () => ({ descuentoCents: 1, moneda: "EUR" }), peticion());
     await registra("retryable", () => { throw new RetryableError("luego", { code: "X" }); }, peticion());
     await registra("permanent", () => { throw new PermanentError("no", { code: "X" }); }, peticion());
     await registra("poison", () => ({}), "basura");
     await registra("invalid_schema", () => ({}), peticion({ data: { clienteId: "x" } }), { validation: { mode: "strict", bundle }, schemaBaseUrl: undefined });
     await registra("invalid_signature", () => ({}), peticion(), firmado);
-    await registra("stale_request", () => ({}), encodeRpcMessage(createSigner({ privateKeyPem: kp.privateKeyPem, keyId: "x-1" })!.sign(
+    await registra("stale_request", () => ({}), encodeRpcMessage(createSigner({ privateKeyPem: kp.privateKeyPem, keyId: "y-1" })!.sign(
       buildRpcRequest({ operation: OP, tenantId: "acme", id: ID_PETICION, source: "/x/y", time: "2020-01-01T00:00:00.000Z", correlationid: ID_PETICION, producerversion: "1", classification: "internal", data: PETICION, dataschema: rpcDataschema(OP, "request") }))), firmado);
     const declarados = protocolo.rpc.metrics.flux_rpc_server_requests_total.outcomes as string[];
     assert.deepEqual([...vistos].sort(), [...declarados].sort(), "los outcomes del servidor son los de protocol.json, ni más ni menos");

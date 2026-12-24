@@ -871,10 +871,10 @@ class StateIntegrationTest {
         List<String> vistas = new CopyOnWriteArrayList<>();
         List<String> poison = new CopyOnWriteArrayList<>();
         try (FluxBus crm = FluxBus.connect(env.options("crm-api").tenantId("acme")
-                .signing(new Signing.SigningOptions().privateKeyPem(par.privateKeyPem()).keyId("crm-1")));
+                .signing(new Signing.SigningOptions().privateKeyPem(par.privateKeyPem()).keyId("crm-api-1")));
              FluxBus sinFirmar = crm();
              FluxBus informes = FluxBus.connect(env.options("informes-api")
-                     .signing(new Signing.SigningOptions().publicKey("crm-1", par.publicKeyPem()).verify(Signing.VerificationMode.REQUIRE))
+                     .signing(new Signing.SigningOptions().publicKey("crm-api-1", par.publicKeyPem()).verify(Signing.VerificationMode.REQUIRE))
                      .onPoison(info -> poison.add(((FluxErrors.FluxException) info.error()).code())))) {
             crm.state().put(CONTRACT, "firmado", cliente("firmado", 1));
             sinFirmar.state().put(CONTRACT, "sin-firma", cliente("sin-firma", 1));

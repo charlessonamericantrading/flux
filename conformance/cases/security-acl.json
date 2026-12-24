@@ -1106,7 +1106,7 @@
         {
           "op": "sdk_script",
           "agents": [
-            {"id": "fact", "sdk": "node", "as": "facturacion-api"},
+            {"id": "fact", "sdk": "node", "as": "facturacion-api", "tenant": "system"},
             {"id": "ped", "sdk": "node", "as": "pedidos-api"},
             {"id": "crmS", "sdk": "node", "as": "crm-api"},
             {"id": "panel", "sdk": "node", "as": "panel-api"}
@@ -1141,7 +1141,7 @@
         {
           "op": "sdk_script",
           "agents": [
-            {"id": "fact", "sdk": "rust", "as": "facturacion-api"},
+            {"id": "fact", "sdk": "rust", "as": "facturacion-api", "tenant": "system"},
             {"id": "ped", "sdk": "rust", "as": "pedidos-api"},
             {"id": "crmS", "sdk": "rust", "as": "crm-api"},
             {"id": "panel", "sdk": "rust", "as": "panel-api"}

@@ -588,6 +588,7 @@ public final class FluxBus implements AutoCloseable {
             }
             consumer.stop();
             subscriptions.remove(this);
+            labels.forget(durable);
         }
 
         @Override
@@ -609,14 +610,13 @@ public final class FluxBus implements AutoCloseable {
     final FluxListener listener;
     final Classifier classifier;
     final MetricsSink metrics;
+    private final TenantLabels labels;
     final Signing.Signer signer;
     final Signing.Verifier verifier;
     /** {@code null} salvo en L3. Ver {@link Validation#create}. */
     final Validation.Validator validator;
     final boolean validateOnConsume;
     final String source;
-    /** El fallo de firma (en modo {@code warn}) de la verificacion en curso EN ESTE HILO; ver {@link #verify}. */
-    private final ThreadLocal<String> signatureFailure = new ThreadLocal<>();
     /** Estado replicado — la capacidad {@code state}. */
     private final FluxState state;
     /** Peticion/respuesta — la capacidad {@code rpc}. */
@@ -660,11 +660,12 @@ public final class FluxBus implements AutoCloseable {
         this.options = options;
         this.listener = listener;
         this.classifier = new Classifier(options.classifierOptions);
-        this.metrics = options.metrics;
+        this.labels = new TenantLabels(options.metrics);
+        this.metrics = this.labels;
         // Las claves se decodifican UNA vez, en connect(): un PEM mal escrito debe romper
         // el arranque del servicio y no la primera publicacion a las 3 de la manana.
         this.signer = Signing.createSigner(options.signing);
-        this.verifier = Signing.createVerifier(options.signing, code -> signatureFailure.set(code));
+        this.verifier = Signing.createVerifier(options.signing);
         // Los esquemas se compilan UNA vez, por el mismo motivo y ademas por throughput:
         // compilar un JSON Schema por evento esta en la ruta caliente. En modo OFF esto
         // devuelve null y no se carga ni la libreria de validacion — 00-protocol.md §5.
@@ -678,7 +679,7 @@ public final class FluxBus implements AutoCloseable {
         // Sin sink de metricas el sondeo no tendria donde escribir, asi que ni se crea el
         // hilo: es la misma condicion que aplica el SDK de Node.
         this.pendingScheduler =
-                pendingPollEnabled(options.pendingPollMillis, this.metrics)
+                pendingPollEnabled(options.pendingPollMillis, options.metrics)
                         ? Executors.newSingleThreadScheduledExecutor(r -> {
                             Thread t = new Thread(r, "flux-pending-poll");
                             t.setDaemon(true);
@@ -714,6 +715,7 @@ public final class FluxBus implements AutoCloseable {
         // protocol.json (naming.service). Si se validara solo en durableName(), un servicio
         // que solo publica nunca descubriria que su nombre incumple el patron.
         Protocol.validateService(options.service);
+        Signing.requireOwnKey(options.signing, options.service);
 
         // Todo lo que se puede comprobar SIN RED se comprueba aqui, ANTES de abrir ningun socket: un valor mal
         // formado debe fallar con su nombre, y no degradarse a «sin credenciales» o a «sin TLS».
@@ -890,16 +892,7 @@ public final class FluxBus implements AutoCloseable {
      * el que consume cuenta {@code invalid_signature} sin cambiar el destino del mensaje.
      */
     boolean verify(FluxEvent event) {
-        if (verifier == null) {
-            return false;
-        }
-        signatureFailure.remove();
-        try {
-            verifier.check(event);
-            return signatureFailure.get() != null;
-        } finally {
-            signatureFailure.remove();
-        }
+        return verifier != null && verifier.checkCode(event) != null;
     }
 
     /** {@code true} si hay validacion L3. */
@@ -1143,7 +1136,11 @@ public final class FluxBus implements AutoCloseable {
         ensureDlqStream(parsed.domain());
 
         String durable = so.durable != null ? so.durable
-                : Protocol.durableName(options.service, subject);
+                // Cada tenant, su consumidor: uno compartido se reparte los eventos.
+                : Protocol.durableName(options.service, subject, tenantFilter);
+        if (so.durable == null) {
+            labels.set(durable, Protocol.durableName(options.service, subject));
+        }
         int maxAckPending = so.maxAckPending != null ? so.maxAckPending
                 : Protocol.DEFAULT_MAX_ACK_PENDING;
 
@@ -1165,7 +1162,11 @@ public final class FluxBus implements AutoCloseable {
         try {
             // INFO antes de crear (06-security.md §3.4): en produccion lo aprovisiona `flux provision` y la ACL del
             // servicio NO concede CONSUMER.CREATE.
-            ConsumerInfo found = ensureConsumer(stream, durable, subject, requested);
+            ConsumerInfo found = ensureConsumer(stream, durable, subject, requested,
+                    tenantFilter != null && so.durable == null
+                            ? tenantHint("La suscripcion", tenantFilter,
+                                    "\"consumes\": [{ \"subject\": \"" + subject + "\", \"tenants\": [\"" + tenantFilter + "\"] }]")
+                            : null);
 
             // El servidor no siempre devuelve lo que se le pide. Requisito L2.
             assertConfigHonored(durable, requested, found.getConsumerConfiguration());
@@ -1210,7 +1211,8 @@ public final class FluxBus implements AutoCloseable {
     }
 
     /**
-     * Toma el consumidor durable si existe y, solo si no existe, lo crea.
+     * Toma el consumidor durable si existe y, solo si no existe, lo crea. El {@code filter_subject} del que existe se
+     * compara ANTES de crear nada: una peticion de crear le cambiaria el filtro a quien lo usa (A-262, A-277).
      *
      * <p>Se pregunta ANTES de crear: en produccion lo aprovisiona {@code flux provision}, y entonces el SDK no
      * necesita permiso de creacion. Crear primero provocaba una denegacion espuria en cada arranque (una
@@ -1224,11 +1226,11 @@ public final class FluxBus implements AutoCloseable {
      *       puedo crearlo. Esa PAREJA, y no la denegacion sola, es lo que significa (04-errors.md §5).
      * </ul>
      */
-    ConsumerInfo ensureConsumer(String stream, String durable, String filter, ConsumerConfiguration requested)
-            throws IOException, JetStreamApiException {
+    ConsumerInfo ensureConsumer(String stream, String durable, String filter, ConsumerConfiguration requested,
+                                String tenantHint) throws IOException, JetStreamApiException {
         String info = "$JS.API.CONSUMER.INFO." + stream + "." + durable;
         try {
-            return api(List.of(info), null, () -> jsm.getConsumerInfo(stream, durable));
+            return sameFilter(durable, filter, api(List.of(info), tenantHint, () -> jsm.getConsumerInfo(stream, durable)));
         } catch (JetStreamApiException e) {
             if (e.getApiErrorCode() == JS_STREAM_NOT_FOUND) {
                 throw new NotProvisionedException(ResourceKind.STREAM, stream, null, options.service, info,
@@ -1247,15 +1249,37 @@ public final class FluxBus implements AutoCloseable {
                     () -> jsm.addOrUpdateConsumer(stream, requested));
         } catch (PermissionDeniedException denied) {
             throw new NotProvisionedException(ResourceKind.CONSUMER, durable, stream, options.service,
-                    denied.subject(), null, denied);
+                    denied.subject(), tenantHint == null ? null : "el consumidor \"" + durable + "\" del stream \"" + stream
+                    + "\" no existe y \"" + options.service + "\" no tiene permiso para crearlo (el broker denego publicar en \""
+                    + denied.subject() + "\"). " + tenantHint, denied);
         } catch (JetStreamApiException addError) {
             // Otra instancia del servicio pudo crearlo entre la pregunta y la creacion.
             try {
-                return api(List.of(info), null, () -> jsm.getConsumerInfo(stream, durable));
+                return sameFilter(durable, filter, api(List.of(info), null, () -> jsm.getConsumerInfo(stream, durable)));
             } catch (JetStreamApiException | IOException again) {
                 throw addError;
             }
         }
+    }
+
+    /** Lo que ve quien actualiza un servicio que ya filtraba por tenant y no lo ha declarado (04-errors.md §5.2). */
+    static String tenantHint(String what, String tenant, String manifest) {
+        return what + " filtra por el tenant \"" + tenant + "\" y tiene su propio durable: el manifiesto tiene que declararlo "
+                + "—" + manifest + "— (`consumes[].tenants` o `watches[].tenants`) y hay que regenerar la ACL y ejecutar "
+                + "`flux provision` (06-security.md §3.0). Si el servicio atiende a todos los tenants, no debe filtrar por uno.";
+    }
+
+    /** El durable es de ESE subject, o es un error de configuracion del consumidor (02-naming.md §4). */
+    private static ConsumerInfo sameFilter(String durable, String filter, ConsumerInfo found) {
+        ConsumerConfiguration c = found.getConsumerConfiguration();
+        List<String> many = c.getFilterSubjects();
+        String eff = c.getFilterSubject() != null ? c.getFilterSubject()
+                : many != null && many.size() == 1 ? many.get(0) : null;
+        if (!filter.equals(eff)) {
+            throw new ConsumerConfigMismatchException(durable, List.of(new ConsumerConfigMismatchException.Difference(
+                    "filter_subject", filter, eff != null ? eff : many)));
+        }
+        return found;
     }
 
     /**
@@ -1560,7 +1584,9 @@ public final class FluxBus implements AutoCloseable {
             // modo `require` esto lanza una PoisonException y cae por la rama de error de
             // abajo, que la clasifica como POISON y la enruta a la DLQ con alerta
             // — 07-signing.md §7.
-            Throwable handlerError = verifierError(event);
+            // En `warn` se acepta, pero SE CUENTA — 07-signing.md §7.1.
+            SignatureCheck firma = verifierError(event);
+            Throwable handlerError = firma.error();
             // L3 al consumir (opt-in): el evento es sintacticamente valido —ha llegado a
             // parsearse, asi que no es POISON— pero incumple su contrato. Reintentarlo dara
             // exactamente el mismo resultado, asi que la clasificacion correcta es PERMANENT
@@ -1576,7 +1602,10 @@ public final class FluxBus implements AutoCloseable {
             }
             if (handlerError == null) {
                 msg.ack();
-                metrics.eventConsumed(subject, durable, MetricsSink.ConsumeOutcome.OK);
+                // Una vez por evento, y el aviso de firma gana sobre el `ok`.
+                metrics.eventConsumed(subject, durable, firma.warning() != null
+                        ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE
+                        : MetricsSink.ConsumeOutcome.OK);
                 metrics.handlerDuration(subject, durable, elapsedSeconds(inicio));
                 return;
             }
@@ -1620,7 +1649,9 @@ public final class FluxBus implements AutoCloseable {
                 return;
             }
 
-            metrics.eventConsumed(subject, durable, consumeOutcome(reason, classification.code()));
+            metrics.eventConsumed(subject, durable, firma.warning() != null
+                    ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE
+                    : consumeOutcome(reason, classification.code()));
             metrics.eventDlq(subject, durable, reason, classification.code());
             metrics.handlerDuration(subject, durable, elapsedSeconds(inicio));
             if (options.onDlq != null) {
@@ -1691,22 +1722,28 @@ public final class FluxBus implements AutoCloseable {
     }
 
     /**
-     * Comprueba la firma, o {@code null} si no hay verificador o el evento pasa.
+     * Comprueba la firma. Sin verificador, o si el evento pasa, los dos campos van a nulo.
      *
      * <p>Devuelve el error en vez de lanzarlo para que recorra exactamente la misma ruta
      * que un fallo del handler: clasificacion, DLQ, metricas y {@code term}. Un camino
      * aparte seria un segundo sitio donde arreglar el enrutado a la DLQ.
      */
-    private Throwable verifierError(FluxEvent event) {
+    private SignatureCheck verifierError(FluxEvent event) {
         if (verifier == null) {
-            return null;
+            return new SignatureCheck(null, null);
         }
         try {
-            verifier.check(event);
-            return null;
+            return new SignatureCheck(verifier.checkCode(event), null);
         } catch (RuntimeException e) {
-            return e;
+            return new SignatureCheck(null, e);
         }
+    }
+
+    /**
+     * @param warning el codigo que {@code require} habria rechazado, en modo {@code warn}.
+     * @param error   el fallo que rechaza el evento, en modo {@code require}.
+     */
+    private record SignatureCheck(String warning, RuntimeException error) {
     }
 
     /**
@@ -1768,11 +1805,12 @@ public final class FluxBus implements AutoCloseable {
                 || SchemaNotFoundException.CODE.equals(code);
     }
 
-    /** Los tres codigos POISON de la extension de firma — 07-signing.md §7. */
+    /** Los cuatro codigos POISON de la extension de firma — 07-signing.md §7. */
     private static boolean isSignatureCode(String code) {
         return Signing.CODE_MISSING_SIGNATURE.equals(code)
                 || Signing.CODE_INVALID_SIGNATURE.equals(code)
-                || Signing.CODE_UNKNOWN_SIGNING_KEY.equals(code);
+                || Signing.CODE_UNKNOWN_SIGNING_KEY.equals(code)
+                || Signing.CODE_SIGNING_KEY_MISMATCH.equals(code);
     }
 
     private void handlePoison(String subject, String durable, io.nats.client.Message msg,

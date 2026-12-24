@@ -747,16 +747,16 @@ class RpcIntegrationTest {
         Signing.KeyPairPem crmKey = Signing.generateKeyPair();
         InMemoryMetrics serverMetrics = new InMemoryMetrics();
         FluxBus crm = bus(env.options("crm-api").tenantId("acme").metrics(serverMetrics)
-                .signing(new Signing.SigningOptions().privateKeyPem(crmKey.privateKeyPem()).keyId("crm-1")
-                        .publicKey("ped-1", ped.publicKeyPem()).verify(Signing.VerificationMode.REQUIRE)));
+                .signing(new Signing.SigningOptions().privateKeyPem(crmKey.privateKeyPem()).keyId("crm-api-1")
+                        .publicKey("pedidos-api-1", ped.publicKeyPem()).verify(Signing.VerificationMode.REQUIRE)));
         crm.respond(DESCUENTO, descuento());
-        Signing.SigningOptions pedSigning = new Signing.SigningOptions().privateKeyPem(ped.privateKeyPem()).keyId("ped-1")
-                .publicKey("crm-1", crmKey.publicKeyPem()).verify(Signing.VerificationMode.REQUIRE);
+        Signing.SigningOptions pedSigning = new Signing.SigningOptions().privateKeyPem(ped.privateKeyPem()).keyId("pedidos-api-1")
+                .publicKey("crm-api-1", crmKey.publicKeyPem()).verify(Signing.VerificationMode.REQUIRE);
         FluxBus pedidos = bus(env.options("pedidos-api").tenantId("acme").signing(pedSigning));
         assertEquals(1000, pedidos.request(DESCUENTO, peticion()).get("descuentoCents").intValue());
 
         // Una peticion firmada pero VIEJA (se construye a mano y se firma con la clave de quien llama)
-        Signing.Signer firmante = Signing.createSigner(new Signing.SigningOptions().privateKeyPem(ped.privateKeyPem()).keyId("ped-1"));
+        Signing.Signer firmante = Signing.createSigner(new Signing.SigningOptions().privateKeyPem(ped.privateKeyPem()).keyId("pedidos-api-1"));
         String id = Protocol.uuidV7();
         FluxEvent vieja = RpcEnvelope.buildRequest(new RpcEnvelope.RequestInput().operation(DESCUENTO).tenantId("acme").id(id)
                 .source("/produccion/pedidos-api").time(Envelope.formatTime(Instant.now().minusSeconds(600))).correlationid(id)

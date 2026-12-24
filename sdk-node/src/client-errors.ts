@@ -31,3 +31,13 @@ export class TenantIsolationError extends Error {
     this.name = "TenantIsolationError";
   }
 }
+
+export class InvalidReplicaError extends Error {
+  constructor(replica: unknown) {
+    super(
+      `\`replica\` debe ser un entero de 0 a 999 y es ${JSON.stringify(replica)}: es el número de ESTA copia del servicio, distinto ` +
+        `en cada una, y va en el nombre de su durable (10-state.md §5.2).`,
+    );
+    this.name = "InvalidReplicaError";
+  }
+}

@@ -356,4 +356,16 @@ class SecurityIntegrationTest {
                     "lo crea con la configuracion canonica");
         }
     }
+
+    @Test
+    @DisplayName("el durable de un tenant sin declarar: el error dice que tenant es y que va en `consumes[].tenants` (04-errors.md §5.2)")
+    void durableDeTenantSinDeclarar() {
+        try (FluxBus fact = FluxBus.connect(env.options("facturacion-api").tenantId("zzz"))) {
+            RuntimeException e = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                    () -> fact.subscribe(SUBJECT, (ctx, event, delivery) -> { }));
+            assertTrue(e instanceof SecurityErrors.PermissionDeniedException
+                    || e instanceof SecurityErrors.NotProvisionedException, e.toString());
+            assertTrue(e.getMessage().contains("\"zzz\"") && e.getMessage().contains("consumes[].tenants"), e.getMessage());
+        }
+    }
 }

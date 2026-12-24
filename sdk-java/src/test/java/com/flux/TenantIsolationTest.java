@@ -126,4 +126,42 @@ class TenantIsolationTest {
     private static boolean esParaNosotros(String tenantFilter, String tenantIdDelEvento) {
         return tenantFilter == null || tenantFilter.equals(tenantIdDelEvento);
     }
+
+    /** Un durable compartido reparte: cada copia perdia los eventos de la otra (A-261). */
+    @Test
+    void unDurablePorTenant() throws Exception {
+        String subject = "pedidos.pedido.v1.creado";
+        String esperado = new com.fasterxml.jackson.databind.ObjectMapper()
+                .readTree(ValidationTest.repoRoot().resolve("protocol.json").toFile())
+                .at("/naming/durableConsumer/tenantSuffix/example").asText();
+        assertEquals(esperado, Protocol.durableName("facturacion-api", subject, "acme"));
+        assertTrue(Protocol.durableName("a", subject, "acme-norte").endsWith("__acme_norte"));
+        assertEquals(Protocol.durableName("a", subject), Protocol.durableName("a", subject, null));
+        for (String malo : java.util.List.of("Acme", "a.b", "*", ">", "", "a b", "acme\n", "x".repeat(65))) {
+            IllegalArgumentException e = org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> Protocol.durableName("a", subject, malo), malo);
+            assertTrue(e.getMessage().contains("durable("), e.getMessage());
+        }
+    }
+
+    @Test
+    void laEtiquetaNoLlevaElTenantYLosPendientesSeSuman() {
+        InMemoryMetrics sink = new InMemoryMetrics();
+        TenantLabels l = new TenantLabels(sink);
+        l.set("svc__s__acme", "svc__s");
+        l.set("svc__s__globex", "svc__s");
+        l.consumerPending("s", "svc__s__acme", 3);
+        l.consumerPending("s", "svc__s__globex", 4);
+        l.eventConsumed("s", "svc__s__acme", MetricsSink.ConsumeOutcome.OK);
+        String serie = "flux_consumer_pending{consumer=\"svc__s\",subject=\"s\"} ";
+        assertTrue(sink.render().contains(serie + "7"), sink.render());
+        assertTrue(!sink.render().contains("acme"), sink.render());
+        // Una suscripcion cerrada no sigue sumando.
+        l.forget("svc__s__globex");
+        l.consumerPending("s", "svc__s__acme", 2);
+        assertTrue(sink.render().contains(serie + "2"), sink.render());
+        // Un durable explicito conserva su nombre.
+        l.eventConsumed("s", "mio", MetricsSink.ConsumeOutcome.OK);
+        assertTrue(sink.render().contains("consumer=\"mio\""), sink.render());
+    }
 }

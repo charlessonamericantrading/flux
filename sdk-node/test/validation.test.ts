@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 
 import {
   createValidator,
+  readerSchema,
   schemaUriFor,
   SchemaValidationError,
   SchemaNotFoundError,
@@ -151,5 +152,63 @@ describe("validación L3 — warn y off", () => {
       () => createValidator({ mode: "strict" }),
       /bundle-schemas\.mjs/,
     );
+  });
+});
+
+describe("validación L3 — modo lector (05-compatibility.md §2)", () => {
+  const con = (data: object, version: string): FluxEvent => ({ ...evento(data), dataschema: URI.replace(/\d+\.\d+\.\d+(?=\.json$)/, version) });
+
+  test("al LEER, un MINOR desconocido se valida con el que se tiene: acepta campos nuevos y exige todo lo demás", async () => {
+    const v = (await createValidator({ mode: "strict", bundle }))!;
+    assert.equal(v.check(con({ ...valido, campoNuevo: 1 }, "1.99.0"), SUBJECT, "read"), null);
+    // también dentro de una lista
+    assert.equal(v.check(con({ ...valido, lineas: [{ ...valido.lineas[0], nuevo: true }] }, "1.99.0"), SUBJECT, "read"), null);
+    const { moneda: _, ...sinMoneda } = valido;
+    const e = v.check(con({ ...sinMoneda, totalCents: "x", campoNuevo: 1 }, "1.99.0"), SUBJECT, "read");
+    assert.ok(e instanceof SchemaValidationError);
+    assert.equal(e.errors.length, 2, e.errors.join(" | "));
+  });
+
+  test("al ESCRIBIR no hay modo lector, y con el esquema exacto en el bundle tampoco al leer", async () => {
+    const v = (await createValidator({ mode: "strict", bundle }))!;
+    assert.ok(v.check(con(valido, "1.99.0"), SUBJECT) instanceof SchemaNotFoundError);
+    assert.throws(() => v(con(valido, "1.99.0"), SUBJECT), SchemaNotFoundError);
+    assert.ok(v.check(evento({ ...valido, campoNuevo: 1 }), SUBJECT, "read") instanceof SchemaValidationError, "una errata en la versión que sí se conoce se sigue viendo");
+  });
+
+  test("otro mayor u otro contrato siguen siendo SCHEMA_NOT_FOUND", async () => {
+    const v = (await createValidator({ mode: "strict", bundle }))!;
+    assert.ok(v.check(con(valido, "2.0.0"), SUBJECT, "read") instanceof SchemaNotFoundError);
+    assert.ok(v.check(con(valido, "11.0.0"), SUBJECT, "read") instanceof SchemaNotFoundError);
+    const ajeno = { ...evento(valido), dataschema: "https://schemas.internal/no/existe/1.0.0.json" };
+    assert.ok(v.check(ajeno, SUBJECT, "read") instanceof SchemaNotFoundError);
+  });
+
+  test("solo se abre un enum que lo declara, y un CAMPO llamado `enum` no es la palabra clave", () => {
+    const original = {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        estado: { type: "string", enum: ["a", "b"], "x-extensible-enum": true },
+        cerrado: { type: "string", enum: ["a"] },
+        enum: { type: "object", additionalProperties: { type: "string" } },
+        lista: { type: "array", items: { type: "object", additionalProperties: false, properties: { x: {} } } },
+      },
+      $defs: { d: { unevaluatedProperties: false } },
+      anyOf: [{ additionalProperties: false }],
+    };
+    const congelado = structuredClone(original);
+    assert.deepEqual(readerSchema(original), {
+      type: "object",
+      properties: {
+        estado: { type: "string", "x-extensible-enum": true },
+        cerrado: { type: "string", enum: ["a"] },
+        enum: { type: "object", additionalProperties: { type: "string" } },
+        lista: { type: "array", items: { type: "object", properties: { x: {} } } },
+      },
+      $defs: { d: {} },
+      anyOf: [{}],
+    });
+    assert.deepEqual(original, congelado, "el esquema publicado no se toca");
   });
 });

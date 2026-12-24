@@ -499,7 +499,7 @@ public final class FluxState {
         if (stored == null) {
             return Optional.empty(); // 404 `Message Not Found`
         }
-        Decoded d = decode(stored.data, c.contract(), tenant, key, stored.seq, subject, null);
+        Decoded d = decode(stored.data, c.contract(), tenant, key, stored.seq, subject, new Decoded());
         return d.entry.deleted() ? Optional.empty() : Optional.of(d.entry);
     }
 
@@ -633,7 +633,9 @@ public final class FluxState {
                     .build();
             w.requested = requested;
 
-            ConsumerInfo found = bus.ensureConsumer(stream, durable, StateEnvelope.filterSubject(c.contract(), tenant), requested);
+            ConsumerInfo found = bus.ensureConsumer(stream, durable, StateEnvelope.filterSubject(c.contract(), tenant), requested,
+                    tenant == null ? null : FluxBus.tenantHint("El watch", tenant,
+                            "\"watches\": [{ \"contract\": \"" + c.contract() + "\", \"tenants\": [\"" + tenant + "\"] }]"));
             assertStateConfigHonored(durable, requested, found.getConsumerConfiguration());
 
             String pull = "$JS.API.CONSUMER.MSG.NEXT." + stream + "." + durable;
@@ -1018,7 +1020,8 @@ public final class FluxState {
             String msgTenant = parts[4];
             String key = parts[5];
             long start = System.nanoTime();
-            Decoded[] decoded = new Decoded[1];
+            // Lo que se llego a saber de la entrada, aunque la comprobacion falle: el sobre original y el aviso de firma.
+            Decoded decoded = new Decoded();
 
             // WIP mientras el handler vive: evita que la misma entrada se ejecute en concurrencia consigo misma.
             long wipPeriod = Protocol.DEFAULT_ACK_WAIT.toMillis() / 2;
@@ -1032,28 +1035,28 @@ public final class FluxState {
 
             try {
                 try {
-                    decoded[0] = decode(msg.getData(), contract, msgTenant, key, revision, msg.getSubject(), this);
-                    if (decoded[0].signatureWarning) {
-                        bus.metrics.eventConsumed(subjectLabel, consumerLabel, MetricsSink.ConsumeOutcome.INVALID_SIGNATURE);
-                    }
-                    handler.handle(EventContext.fromEvent(decoded[0].event), decoded[0].entry,
+                    decode(msg.getData(), contract, msgTenant, key, revision, msg.getSubject(), decoded);
+                    handler.handle(EventContext.fromEvent(decoded.event), decoded.entry,
                             new Delivery(attempt, maxAttempts, msg.getSubject(), contract));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw e;
                 }
                 msg.ack();
-                bus.metrics.eventConsumed(subjectLabel, consumerLabel, MetricsSink.ConsumeOutcome.OK);
+                // Una vez por entrada: en `warn`, el aviso de firma ocupa el sitio del `ok` (07-signing.md §7.1).
+                bus.metrics.eventConsumed(subjectLabel, consumerLabel, decoded.signatureWarning
+                        ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE : MetricsSink.ConsumeOutcome.OK);
                 bus.metrics.handlerDuration(subjectLabel, consumerLabel, (System.nanoTime() - start) / 1e9);
             } catch (Throwable e) {
-                fail(msg, e, attempt, maxAttempts, msgTenant, key, revision, start, decoded[0] == null ? null : decoded[0].event, o);
+                fail(msg, e, attempt, maxAttempts, msgTenant, key, revision, start, decoded, o);
             } finally {
                 wip.cancel(false);
             }
         }
 
         private void fail(Message msg, Throwable e, int attempt, int maxAttempts, String msgTenant, String key, long revision,
-                          long start, FluxEvent parsed, FluxBus.ConnectOptions o) {
+                          long start, Decoded decoded, FluxBus.ConnectOptions o) {
+            FluxEvent parsed = decoded.event;
             Classification c = bus.classifier.classify(e);
             int budget = FluxBus.effectiveBudget(maxAttempts, c.maxAttempts());
 
@@ -1069,7 +1072,8 @@ public final class FluxState {
 
             FluxEvent.DlqReason reason = c.errorClass() == ErrorClass.POISON ? FluxEvent.DlqReason.POISON
                     : c.errorClass() == ErrorClass.RETRYABLE ? FluxEvent.DlqReason.RETRYABLE : FluxEvent.DlqReason.PERMANENT;
-            MetricsSink.ConsumeOutcome outcome = FluxBus.consumeOutcome(reason, c.code());
+            MetricsSink.ConsumeOutcome outcome = decoded.signatureWarning
+                    ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE : FluxBus.consumeOutcome(reason, c.code());
 
             // `dlqerror` NO DEBE contener valores de `data` (10-state.md §6). Un error de flux lleva su codigo y un mensaje que no
             // cita valores. Uno que no sea de flux —una excepcion de un driver de base de datos, que puede citar la fila entera— se
@@ -1086,7 +1090,7 @@ public final class FluxState {
                                 Protocol.uuidV7(), Envelope.formatTime(Instant.now()), schemaForSafe(contract), reason, attempt, durable,
                                 dlqerror, dlqtime);
                 bus.jetStream.publish(StateEnvelope.dlqSubject(contract), Envelope.serialize(dlqEvent),
-                        io.nats.client.PublishOptions.builder().messageId("dlq-" + dlqEvent.id() + "-" + durable).build());
+                        io.nats.client.PublishOptions.builder().messageId("dlq-" + dlqEvent.id() + "-" + durable + "-" + revision).build());
             } catch (Exception dlqError) {
                 // NO se hace term(): terminar aqui borraria la entrada sin haberla guardado en ningun sitio.
                 log(System.Logger.Level.ERROR, "no se pudo publicar en la DLQ de estado para " + subjectLabel + " (clave " + key + "): "
@@ -1146,9 +1150,10 @@ public final class FluxState {
     /**
      * Lo que comprueba el SDK al consumir, en el orden de 10-state.md §5.4. Lo que falla NUNCA se aplica y NUNCA llega al handler.
      */
-    private Decoded decode(byte[] bytes, String contract, String tenant, String key, long revision, String subject, Watch w) {
+    private Decoded decode(byte[] bytes, String contract, String tenant, String key, long revision, String subject, Decoded d) {
         // 1. Un CloudEvent valido con las cuatro extensiones (POISON, los codigos de siempre).
         FluxEvent event = Envelope.parseEvent(bytes);
+        d.event = event;
 
         // 2. La identidad esta en el subject; el sobre la repite. Si discrepan, uno miente: POISON.
         if (!tenant.equals(event.tenantid())) {
@@ -1171,8 +1176,6 @@ public final class FluxState {
         // 4. `aggregateVersion` valido: sin el no se puede aplicar de forma condicional (PERMANENT).
         long aggregateVersion = StateEnvelope.aggregateVersionOf(event.data());
 
-        Decoded d = new Decoded();
-        d.event = event;
         // La firma antes que el esquema: un evento manipulado puede validar perfectamente y no ser del productor que dice
         // (07-signing.md §5). `warn` anota el fallo y sigue; `require` lanza.
         d.signatureWarning = bus.verify(event);

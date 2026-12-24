@@ -47,6 +47,10 @@ pub const CONFORMANCE_LEVEL: &str = "L2";
 /// — 01-envelope.md §7.
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
 
+/// Lo más que admite `publish()`: 1 MiB menos 8 KiB, el sitio de las extensiones `dlq*`. Un
+/// evento de 1 MiB exacto se publicaba y después no cabía en la DLQ — 04-errors.md §3.1.
+pub const MAX_PUBLISH_BYTES: usize = MAX_MESSAGE_BYTES - 8 * 1024;
+
 // ─── Configuración canónica de consumidor — 03-delivery.md §2 ────────────────
 
 /// Presupuesto de duración del handler. **DEBE** coincidir con `CANONICAL_BACKOFF[0]`.

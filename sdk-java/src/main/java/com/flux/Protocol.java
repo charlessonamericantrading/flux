@@ -350,6 +350,34 @@ public final class Protocol {
         return service + "__" + subject.replace('.', '_').replace('-', '_');
     }
 
+    private static final java.util.regex.Pattern TENANT_IN_NAME =
+            java.util.regex.Pattern.compile("[a-z0-9]+(-[a-z0-9]+)*");
+    private static final int TENANT_MAX_LENGTH = 64;
+
+    /**
+     * El durable de una suscripcion filtrada por tenant:
+     * {@code facturacion-api__pedidos_pedido_v1_creado__acme}. Con {@code tenantId} nulo, el de
+     * {@link #durableName(String, String)}.
+     *
+     * <p>Un durable compartido REPARTE los mensajes: dos copias del servicio, una por tenant,
+     * confirmaban y descartaban cada una los de la otra — 24 de 100 perdidos sin error (A-261).
+     *
+     * @throws IllegalArgumentException si el tenant no puede ir en un nombre de NATS.
+     */
+    public static String durableName(String service, String subject, String tenantId) {
+        String base = durableName(service, subject);
+        if (tenantId == null) {
+            return base;
+        }
+        if (tenantId.length() > TENANT_MAX_LENGTH || !TENANT_IN_NAME.matcher(tenantId).matches()) {
+            throw new IllegalArgumentException("el tenant \"" + tenantId + "\" no puede ir en el nombre de un "
+                    + "consumidor: minusculas, digitos y guiones, " + TENANT_MAX_LENGTH + " caracteres como "
+                    + "maximo (02-naming.md §4). Si no puedes cambiarlo, usa SubscribeOptions.durable(...) con "
+                    + "un nombre distinto por tenant");
+        }
+        return base + "__" + tenantId.replace('-', '_');
+    }
+
     /** Valida el nombre de servicio contra {@link #SERVICE_PATTERN}. */
     public static void validateService(String service) {
         if (service == null || !SERVICE_PATTERN.matcher(service).matches()) {

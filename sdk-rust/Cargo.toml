@@ -53,6 +53,8 @@ tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 futures = "0.3"
 
 async-nats = "0.50"
+# El tipo del cuerpo de un mensaje; ya lo trae `async-nats`.
+bytes = "1"
 
 # Ya está en el árbol: `async-nats` lo trae con su feature por defecto `nkeys`. Se declara
 # aquí porque el SDK valida la semilla nkey en `connect()` —un valor mal formado debe fallar

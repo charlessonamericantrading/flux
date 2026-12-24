@@ -57,6 +57,20 @@ export class SigningKeyError extends Error {
 }
 
 /**
+ * El servicio dueño de un `signkeyid` (`pedidos-api-3` → `pedidos-api`), o `undefined` si no tiene la forma
+ * `<servicio>-<n>` — 07-signing.md §4.
+ */
+export function signingKeyService(keyId: string): string | undefined {
+  return /^([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9]+$/.exec(keyId)?.[1];
+}
+
+/** `true` si `source` (`/<entorno>/<servicio>`) es del servicio dueño de la clave — 07-signing.md §5.2. */
+function keyOwnsSource(keyId: string, source: string): boolean {
+  const partes = source.split("/");
+  return partes.length === 3 && partes[0] === "" && partes[1] !== "" && partes[2] === signingKeyService(keyId);
+}
+
+/**
  * Bytes canónicos que se firman: el evento sin `signature`, y sin las extensiones
  * `dlq*` (se añaden después de firmar). Ver 07-signing.md §5.
  *
@@ -191,6 +205,17 @@ export function createVerifier(options: SigningOptions): Verifier | null {
       }
       if (!ok) {
         fallar("INVALID_SIGNATURE", `la firma del evento ${event.id} no verifica`, event.id);
+        return;
+      }
+      // La firma es buena, pero ¿de quién? Sin esto, cualquier servicio con una clave válida puede firmar
+      // eventos en nombre de otro — 07-signing.md §5.2.
+      if (!keyOwnsSource(keyId as string, event.source)) {
+        fallar(
+          "SIGNING_KEY_MISMATCH",
+          `evento ${event.id} con source=${JSON.stringify(event.source)}, firmado con ${JSON.stringify(keyId)}, ` +
+            `que es la clave de otro servicio: alguien publica en su nombre`,
+          event.id,
+        );
       }
     },
   };

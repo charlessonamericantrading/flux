@@ -40,7 +40,10 @@ detectarlos es preguntarle al servidor qué tiene configurado de verdad.
 
 Comprueba: nombres de stream y durable, solape entre streams, `.dlq` como sufijo,
 retención, `duplicate_window`, existencia de DLQ por dominio, `ack_wait` vs
-`backoff[0]`, `ack_policy`, `max_deliver`, y profundidad de las DLQ.
+`backoff[0]`, `ack_policy`, `max_deliver`, y profundidad de las DLQ. Y dos cosas que, si faltan, fallan
+en silencio: `allow_msg_ttl` en `EVT_`/`DLQ_` (sin él el broker rechaza **todo** evento `confidential` o
+`restricted`) y el stream `SYS_ADVISORIES` (sin él, un evento abandonado tras agotar sus entregas no deja
+rastro). Si hay eventos abandonados sin rescatar, también es un error.
 
 ### El estado replicado ([10-state.md](../specification/10-state.md))
 
@@ -152,6 +155,8 @@ flux dlq ls pedidos                            # resumen agrupado por causa
 flux dlq inspect pedidos --subject pedidos.pedido.v1.creado
 flux dlq replay pedidos                        # SIMULACIÓN
 flux dlq replay pedidos --confirm              # ejecuta, tras confirmar
+flux dlq rescue                                # pasa a la DLQ lo que el broker abandonó
+flux dlq rescue --watch                        # y se queda haciéndolo, cada 10 s
 ```
 
 ```
@@ -164,6 +169,19 @@ N  RAZÓN      SUBJECT                   CÓDIGO               INTENTOS  ÚLTIMO
 
 Agrupa por `(subject, razón, código)` porque un incidente produce N eventos idénticos,
 y verlos de uno en uno esconde que son el mismo problema.
+
+### `rescue` — lo que se perdió sin pasar por la DLQ
+
+Un proceso que muere **en su última entrega** no llega a escribir en la DLQ, y el broker abandona el mensaje: solo
+queda un aviso `MAX_DELIVERIES`, que nadie guardaba. `flux provision` crea `SYS_ADVISORIES` para guardarlos 90 días, y
+`flux dlq rescue` lee cada aviso, busca el evento original y lo copia a la DLQ con `dlqreason: "retryable"` y
+`dlqerror: "MAX_DELIVERIES: …"` ([04-errors.md §4.2](../specification/04-errors.md)). Desde ahí, `ls`, `inspect` y
+`replay` lo tratan como a cualquier otro.
+
+- Un aviso resuelto se borra; uno que no se pudo copiar **se conserva** y la salida es `1`.
+- Si el evento original ya caducó, lo dice (`PERDIDO`) y la salida es `1`.
+- De un **estado** se guarda la clave y la revisión, no el valor. Si otro valor ya lo sustituyó, no hay nada que rescatar.
+- `--dry-run` enseña lo que haría. Usa las credenciales de **operación**, como `provision`.
 
 ### Seguridad del `replay`
 
@@ -178,6 +196,12 @@ El replay es la operación más peligrosa de la herramienta, así que:
 - **Omite los POISON**: no son eventos válidos, republicarlos solo los devuelve a la DLQ.
 - **Copia, no mueve.** Los originales siguen en la DLQ hasta que confirmes el
   reproceso y los purgues a mano.
+- **No cuenta como hecho lo que el broker descartó.** El `Nats-Msg-Id` del replay es
+  `replay-<secuencia en la DLQ>-<id>`: con el `id` a secas, un replay dentro de la ventana de 2 m se
+  descartaba por duplicado y la CLI decía «reproducido». Si aun así el acuse dice `duplicate`, sale como fallo.
+- **Conserva la retención** de lo `confidential` y `restricted` (`Nats-TTL`), y si la entrada se guardó sin su
+  `data` porque no cabía en la DLQ, publica el original de su stream, no la referencia.
+- **Un fallo no detiene el resto**: se cuentan, se nombran y la salida es `1`.
 - **No reproduce estado.** `replay` **rechaza `dlq.state.>`** (con `--subject dlq.state.…`, `state.…` o
   el «dominio» `state`) y apunta a [`flux state resync`](#flux-state--mirar-y-recuperar-el-estado-replicado).
   Republicar un valor viejo pisaría uno nuevo, y la DLQ de estado ni siquiera guarda el dato: su `data` es
@@ -300,12 +324,12 @@ Simulación. No se ha cambiado nada. Para ejecutarlo de verdad:
 
 El `--tenant` es parte del nombre del durable: sin él se recrea `<servicio>__state_<contrato>` (el de un
 `watch` sin tenant, filtro `….*.*`); con él, `…__<tenant>`. No hay «todos los tenants a la vez»: un
-servicio con un durable por tenant se resincroniza tenant a tenant.
+servicio con un durable por tenant se resincroniza tenant a tenant. Si cada copia del servicio guarda su propia
+réplica (`replicas` en el manifiesto), `--replica <n>` elige la copia: `…__R<n>`.
 
-**Qué ve el servicio.** Medido con `nats.js` 3.4.0: un `consume()` que seguía conectado recibe
-`consumer_deleted` y **no vuelve a pedir** hasta que detecta la falta de heartbeats, unos **45 s** después;
-entonces recibe la foto completa sin reiniciar nada. Otros clientes (el SDK de Rust, `async-nats`) no se
-han medido.
+**Qué ve el servicio.** El durable desaparece y vuelve, y el SDK **tiene que** reabrir su suscripción solo
+([03-delivery.md](../specification/03-delivery.md)): recibe la foto completa sin reiniciar nada. Los SDKs de Node y
+de Rust lo hacen; un SDK que aún no lo haga necesita reiniciar el servicio.
 
 ---
 
@@ -404,6 +428,13 @@ durable `<servicio>__<subject>` con la configuración canónica de
 [03-delivery.md §2](../specification/03-delivery.md). Más, por cada dueño, el durable con el
 que lee su propia DLQ (`<servicio>__dlq_<dominio>`).
 
+Una entrada de `consumes` puede limitarse a unos tenants y decir desde dónde empieza
+([06-security.md §3.0](../specification/06-security.md)):
+`{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme"], "from": "new" }` crea **un durable por tenant** y ninguno
+sin sufijo. Un durable nuevo recibe toda la historia del stream (`from: "all"`, lo normal en un servicio que nace);
+cuando eso son muchos eventos, `provision` avisa de cuántos, también en `--dry-run`, porque para un servicio que envía
+correos es el momento de poner `"from": "new"`. Un durable que ya existe no se mueve.
+
 **Estado replicado** ([10-state.md](../specification/10-state.md)). Por cada dominio que **tiene** estado
 —el bundle tiene un contrato suyo en `schemas/state/`— crea además `STATE_<DOM>` con la
 configuración de `protocol.json` → `state.stream` (`max_msgs_per_subject: 1`, `allow_direct`,
@@ -416,7 +447,7 @@ estado no cambia. El formato de `watches` y los permisos que genera, en
 
 ```
 $ flux provision examples/services.json --dry-run
-flux provision --dry-run  examples/services.json · 11 stream(s), 16 consumidor(es) · réplicas 1
+flux provision --dry-run  examples/services.json · 12 stream(s), 16 consumidor(es) · réplicas 1
   Simulación: no se crea nada.
 
   SE CREARÍA  EVT_FACTURACION                                                   facturacion.>
@@ -426,11 +457,11 @@ flux provision --dry-run  examples/services.json · 11 stream(s), 16 consumidor(
   SE CREARÍA  EVT_PEDIDOS / facturacion-api__pedidos_pedido_v1_creado           filtro pedidos.pedido.v1.creado
   SE CREARÍA  STATE_CLIENTES / tienda-web__state_clientes_cliente_v1__acme      filtro state.clientes.cliente.v1.acme.*
   …
-  27 se crearía(n)
+  28 se crearía(n)
 
 $ flux provision examples/services.json        # y otra vez
   …
-  27 sin cambios
+  28 sin cambios
 
 ✓ Sin cambios: el broker ya tiene todo lo que el manifiesto exige.
 ```
@@ -439,7 +470,7 @@ $ flux provision examples/services.json        # y otra vez
 |---|---|
 | **Idempotente** | Una segunda ejecución no cambia nada y lo dice. Es lo que permite llamarla en cada despliegue sin miedo |
 | **Nunca borra** | Un stream borrado es el historial de un dominio. Lo que el manifiesto no menciona se ignora; auditarlo es trabajo de `flux doctor` |
-| **Nunca sobrescribe** | Si un stream o un consumidor existe con otra configuración, **informa de la diferencia** y lo deja como está. Cambiar la retención de un stream vivo, o `max_ack_pending` de un consumidor con mensajes en vuelo, es una decisión de una persona. **Una sola excepción, que solo añade**: un `DLQ_<DOM>` de la 1.0 (solo `dlq.<dom>.>`) cuyo dominio ha ganado estado se **amplía** con `dlq.state.<dom>.>`: no pierde ningún mensaje (A-44). `--dry-run` lo muestra como `SE AMPLIARÍA`, y una DLQ con un subject de más se informa como diferencia y no se toca |
+| **Nunca sobrescribe** | Si un stream o un consumidor existe con otra configuración, **informa de la diferencia** y lo deja como está. Cambiar la retención de un stream vivo, o `max_ack_pending` de un consumidor con mensajes en vuelo, es una decisión de una persona. **Dos excepciones, que solo añaden y no pierden ningún mensaje**: un `DLQ_<DOM>` de la 1.0 (solo `dlq.<dom>.>`) cuyo dominio ha ganado estado se **amplía** con `dlq.state.<dom>.>` (A-44), y un `EVT_`/`DLQ_` sin `allow_msg_ttl` lo **activa**, porque sin él rechaza todo evento `confidential`. `--dry-run` las muestra como `SE AMPLIARÍA`. Una DLQ con un subject de más se informa como diferencia y no se toca |
 | **`--dry-run` no crea nada** | Pero sí consulta el broker, así que distingue «se crearía» de «ya existe» |
 | **Una sola fuente** | Los nombres y la expansión de `consumes` salen del mismo módulo que usa el generador de ACL ([`scripts/lib/manifest.mjs`](../scripts/lib/manifest.mjs)), y las configuraciones, de `protocol.json`. Si cada uno calculase el nombre de un durable por su cuenta, el servicio arrancaría y el broker le denegaría su propio consumidor |
 
@@ -478,7 +509,8 @@ lo genera `gen-acl.mjs`: vive fuera del manifiesto y fuera de la config de los s
 | `--creds <fichero>` | Credenciales NATS (`.creds`). Hasta la Fase 1 se pasaba a una opción que el cliente NATS **ignora**: la conexión se abría sin credenciales y fallaba con *Authorization Violation* sin decir que el fichero nunca se leyó |
 | `-v, --verbose` | Incluye las notas informativas |
 
-Opciones de `state`: `--tenant <t>` (`ls`: solo ese tenant; `resync`: el durable de ese tenant), `--json`
+Opciones de `state`: `--tenant <t>` (`ls`: solo ese tenant; `resync`: el durable de ese tenant),
+`--replica <n>` (`resync`: el durable de esa copia), `--json`
 (`ls`, `get`), `--show-data` (`get`, `tail`, `dlq inspect`), `--limit <n>` (`ls`), `--confirm` y `--yes`
 (`resync`). Opciones de `call`: ver su sección. `--json` vale también para `doctor`.
 

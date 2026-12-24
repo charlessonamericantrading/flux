@@ -377,6 +377,7 @@ const SERVICIOS_DE_ESTADO = [
   { name: "crm-api", owns: ["clientes"], subjects: [], stateOwns: ["clientes"], watches: [] },
   { name: "tienda-web", owns: [], subjects: [], stateOwns: [], watches: [{ contract: "clientes.cliente.v1", domain: "clientes", tenants: ["acme"] }] },
   { name: "informes-api", owns: [], subjects: [], stateOwns: [], watches: [{ contract: "clientes.cliente.v1", domain: "clientes", tenants: null }] },
+  { name: "copias-web", owns: [], subjects: [], stateOwns: [], watches: [{ contract: "clientes.cliente.v1", domain: "clientes", tenants: ["acme", "globex"], replicas: 2 }] },
   {
     name: "mixto-api",
     owns: ["pedidos"],
@@ -517,15 +518,17 @@ function fallosDeAclDeEstado(doc, emitir = permisosDe) {
 
       // Los durables de estado: uno por (contrato, tenant), con el nombre y el filtro de 10-state.md.
       const deEstado = e.durables.filter((d) => d.kind === "state");
-      const esperadosDur = svc.watches.flatMap((w) => (w.tenants ?? [null]).map((t) => ({ contract: w.contract, tenant: t, filter: `state.${w.contract}.${t ?? "*"}.*` })));
+      const copias = (w) => (w.replicas ? [...Array(w.replicas).keys()] : [null]);
+      const esperadosDur = svc.watches.flatMap((w) => (w.tenants ?? [null]).flatMap((t) => copias(w).map((r) => ({ contract: w.contract, tenant: t, replica: r, filter: `state.${w.contract}.${t ?? "*"}.*` }))));
+      if (new Set(deEstado.map((d) => d.durable)).size !== deEstado.length) f.push(`${donde}: dos durables de estado con el mismo nombre: se repartirían las claves`);
       if (deEstado.length !== esperadosDur.length) f.push(`${donde} declara ${deEstado.length} durable(s) de estado y debería declarar ${esperadosDur.length}`);
       for (const d of deEstado) {
         if (!durableEstado.test(d.durable)) f.push(`${donde}: el durable de estado «${d.durable}» no cumple state.watch.durable.pattern`);
         if (d.stream !== `STATE_${d.contract.split(".")[0].replace(/-/g, "_").toUpperCase()}`) f.push(`${donde}: el durable «${d.durable}» va sobre ${d.stream}`);
-        if (!esperadosDur.some((x) => x.contract === d.contract && x.tenant === d.tenant && x.filter === d.filter)) f.push(`${donde}: el durable «${d.durable}» tiene un filtro (${d.filter}) que no es el del contrato y su tenant`);
+        if (!esperadosDur.some((x) => x.contract === d.contract && x.tenant === d.tenant && x.replica === d.replica && x.filter === d.filter)) f.push(`${donde}: el durable «${d.durable}» tiene un filtro (${d.filter}) que no es el del contrato y su tenant`);
         // El nombre, derivado AQUÍ y no con manifest.mjs: un durable compartido reparte los mensajes
         // entre quienes lo usan (A-47), así que el tenant tiene que ir en el nombre y solo si confina.
-        const nombre = `${svc.name}__state_${d.contract.replace(/[.-]/g, "_")}${d.tenant ? `__${d.tenant.replace(/-/g, "_")}` : ""}`;
+        const nombre = `${svc.name}__state_${d.contract.replace(/[.-]/g, "_")}${d.tenant ? `__${d.tenant.replace(/-/g, "_")}` : ""}${d.replica === null ? "" : `__R${d.replica}`}`;
         if (d.durable !== nombre) f.push(`${donde}: el durable «${d.durable}» debería llamarse «${nombre}» (el tenant va en el nombre si confina, y solo entonces: A-47)`);
       }
       for (const d of e.durables.filter((x) => x.kind === "dlq-state")) {
@@ -833,6 +836,55 @@ const CODIGOS_RPC = {
 
 /** ¿Hay algún subject concreto que casen a la vez dos patrones de NATS? `*` casa un token; `>`, uno o más al final.
  *  Es el algoritmo de `flux doctor` (11-request-reply.md §8): el runner de conformance lo mide contra un broker. */
+/**
+ * «Que no se pierda en silencio»: las reglas de entrega que salieron de la revisión del 24-12-2026 (03-delivery.md §2.3 a §2.5, 04-errors.md
+ * §3.1, §4.1 y §4.2, 05-compatibility.md §2, 06-security.md §5, 02-naming.md §4). Cada número se comprueba contra el que lo obliga.
+ */
+function fallosDeEntrega(doc, emitir = permisosDe) {
+  const f = [];
+  const SEG = { d: 86400, h: 3600 };
+  const seg = (t) => Number.parseInt(t, 10) * (SEG[String(t).slice(-1)] ?? NaN);
+  const c = doc.consumer ?? {}, pb = doc.publish ?? {}, dl = doc.errors?.dlqDelivery ?? {}, ttl = pb.ttlHeader ?? {};
+  // La retención prometida y la cabecera que la cumple son el mismo número.
+  for (const [clase, plazo] of Object.entries(doc.security?.retentionByClassification ?? {})) {
+    const s = seg(plazo), max = seg(doc.stream?.event?.maxAge);
+    if (s < max && ttl.byClassification?.[clase] !== s) f.push(`publish.ttlHeader.byClassification.${clase} debe ser ${s} (security.retentionByClassification: ${plazo}): si no, nada cumple la retención prometida`);
+    if (s >= max && ttl.byClassification?.[clase] !== undefined) f.push(`publish.ttlHeader.byClassification.${clase}: su retención es la del stream, no necesita cabecera`);
+  }
+  if (ttl.name !== "Nats-TTL" || ttl.unit !== "seconds" || !ttl.appliesTo?.includes("dlq") || !ttl.appliesTo?.includes("event") || !ttl.notAppliedTo?.includes("state")) f.push("publish.ttlHeader: `Nats-TTL` en segundos, en el evento Y en su copia de la DLQ, nunca en el estado");
+  if (doc.stream?.event?.allowMsgTtl !== true || doc.stream?.dlq?.allowMsgTtl !== true) f.push("stream.event y stream.dlq: allowMsgTtl true, o el broker rechaza la cabecera (10166)");
+  if (!(pb.maxEventBytes <= doc.data?.maxMessageBytes - 8192)) f.push("publish.maxEventBytes: debe dejar 8 KiB para las extensiones dlq*, o un evento que muere no cabe en la DLQ");
+  // Pedir y entregar.
+  const pu = c.pull ?? {};
+  if (!(pu.maxBatch >= 1 && pu.maxBatch <= c.maxAckPending) || pu.initialBatch !== 1 || !(pu.targetBatchMs <= (c.ackWaitSeconds * 1000) / 10)) f.push("consumer.pull: empieza en 1, no pide más que maxAckPending y un lote cabe de sobra en ack_wait");
+  if (pu.wipCovers !== "every-message-held-by-the-client" || pu.reopenWhenConsumerMissing !== true) f.push("consumer.pull: WIP por todo lo que el cliente tiene, y reabrir si el durable desaparece");
+  if (c.startFrom?.default !== c.deliverPolicy || JSON.stringify(c.startFrom?.values) !== '["all","new"]') f.push("consumer.startFrom: `all` (el deliverPolicy canónico) o `new`");
+  const orden = c.shutdown?.order ?? [];
+  if (orden.indexOf("wait-running-handler-and-its-ack") < 0 || orden.indexOf("wait-running-handler-and-its-ack") > orden.indexOf("close-connection") || orden.indexOf("nak-held-messages") > orden.indexOf("close-connection")) f.push("consumer.shutdown: se espera al handler y se devuelve lo pedido ANTES de cerrar");
+  // La DLQ.
+  if (!/until-success/.test(dl.lastDelivery ?? "") || !(dl.otherDeliveriesMaxMs < c.ackWaitSeconds * 1000)) f.push("errors.dlqDelivery: en la última entrega se insiste hasta conseguirlo");
+  if (!/stream sequence/.test(dl.msgId ?? "") || !/^replay-/.test(dl.replayMsgId ?? "") || dl.replayChecksDuplicateAck !== true) f.push("errors.dlqDelivery: el msgId de la DLQ lleva la secuencia y el de un replay no es el id, o el broker los descarta por duplicados");
+  if (dl.rescue?.from !== doc.naming?.stream?.advisories?.name) f.push("errors.dlqDelivery.rescue.from debe ser naming.stream.advisories.name");
+  // Nombres.
+  const re = new RegExp(doc.naming?.durableConsumer?.pattern ?? "$^");
+  if (!re.test(doc.naming?.durableConsumer?.tenantSuffix?.example ?? "")) f.push("naming.durableConsumer.tenantSuffix.example no cumple naming.durableConsumer.pattern");
+  if (!new RegExp(doc.security?.manifest?.environmentPattern ?? "").test("produccion") || new RegExp(doc.security?.manifest?.environmentPattern ?? "").test("prod: { users: [] }, x")) f.push("security.manifest.environmentPattern: kebab-case; sin él, `environment` inyecta configuración");
+  if (doc.security?.manifest?.consumes?.withTenantsUnsuffixedDurable !== "never") f.push("security.manifest.consumes: con `tenants`, el durable sin sufijo no se concede");
+  // …y el generador lo cumple: un durable por tenant, ninguno sin sufijo, y ningún permiso sobre él.
+  const conTenants = emitir({ name: "a-api", owns: [], subjects: ["pedidos.pedido.v1.creado"], subscriptions: [{ subject: "pedidos.pedido.v1.creado", tenants: ["acme-corp", "globex"], from: "new" }] });
+  const nombres = conTenants.durables.map((d) => d.durable);
+  if (JSON.stringify(nombres) !== '["a-api__pedidos_pedido_v1_creado__acme_corp","a-api__pedidos_pedido_v1_creado__globex"]' || !nombres.every((n) => re.test(n))) f.push(`el generador da a una suscripción con dos tenants los durables ${JSON.stringify(nombres)}: uno por tenant, con su sufijo`);
+  if (conTenants.publish.some((x) => /a-api__pedidos_pedido_v1_creado(\.|$)/.test(x))) f.push("el generador concede el durable sin sufijo de una suscripción con tenants");
+  if (!conTenants.durables.every((d) => d.from === "new")) f.push("el generador no pasa `from` a los durables: empezarían por toda la historia");
+  const pv = doc.security?.provisioning ?? {};
+  if (JSON.stringify(pv.onlyChangesToAnExistingResource) !== '["dlq-subjects-widened-when-the-domain-gains-state","allow-msg-ttl-enabled"]' || pv.createsAdvisoriesStream !== "naming.stream.advisories" || pv.reportsHistoryOfNewDurables !== true) f.push("security.provisioning: provision solo amplía la DLQ y activa allow_msg_ttl, crea SYS_ADVISORIES y dice cuánta historia recibe un durable nuevo");
+  // Leer un MINOR que no se conoce.
+  const rm = doc.compatibility?.readerMode ?? {};
+  if (rm.unknownProperties !== "accepted" || rm.everythingElse !== "enforced" || !rm.appliesTo?.includes("consume") || rm.appliesTo?.includes("publish")) f.push("compatibility.readerMode: al leer se aceptan propiedades desconocidas y nada más; al publicar, no");
+  if (doc.observability?.connectionStateFollowsConnection !== true) f.push("observability: flux_connection_state sigue a la conexión");
+  return f;
+}
+
 /**
  * Las decisiones de los AJUSTES (conformance/harness/vectors.json → `ajustesVectors`): lo que la spec fijó tras medir las
  * divergencias de Node y Rust fuera de los vectores. Cada afirmación de protocol.json se comprueba aquí contra lo que dicen la
@@ -1561,6 +1613,18 @@ for (const [codigo, def] of codigosDe) {
   if (!Object.hasOwn(p.errors.classes, def.class)) fallos.push(`errors.codes.${codigo}: class "${def.class}" no es una clase de errors.classes`);
   if (!Object.hasOwn(capDefs, def.capability)) fallos.push(`errors.codes.${codigo}: capability "${def.capability}" no está en capabilities.definitions`);
 }
+{
+  const s = p.signing;
+  const b = s.sourceBinding ?? {};
+  const patron = new RegExp(s.attributes.signkeyid.pattern);
+  const quiere = { "pedidos-api-3": true, "crm-10": true, "pedidos-api": false, "Pedidos-api-1": false, "pedidos-api-1x": false, "a.b-1": false, "-1": false };
+  for (const [id, vale] of Object.entries(quiere)) {
+    if (patron.test(id) !== vale) fallos.push(`signing.attributes.signkeyid.pattern: ${id} ${vale ? "debe" : "no debe"} cumplirlo`);
+  }
+  if (b.checkedAfterSignature !== true || b.signerRefusesToConnect !== true || !(b.code in s.poisonCodes)) {
+    fallos.push("signing.sourceBinding: la clave DEBE ser del servicio de source, comprobada después de la firma y con código propio — 07-signing.md §5.2");
+  }
+}
 for (const codigo of Object.keys(p.signing.poisonCodes)) {
   if (!codePat.test(codigo)) fallos.push(`signing.poisonCodes.${codigo}: no cumple errors.codePattern`);
   if (p.errors.codes[codigo]) fallos.push(`${codigo} está en errors.codes y en signing.poisonCodes: una sola fuente por código`);
@@ -1830,6 +1894,7 @@ let mutacionesAcl = 0;
       return opts?.dev ? e : { ...e, publish: [...e.publish, ...e.durables.filter((d) => d.kind === "state").map((d) => `$JS.API.CONSUMER.CREATE.${d.stream}.${d.durable}.${d.filter}`)] };
     },
     "un durable por tenant sin el tenant en el nombre": sobre((r) => { for (const d of r.durables) if (d.kind === "state" && d.tenant) d.durable = d.durable.replace(/__[a-z0-9_]+$/, ""); }),
+    "dos copias con réplica propia y el mismo durable": sobre((r) => { for (const d of r.durables) if (d.kind === "state") d.durable = d.durable.replace(/__R\d+$/, ""); }),
     "un durable que observa todos con sufijo de tenant": sobre((r) => { for (const d of r.durables) if (d.kind === "state" && !d.tenant) d.durable += "__acme"; }),
     "un dlq.state.<contrato> por tenant": sobre((r, s) => { if (s.name === "mixto-api") r.publish.push("dlq.state.clientes.cliente.v1.globex"); }),
     "el observador sin STREAM.INFO.DLQ_<DOM>": sobre((r, s) => { r.publish = r.publish.filter((x) => !(s.name === "tienda-web" && x === "$JS.API.STREAM.INFO.DLQ_CLIENTES")); }),
@@ -2275,10 +2340,58 @@ let mutacionesAjustes = 0;
   }
 }
 
+// ── Entrega sin pérdidas silenciosas: el documento real y sus mutaciones ────────────────────────────
+let mutacionesEntrega = 0;
+{
+  const base = fallosDeEntrega(p);
+  for (const f of base) fallos.push(f);
+  const muta = {
+    "confidential sin TTL": (d) => { delete d.publish.ttlHeader.byClassification.confidential; },
+    "restricted a 7 días": (d) => { d.publish.ttlHeader.byClassification.restricted = 604800; },
+    "la DLQ sin TTL": (d) => { d.publish.ttlHeader.appliesTo = ["event"]; },
+    "TTL en el estado": (d) => { d.publish.ttlHeader.notAppliedTo = []; },
+    "un stream que rechaza el TTL": (d) => { d.stream.dlq.allowMsgTtl = false; },
+    "un evento de 1 MiB exacto": (d) => { d.publish.maxEventBytes = 1048576; },
+    "pedir 100 de entrada": (d) => { d.consumer.pull.initialBatch = 100; },
+    "un lote que dura ack_wait": (d) => { d.consumer.pull.targetBatchMs = 30000; },
+    "WIP solo del mensaje en curso": (d) => { d.consumer.pull.wipCovers = "running-handler"; },
+    "no reabrir": (d) => { d.consumer.pull.reopenWhenConsumerMissing = false; },
+    "otro inicio por defecto": (d) => { d.consumer.startFrom.default = "new"; },
+    "cerrar antes de esperar": (d) => { d.consumer.shutdown.order.reverse(); },
+    "abandonar la DLQ en la última entrega": (d) => { d.errors.dlqDelivery.lastDelivery = "redeliver"; },
+    "msgId de DLQ sin secuencia": (d) => { d.errors.dlqDelivery.msgId = "dlq-<id>-<dlqconsumer>"; },
+    "replay con el id como msgId": (d) => { d.errors.dlqDelivery.replayMsgId = "<id>"; },
+    "replay que no mira duplicate": (d) => { d.errors.dlqDelivery.replayChecksDuplicateAck = false; },
+    "rescatar de otro stream": (d) => { d.errors.dlqDelivery.rescue.from = "DLQ_X"; },
+    "environment libre": (d) => { d.security.manifest.environmentPattern = ".*"; },
+    "conceder también el durable sin sufijo": (d) => { d.security.manifest.consumes.withTenantsUnsuffixedDurable = "also"; },
+    "provision que cambia más cosas": (d) => { d.security.provisioning.onlyChangesToAnExistingResource.push("max-age"); },
+    "provision sin SYS_ADVISORIES": (d) => { delete d.security.provisioning.createsAdvisoriesStream; },
+    "modo lector al publicar": (d) => { d.compatibility.readerMode.appliesTo.push("publish"); },
+    "modo lector que no exige nada": (d) => { d.compatibility.readerMode.everythingElse = "ignored"; },
+    "métrica de conexión fija": (d) => { d.observability.connectionStateFollowsConnection = false; },
+  };
+  if (!base.length) for (const [nombre, estropea] of Object.entries(muta)) {
+    const copia = structuredClone(p);
+    estropea(copia);
+    if (!fallosDeEntrega(copia).length) fallos.push(`autocomprobación: la mutación «${nombre}» NO la detecta fallosDeEntrega`);
+  }
+  mutacionesEntrega = Object.keys(muta).length;
+  const conEmisor = {
+    "un durable compartido entre tenants": (r) => { r.durables = [{ ...r.durables[0], durable: "a-api__pedidos_pedido_v1_creado" }]; },
+    "conceder además el durable sin sufijo": (r) => { r.publish.push("$JS.API.CONSUMER.INFO.EVT_PEDIDOS.a-api__pedidos_pedido_v1_creado"); },
+    "perder el `from`": (r) => { for (const d of r.durables) d.from = "all"; },
+  };
+  for (const [nombre, estropea] of Object.entries(conEmisor)) {
+    const emisor = (svc, opts) => { const e = structuredClone(permisosDe(svc, opts)); estropea(e); return e; };
+    if (!fallosDeEntrega(p, emisor).length) fallos.push(`autocomprobación: el generador estropeado «${nombre}» NO lo detecta fallosDeEntrega`);
+  }
+}
+
 if (fallos.length) {
   console.error(`\n✗ ${fallos.length} problema(s) en protocol.json\n`);
   for (const f of fallos) console.error(`  ✗ ${f}`);
   process.exit(1);
 }
 
-console.log(`✓ protocol.json coherente (${CASES.length} patrones + invariantes numéricas, de códigos, de capacidades y de estado · autocomprobación de estado: ${mutacionesEstado} mutaciones del documento y ${mutacionesAcl} de la ACL y su generador · de rpc: ${mutacionesRpc} mutaciones del documento y ${mutacionesAclRpc} de su ACL y su generador · del borde: ${mutacionesEdge} mutaciones del documento, del analizador y del generador · de los ajustes: ${mutacionesAjustes} mutaciones, todas detectadas)`);
+console.log(`✓ protocol.json coherente (${CASES.length} patrones + invariantes numéricas, de códigos, de capacidades y de estado · autocomprobación de estado: ${mutacionesEstado} mutaciones del documento y ${mutacionesAcl} de la ACL y su generador · de rpc: ${mutacionesRpc} mutaciones del documento y ${mutacionesAclRpc} de su ACL y su generador · del borde: ${mutacionesEdge} mutaciones del documento, del analizador y del generador · de los ajustes: ${mutacionesAjustes} mutaciones · de la entrega: ${mutacionesEntrega}, todas detectadas)`);
