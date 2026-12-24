@@ -44,6 +44,13 @@ public partial class CorreccionesTests
         return condicion();
     }
 
+    /// <summary>
+    /// El aviso de un durable borrado: casi siempre al instante. Si el borrado coincide con una petición nueva, nadie la
+    /// contesta y lo delata el latido, en 12 s y con el otro texto (A-285).
+    /// </summary>
+    private static bool SeInterrumpio(string linea) =>
+        linea.Contains("se borró", StringComparison.Ordinal) || linea.Contains("se interrumpió el consumo", StringComparison.Ordinal);
+
     private static object Pedido(int i = 1) => new { pedidoId = $"ped-{i}" };
 
     private static IEventVerifier VerificadorEnWarn() => Ed25519Signing.CreateVerifier(new SigningOptions

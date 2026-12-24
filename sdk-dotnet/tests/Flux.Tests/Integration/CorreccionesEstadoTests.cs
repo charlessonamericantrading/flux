@@ -63,7 +63,7 @@ public partial class CorreccionesTests
         await using var ops = Abrir(broker);
         var config = (await ops.Js.GetConsumerAsync("STATE_CLIENTES", watch.Durable)).Info.Config;
         await ops.Js.DeleteConsumerAsync("STATE_CLIENTES", watch.Durable);
-        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("se borró", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+        Assert.True(await EsperarAsync(() => log.Lines.Any(SeInterrumpio), 20), string.Join('\n', log.Lines));
 
         config.FilterSubject = "state.clientes.cliente.v1.globex.*";
         await ops.Js.CreateConsumerAsync("STATE_CLIENTES", config);

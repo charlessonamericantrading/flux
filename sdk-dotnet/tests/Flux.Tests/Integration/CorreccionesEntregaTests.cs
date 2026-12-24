@@ -120,7 +120,7 @@ public partial class CorreccionesTests
         await using var ops = Abrir(broker);
         var config = (await ops.InfoAsync()).Config;
         await ops.Js.DeleteConsumerAsync(Stream, Durable);
-        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("se borró", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+        Assert.True(await EsperarAsync(() => log.Lines.Any(SeInterrumpio), 20), string.Join('\n', log.Lines));
 
         await ops.Js.CreateConsumerAsync(Stream, config);
         await bus.PublishAsync(Subject, Pedido());
@@ -143,7 +143,7 @@ public partial class CorreccionesTests
         await using var ops = Abrir(broker);
         var config = (await ops.InfoAsync()).Config;
         await ops.Js.DeleteConsumerAsync(Stream, Durable);
-        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("se borró", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+        Assert.True(await EsperarAsync(() => log.Lines.Any(SeInterrumpio), 20), string.Join('\n', log.Lines));
 
         config.FilterSubject = "pedidos.pedido.v1.cancelado";
         await ops.Js.CreateConsumerAsync(Stream, config);
