@@ -4,16 +4,22 @@ package flux
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -257,6 +263,56 @@ func TestA_EnEstadoLaClaveDeOtroServicioEsPoison(t *testing.T) {
 	}
 	if !strings.Contains(m.Render(), `outcome="invalid_signature",subject="`+subjectEstado+`"} 1`) {
 		t.Errorf("la métrica:\n%s", m.Render())
+	}
+}
+
+// A-296: lo firmó otro lenguaje, con su propia forma de escribir los números. La firma y la DLQ usan los bytes que llegaron.
+func TestA_UnEventoFirmadoPorOtroLenguajeLlegaALaDLQConLosMismosBytes(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	par := nuevoPar(t)
+	bloque, _ := pem.Decode([]byte(par.PrivateKeyPEM))
+	clave, err := x509.ParsePKCS8PrivateKey(bloque.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const data = `{ "tarifa": 1E5, "b": 2.0, "10": -0.0, "nota": "\u00e1\/", "b": 3 }`
+	firmado := func(enviado string) string {
+		sobre := `{"specversion":"1.0","id":"` + uuid.NewString() + `","source":"/produccion/pagos-api",` +
+			`"type":"com.flux.pedidos.pedido.creado.v1","time":"2026-08-20T10:25:39.412Z","datacontenttype":"application/json",` +
+			`"dataschema":"https://schemas.internal/pedidos/pedido/creado/1.0.0.json","correlationid":"c","tenantid":"acme",` +
+			`"producerversion":"1.0.0","dataclassification":"internal","signkeyid":"pagos-api-1"`
+		firma := ed25519.Sign(clave.(ed25519.PrivateKey), []byte(sobre+`,"data":`+data+"}"))
+		return sobre + `,"signature":"` + base64.RawURLEncoding.EncodeToString(firma) + `","data":` + enviado + "}"
+	}
+	bus, _ := conecta(t, b.URL, "facturacion-api", func(o *ConnectOptions) {
+		o.Signing = SigningOptions{Verify: VerifyRequire, PublicKeys: map[string]string{"pagos-api-1": par.PublicKeyPEM}}
+	})
+	suscribe(t, bus, rechaza)
+	original := firmado(data)
+	quitaDLQ := regexp.MustCompile(`"dlqreason".*?"dlqtime":"[^"]*",`)
+	for i, c := range []struct{ enviado, razon string }{
+		{original, `"dlqreason":"permanent"`},
+		{firmado(strings.Replace(data, "2.0", "2", 1)), `"dlqerror":"INVALID_SIGNATURE`},
+	} {
+		if _, err := js.Publish(context.Background(), "pedidos.pedido.v1.creado", []byte(c.enviado)); err != nil {
+			t.Fatal(err)
+		}
+		esperaHasta(t, 10*time.Second, "la copia en la DLQ", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == uint64(i+1) })
+		s, err := js.Stream(context.Background(), "DLQ_PEDIDOS")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := s.GetMsg(context.Background(), uint64(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(m.Data), c.razon) {
+			t.Errorf("no contiene %s: %s", c.razon, m.Data)
+		}
+		if got := quitaDLQ.ReplaceAllString(string(m.Data), ""); got != c.enviado {
+			t.Errorf("sin las dlq*, no es el original byte a byte:\n%s\n%s", got, c.enviado)
+		}
 	}
 }
 
