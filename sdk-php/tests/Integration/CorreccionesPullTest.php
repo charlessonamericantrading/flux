@@ -24,15 +24,15 @@ final class CorreccionesPullTest extends CorreccionesTestCase
         $bus = $this->bus('facturacion-api');
         $vistos = [];
         $bus->subscribe(self::SUBJECT, function () use (&$vistos): void {
-            $i = $this->info();
-            $vistos[] = [$i['num_ack_pending'], $i['num_pending']];
+            // `num_ack_pending` no sirve: el ACK anterior va por otra conexión y puede no haber llegado aún.
+            $vistos[] = $this->info()['num_pending'];
         });
         for ($i = 0; $i < 3; $i++) {
             $bus->publish(self::SUBJECT, ['i' => $i]);
         }
         $bus->run(maxMessages: 3, maxSeconds: 10, idleTimeoutMs: 500);
 
-        self::assertSame([[1, 2], [1, 1], [1, 0]], $vistos);
+        self::assertSame([2, 1, 0], $vistos);
     }
 
     public function testUnDurableBorradoSeReabreAvisando(): void
