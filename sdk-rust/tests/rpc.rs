@@ -2360,23 +2360,24 @@ async fn metricas_las_tres_series_con_sus_outcomes_y_sin_etiquetas_prohibidas() 
             texto.contains("# TYPE flux_rpc_duration_seconds histogram"),
             "{texto}"
         );
-        // Nunca el tenant, el id, el correlationid ni quién llama como etiqueta.
-        for prohibida in [
-            "tenant",
-            "acme",
-            "correlation",
-            "caller",
-            "llama\"",
-            "crm\"",
-            "01924",
-        ] {
-            assert!(
-                !texto
-                    .lines()
-                    .filter(|l| l.contains("flux_rpc_"))
-                    .any(|l| l.contains(prohibida)),
-                "etiqueta prohibida `{prohibida}`:\n{texto}"
-            );
+        // Nunca el tenant, el id, el correlationid ni quién llama: cada serie lleva SOLO sus etiquetas. Se
+        // miran las etiquetas y no el texto: buscar «01924», el principio de un `id`, saltaba con una
+        // duración de 0.000192477 s.
+        for linea in texto.lines().filter(|l| l.starts_with("flux_rpc_")) {
+            let (_, resto) = linea.split_once('{').expect(linea);
+            let (etiquetas, _) = resto.split_once('}').expect(linea);
+            for etiqueta in etiquetas.split(',') {
+                let (nombre, valor) = etiqueta.split_once('=').expect(linea);
+                let valor = valor.trim_matches('"');
+                let permitida = match nombre {
+                    "operation" => [DESCUENTO, OBTENER].contains(&valor),
+                    "outcome" => valor.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                    "role" => ["client", "server"].contains(&valor),
+                    "le" => valor.parse::<f64>().is_ok(),
+                    _ => false,
+                };
+                assert!(permitida, "etiqueta prohibida `{etiqueta}`:\n{texto}");
+            }
         }
     }
     assert!(
