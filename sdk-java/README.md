@@ -20,8 +20,7 @@ vectores cruzados de `state` y `rpc` dan los **mismos bytes y códigos** que Nod
 </dependency>
 ```
 
-Requiere **Java 17+**, `io.nats:jnats` 2.20+ (por la API de contextos:
-`StreamContext` / `ConsumerContext` / `MessageConsumer`) y `jackson-databind`. Nada más:
+Requiere **Java 17+**, `io.nats:jnats` 2.20+ y `jackson-databind`. Nada más:
 el envelope es JSON plano y `time` se formatea a mano, así que no hacen falta
 `jackson-datatype-jsr310` ni módulos de parámetros.
 
@@ -459,16 +458,11 @@ cluster bajo carrera): se reconocen los dos y se reintenta hasta 3 veces (`STATE
 es del dueño, no del SDK. Los siete códigos de [`04-errors.md` §6](../specification/04-errors.md) y la validación en el orden de
 `10-state.md` §3.6 —**sin red**— están cubiertos por los vectores cruzados con Node y Rust, byte a byte.
 
-**El `watch` no usa el consumo simplificado de `jnats`** (A-206). `getConsumerContext` construye un `StreamContext`, y su
-constructor pide `STREAM.INFO.STATE_<DOM>`, que lista todas las claves y todos los tenants y que **ningún observador tiene
-concedido** (A-39): bajo los permisos de producción el `watch` no arrancaba. Se usa una suscripción de pull ligada al durable
-(`PullSubscribeOptions.fastBind`: ni crea ni consulta nada) con un bucle propio. Medido: `iterate(100, 10 s)` entrega con sus
-metadatos (`pending` 2, 1, 0), un mensaje que llega durante la espera se entrega al publicarse, y **si el durable se borra**
-(`flux state resync`) la libreria lo dice con `JetStreamStatusException 409 Consumer Deleted` a los **26 ms** y `503` mientras no
-exista; la misma suscripción vuelve a entregar la foto cuando se recrea. Con el `consume()` de la librería, en cambio, tras el
-`409` no volvía a pedir hasta su alarma de latidos: **89 s** (A-205). El bucle espera al durable con backoff de 100 ms a 5 s,
-**comprueba su configuración** como al abrir (un durable recreado con otro filtro entregaría las claves de otro tenant sin
-ningún error) y avisa por el logger.
+**El `watch` usa el mismo bucle de pull que `subscribe()`** (§Entrega, parada y publicación): solo publica en
+`CONSUMER.MSG.NEXT` y consulta `CONSUMER.INFO`, nunca `STREAM.INFO.STATE_<DOM>`, que ningún observador tiene concedido (A-39,
+A-206). Si el durable se borra (`flux state resync`), espera a que exista, **comprueba su configuración** como al abrir y vuelve
+a pedir. Cada copia que guarda su propia réplica abre `watch(…, new WatchOptions().replica(n))`: su durable termina en
+`__R<n>` y el manifiesto lo declara con `watches[].replicas`.
 
 Lo que se comprueba al consumir, en el orden de `10-state.md` §5.4: sobre válido, **el subject manda** (tenant y clave del
 subject contra los del sobre; discrepar es POISON), `restricted` no se admite, `aggregateVersion` válido, firma y, con L3,
@@ -518,9 +512,33 @@ Lo que `jnats` 2.20.5 hace por su cuenta y cómo se rodea:
   exceso espera en la cola de la suscripción. La parada es el **drenaje del `Dispatcher` de cada operación** y la espera a los
   handlers en vuelo (≤ 25 s), **no** `Connection.drain`, que cierra la conexión con handlers en vuelo y pierde su respuesta (A-83).
 
+## Entrega, parada y publicación
+
+Lo que este SDK cumple, y que **cambia para quien ya lo usa**:
+
+| Qué | Antes | Ahora |
+|---|---|---|
+| Consumo (`subscribe`, `watch`) | `consume()` de `jnats`: 500 mensajes pedidos de golpe | Lotes de ~1 s de trabajo (1 al empezar, 100 como máximo), `WIP` a **todo** lo retenido, y reapertura si el durable desaparece (A-290) |
+| `close()` / `unsubscribe()` | Volvía sin más | **Bloquea** hasta que acabe el handler en curso (25 s como máximo) y devuelve (`nak`) lo pedido y sin empezar. Termina también con el broker caído |
+| `publish()` sin conexión | `jnats` lo guardaba y lo enviaba al volver, aunque la llamada hubiera fallado | Espera hasta 5 s y lanza `RetryableException` `NOT_CONNECTED`: no se ha publicado nada |
+| `publish()` sin acuse | `FluxBusException` a los 5 s | Repite los mismos bytes y `Nats-Msg-Id` hasta **60 s**; después `RetryableException` `PUBLISH_UNKNOWN` |
+| Tamaño | 1 048 576 bytes | `publish()` admite **1 040 384**: el resto es para las extensiones `dlq*` |
+| `confidential` / `restricted` | Duraban lo que el stream | `Nats-TTL` de 7 días / 1 día, también en la DLQ. Un stream sin `allow_msg_ttl` da `NOT_PROVISIONED`: ejecuta `flux provision` |
+| DLQ caída | Se dejaba reentregar | Insiste con espera creciente; en la **última** entrega, hasta conseguirlo o parar, y ese consumo no avanza mientras tanto |
+| `Nats-Msg-Id` en la DLQ | `dlq-<id>-<consumidor>` | `dlq-<id>-<consumidor>-<secuencia>` |
+| Un durable por tenant | Compartido | `…__<tenant>`: hay que declararlo en el manifiesto y regenerar la ACL (§Aislamiento entre tenants) |
+| Firma | | `signkeyid` tiene que ser del servicio que firma (`<servicio>-<n>`) |
+| L3 al consumir | Un MINOR nuevo iba a la DLQ | Modo lector (evento, estado y respuesta de `request`); al escribir, y en la petición, el esquema exacto |
+| `flux_connection_state` | Fijo en `1` hasta `close()` | `1` conectado, `2` reconectando, `0` cerrado |
+
 ## Lo que este SDK NO cubre (todavía)
 
 Dicho aquí para que nadie lo descubra en producción:
+
+- **Lo que `state.put()`, `request()` y los `ack` hacen sin conexión lo decide `jnats`** (los guarda y los envía al volver).
+  La garantía de «sin conexión no se envía» es solo de `publish()`. Y si la conexión cae entre la comprobación y el envío,
+  `publish()` no lo da por no publicado: repite, y si no sabe, dice `PUBLISH_UNKNOWN`.
+- **Sin prueba propia:** el plazo de 25 s de `close()` con un handler que no termina, y la pérdida de latidos del consumo.
 
 - **El 10164 solo está probado sin broker.** El código de API que da un cluster bajo carrera (A-49) se reconoce y se prueba con una
   respuesta fabricada (`StateUnitTest`) y con un conflicto fabricado en un nodo (`StateIntegrationTest.conflictoDeterminista`, que

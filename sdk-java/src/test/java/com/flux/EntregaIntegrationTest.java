@@ -116,4 +116,24 @@ class EntregaIntegrationTest {
             await("tras reabrir", 20_000, () -> ejecuciones.get() >= 3);
         }
     }
+    @Test
+    void unDurableRecreadoConOtroFiltroNoSeConsume() throws Exception {
+        CapturingLogger log = new CapturingLogger();
+        try (Broker b = Broker.start();
+             FluxBus dueno = FluxBus.connect(b.options("pedidos-api"));
+             FluxBus fact = FluxBus.connect(b.options("facturacion-api").logger(log))) {
+            AtomicInteger ejecuciones = new AtomicInteger();
+            fact.subscribe(CREADO, (ctx, e, d) -> ejecuciones.incrementAndGet());
+            ConsumerInfo info = b.consumer(STREAM, DURABLE);
+            b.jsm.deleteConsumer(STREAM, DURABLE);
+            await("el aviso", 20_000, () -> !log.containing("se borro con la suscripcion").isEmpty());
+            b.jsm.addOrUpdateConsumer(STREAM, ConsumerConfiguration.builder(info.getConsumerConfiguration())
+                    .filterSubject("pedidos.pedido.v1.anulado").build());
+            dueno.publish("pedidos.pedido.v1.anulado", Map.of("n", 1));
+            await("se dice por que", 20_000, () -> !log.containing("filter_subject").isEmpty());
+            sleep(1_000);
+            assertEquals(0, ejecuciones.get(), "lo que no se pidio no llega al handler");
+        }
+    }
+
 }
