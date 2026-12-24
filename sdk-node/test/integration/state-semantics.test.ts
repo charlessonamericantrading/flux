@@ -354,6 +354,8 @@ async function ejecutaCaso(w: Mundo, c: { id: string; steps: Array<Record<string
   for (const s of await w.jsm.streams.list().next().then((l) => l.map((x) => x.config.name)).catch(() => [] as string[])) {
     await w.jsm.streams.delete(s).catch(() => {});
   }
+  // El broker contesta al borrado antes de terminarlo: un stream recreado al momento puede traer los mensajes del anterior (A-279).
+  await dormir(100);
   const fallos: string[] = [];
   let expectativas = 0;
   for (const [i, st] of c.steps.entries()) {

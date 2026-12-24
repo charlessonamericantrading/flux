@@ -196,9 +196,14 @@ export async function creaDurable(jsm, stream, nombre, filtro, cambios = {}) {
   });
 }
 
-/** Borra todos los streams del broker: cada prueba parte de un broker limpio. */
+/**
+ * Borra todos los streams del broker: cada prueba parte de un broker limpio. La pausa no es de adorno: el broker contesta al borrado
+ * antes de terminarlo, y un stream recreado al momento puede traer los mensajes del anterior (A-279).
+ */
 export async function vaciaBroker(jsm) {
-  for await (const s of jsm.streams.list()) await jsm.streams.delete(s.config.name);
+  let habia = false;
+  for await (const s of jsm.streams.list()) habia = await jsm.streams.delete(s.config.name);
+  if (habia) await dormir(100);
 }
 
 // ─── Escribir estado a mano (10-state.md §3.2, sin SDK) ──────────────────────────────────────────

@@ -628,6 +628,9 @@ impl Caso {
         for n in todos {
             let _ = self.ops.js.delete_stream(&n).await;
         }
+        // El broker contesta al borrado antes de terminarlo: un stream recreado al momento puede traer los mensajes del
+        // anterior (A-279).
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     async fn paso(&self, step: &Value) -> Value {
