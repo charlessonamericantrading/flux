@@ -942,7 +942,7 @@ func (s *State) Watch(ctx context.Context, contract string, handler StateHandler
 func (s *State) consumeLoop(ctx context.Context, w *watchState, consumer jetstream.Consumer) {
 	for ctx.Err() == nil {
 		deleted := make(chan struct{}, 1)
-		cc, err := consumer.Consume(func(m jetstream.Msg) { s.dispatch(m, w) },
+		cc, err := consumer.Consume(func(m jetstream.Msg) { s.dispatch(ctx.Done(), m, w) },
 			jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
 				if errors.Is(err, jetstream.ErrConsumerDeleted) {
 					select {
@@ -1025,7 +1025,7 @@ func (s *State) reopen(ctx context.Context, w *watchState) jetstream.Consumer {
 
 // ─── despacho de una entrada ─────────────────────────────────────────────────
 
-func (s *State) dispatch(m jetstream.Msg, w *watchState) {
+func (s *State) dispatch(stopped <-chan struct{}, m jetstream.Msg, w *watchState) {
 	md, mdErr := m.Metadata()
 	pending := uint64(1)
 	if mdErr == nil {
@@ -1041,10 +1041,10 @@ func (s *State) dispatch(m jetstream.Msg, w *watchState) {
 			s.bus.logf(slog.LevelError, "fallo inesperado despachando el estado %s: %v. El mensaje no se confirma y será reentregado.", w.subjectLabel, r)
 		}
 	}()
-	s.process(m, md, mdErr, w)
+	s.process(stopped, m, md, mdErr, w)
 }
 
-func (s *State) process(m jetstream.Msg, md *jetstream.MsgMetadata, mdErr error, w *watchState) {
+func (s *State) process(stopped <-chan struct{}, m jetstream.Msg, md *jetstream.MsgMetadata, mdErr error, w *watchState) {
 	b := s.bus
 	attempt := 1
 	var revision uint64
@@ -1062,21 +1062,7 @@ func (s *State) process(m jetstream.Msg, md *jetstream.MsgMetadata, mdErr error,
 	}
 	inicio := time.Now()
 
-	// WIP mientras el handler vive: evita que la misma entrada se ejecute en concurrencia consigo misma.
-	stopWIP := make(chan struct{})
-	go func() {
-		t := time.NewTicker(DefaultAckWait / 2)
-		defer t.Stop()
-		for {
-			select {
-			case <-stopWIP:
-				return
-			case <-t.C:
-				_ = m.InProgress()
-			}
-		}
-	}()
-	defer close(stopWIP)
+	defer b.keepAlive(m)()
 
 	var parsed Event
 	d, err := s.decode(m.Data(), decodeCtx{contract: w.contract, tenant: tenant, key: key, revision: revision, subject: m.Subject()}, &parsed)
@@ -1142,17 +1128,23 @@ func (s *State) process(m jetstream.Msg, md *jetstream.MsgMetadata, mdErr error,
 		return
 	}
 	payload, bErr := Serialize(dlqEvent)
-	if bErr == nil {
-		dlqSubject, _ := StateDLQSubject(w.contract)
-		pctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		gctx, done := b.guard(pctx, dlqSubject)
-		_, bErr = b.js.Publish(gctx, dlqSubject, payload, jetstream.WithMsgID("dlq-"+dlqEvent.ID+"-"+w.durable))
-		done()
-		cancel()
-	}
 	if bErr != nil {
-		// NO se hace term(): terminar aquí borraría la entrada sin haberla guardado en ningún sitio.
-		b.logf(slog.LevelError, "no se pudo publicar en la DLQ de estado para %s (clave %s): %v. El mensaje NO se termina; se reentregará.", w.subjectLabel, key, bErr)
+		b.logf(slog.LevelError, "no se pudo serializar el evento de DLQ de estado de %s (clave %s): %v. El mensaje NO se termina.", w.subjectLabel, key, bErr)
+		return
+	}
+	// El `id` de una entrada ilegible es nuevo en cada intento: su identidad es la revisión.
+	msgID := fmt.Sprintf("dlq-%s-%s-%d", dlqEvent.ID, w.durable, revision)
+	if parsed.ID == "" {
+		msgID = fmt.Sprintf("poison-%s-%s-%d", w.stream, w.durable, revision)
+	}
+	dlqSubject, _ := StateDLQSubject(w.contract)
+	// NO se hace term() sin guardarlo: terminar aquí borraría la entrada sin haberla dejado en ningún sitio.
+	if !b.storeInDLQ(stopped, fmt.Sprintf("de estado para %s (clave %s)", w.subjectLabel, key), attempt, func(ctx context.Context) error {
+		gctx, done := b.guard(ctx, dlqSubject)
+		defer done()
+		_, err := b.js.Publish(gctx, dlqSubject, payload, jetstream.WithMsgID(msgID))
+		return denied(gctx, err)
+	}) {
 		return
 	}
 

@@ -339,3 +339,139 @@ func TestB_ElEstadoNoCaduca(t *testing.T) {
 		t.Errorf("Nats-TTL = %q en estado", got)
 	}
 }
+
+// ─── C. La DLQ no pierde nada ────────────────────────────────────────────────
+
+func info(t *testing.T, js jetstream.JetStream, stream, durable string) *jetstream.ConsumerInfo {
+	t.Helper()
+	c, err := js.Consumer(context.Background(), stream, durable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.CachedInfo()
+}
+
+func guardado(t *testing.T, js jetstream.JetStream, stream string, seq uint64) Event {
+	t.Helper()
+	s, err := js.Stream(context.Background(), stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.GetMsg(context.Background(), seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := ParseEvent(m.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+const durablePedidos = "facturacion-api__pedidos_pedido_v1_creado__acme"
+
+func TestC_EnLaUltimaEntregaSeInsisteHastaGuardarlo(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	bus, log := conecta(t, b.URL, "facturacion-api", nil)
+	bus.tune = tuning{maxDeliver: 1, dlqBudget: 300 * time.Millisecond}
+	var dlq atomic.Int32
+	bus.opts.OnDLQ = func(DLQEventInfo) { dlq.Add(1) }
+	suscribe(t, bus, rechaza)
+	if err := js.DeleteStream(context.Background(), "DLQ_PEDIDOS"); err != nil {
+		t.Fatal(err)
+	}
+	publica(t, bus, 1)
+	esperaHasta(t, 10*time.Second, "el aviso", func() bool { return log.Contains("Es la ÚLTIMA entrega") })
+	time.Sleep(time.Second)
+	if log.Contains("se reentregará") || info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending != 1 {
+		t.Fatalf("se soltó el mensaje sin guardarlo:\n%s", log.text())
+	}
+	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "DLQ_PEDIDOS", Subjects: []string{"dlq.pedidos.>"}}); err != nil {
+		t.Fatal(err)
+	}
+	esperaHasta(t, 15*time.Second, "guardado y confirmado", func() bool {
+		return dlq.Load() == 1 && mensajes(t, js, "DLQ_PEDIDOS") == 1 && info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending == 0
+	})
+}
+
+func TestC_SiQuedanEntregasSeSueltaYAlPararSeDiceLaVerdad(t *testing.T) {
+	for _, ultima := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ultima=%v", ultima), func(t *testing.T) {
+			b := jsBroker(t)
+			_, js := opsJS(t, b.URL)
+			bus, log := conecta(t, b.URL, "facturacion-api", nil)
+			bus.tune = tuning{dlqBudget: 300 * time.Millisecond}
+			if ultima {
+				bus.tune.maxDeliver = 1
+			}
+			sub := suscribe(t, bus, rechaza)
+			if err := js.DeleteStream(context.Background(), "DLQ_PEDIDOS"); err != nil {
+				t.Fatal(err)
+			}
+			publica(t, bus, 1)
+			if ultima {
+				esperaHasta(t, 10*time.Second, "insiste", func() bool { return log.Contains("se sigue intentando") })
+				sub.Unsubscribe()
+				esperaHasta(t, 10*time.Second, "se rinde al parar", func() bool { return log.Contains("flux dlq rescue") })
+			} else {
+				esperaHasta(t, 10*time.Second, "se rinde", func() bool { return log.Contains("se reentregará") })
+			}
+			if n := info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending; n != 1 {
+				t.Fatalf("num_ack_pending = %d: sin DLQ no hay term()", n)
+			}
+		})
+	}
+}
+
+func TestC_UnReplayQueVuelveAFallarDejaSuSegundaEntrada(t *testing.T) {
+	b := jsBroker(t)
+	nc, js := opsJS(t, b.URL)
+	bus, _ := conecta(t, b.URL, "facturacion-api", nil)
+	suscribe(t, bus, rechaza)
+	publica(t, bus, 1)
+	esperaHasta(t, 10*time.Second, "la primera", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == 1 })
+	s, _ := js.Stream(context.Background(), "EVT_PEDIDOS")
+	orig, err := s.GetMsg(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Publish(subjPedido, orig.Data); err != nil { // el replay: mismo `id`, otra secuencia
+		t.Fatal(err)
+	}
+	esperaHasta(t, 10*time.Second, "la segunda", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == 2 })
+}
+
+func TestC_ElTamanoMaximoYLoQueNoCabeEnLaDLQ(t *testing.T) {
+	b := jsBroker(t)
+	nc, js := opsJS(t, b.URL)
+	bus, _ := conecta(t, b.URL, "facturacion-api", nil)
+	_, err := bus.Publish(context.Background(), subjPedido, map[string]any{"blob": strings.Repeat("x", MaxEventBytes)})
+	var ee *EnvelopeError
+	if !errors.As(err, &ee) {
+		t.Fatalf("err = %v, se esperaba el rechazo por tamaño", err)
+	}
+	// Uno ajeno de casi 1 MiB: con las extensiones dlq* ya no cabe.
+	chico, err := bus.Publish(context.Background(), subjPedido, map[string]any{"blob": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	suscribe(t, bus, rechaza)
+	esperaHasta(t, 10*time.Second, "el primero", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == 1 })
+	base, _ := Serialize(chico)
+	grande := chico
+	grande.ID = "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e10"
+	grande.Data = []byte(`{"blob":"` + strings.Repeat("x", MaxMessageBytes-len(base)-100) + `"}`)
+	bytes, err := Serialize(grande)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Publish(subjPedido, bytes); err != nil {
+		t.Fatal(err)
+	}
+	esperaHasta(t, 15*time.Second, "la referencia en la DLQ", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == 2 })
+	want := fmt.Sprintf(`{"omitido":"data","stream":"EVT_PEDIDOS","seq":2,"bytes":%d}`, len(grande.Data))
+	if got := string(guardado(t, js, "DLQ_PEDIDOS", 2).Data); got != want {
+		t.Errorf("data = %s, se esperaba %s", got, want)
+	}
+}

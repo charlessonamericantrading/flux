@@ -40,6 +40,8 @@ const (
 	// MaxMessageBytes es el techo del mensaje serializado. Por encima, claim-check:
 	// se publica {uri, sha256, bytes}, no el contenido — 01-envelope.md §6.
 	MaxMessageBytes = 1_048_576
+	// MaxEventBytes es lo más que Publish acepta: 1 MiB menos 8 KiB.
+	MaxEventBytes = MaxMessageBytes - 8_192
 )
 
 // Configuración canónica de consumidor — 03-delivery.md §2.

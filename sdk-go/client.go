@@ -11,8 +11,6 @@ package flux
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -272,6 +270,8 @@ type Subscription struct {
 	Durable string
 
 	consume jetstream.ConsumeContext
+	// stopped se cierra al parar: quien insiste con la DLQ deja de hacerlo.
+	stopped chan struct{}
 	// stopPoll para el sondeo de num_pending. Nil si el sondeo está desactivado.
 	stopPoll chan struct{}
 	bus      *Bus
@@ -282,6 +282,7 @@ type Subscription struct {
 // reentregarán: eso es correcto, y es exactamente el caso que cubre la idempotencia.
 func (s *Subscription) Unsubscribe() {
 	s.once.Do(func() {
+		close(s.stopped)
 		s.consume.Stop()
 		if s.stopPoll != nil {
 			// Dentro del once: cerrar dos veces un canal es un pánico, y Close() llama a
@@ -351,6 +352,9 @@ type Bus struct {
 
 	state *State
 	rpc   *rpcClient
+
+	// tune acorta plazos en las pruebas; a cero rigen los del protocolo.
+	tune tuning
 
 	mu            sync.Mutex
 	subscriptions map[*Subscription]struct{}
@@ -686,6 +690,13 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 	if err != nil {
 		return Event{}, err
 	}
+	// El sitio de las extensiones dlq*: uno de 1 MiB exacto se publicaba y, si moría, no cabía en la DLQ.
+	if len(payload) > MaxEventBytes {
+		return Event{}, &EnvelopeError{Message: fmt.Sprintf(
+			"evento de %d bytes supera el límite de %d (1 MiB menos el sitio de las extensiones dlq*). Aplica claim-check: "+
+				"sube el contenido a almacenamiento de objetos y publica {uri, sha256, bytes} en su lugar (01-envelope.md §6).",
+			len(payload), MaxEventBytes)}
+	}
 
 	// WithMsgID pone la cabecera Nats-Msg-Id. Deduplica reintentos de PUBLICACIÓN
 	// dentro de duplicate_window: un publish que no recibe el ACK del broker por un
@@ -828,10 +839,10 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 		return nil, delTenant(err, note)
 	}
 
-	sub := &Subscription{Subject: subject, Durable: durable, bus: b}
+	sub := &Subscription{Subject: subject, Durable: durable, bus: b, stopped: make(chan struct{})}
 
 	consumeCtx, err := consumer.Consume(func(msg jetstream.Msg) {
-		b.dispatch(msg, subject, durable, handler, cfg)
+		b.dispatch(sub.stopped, msg, subject, durable, handler, cfg)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("flux: no se pudo iniciar el consumo de %q: %w", durable, err)
@@ -998,9 +1009,11 @@ func pollPending(
 
 // ─── despacho ────────────────────────────────────────────────────────────────
 
-func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handler, cfg subscribeConfig) {
+func (b *Bus) dispatch(stopped <-chan struct{}, msg jetstream.Msg, subject, durable string, handler Handler, cfg subscribeConfig) {
 	attempt := 1
+	var seq uint64
 	if md, err := msg.Metadata(); err == nil {
+		seq = md.Sequence.Stream
 		if md.NumDelivered > 0 {
 			attempt = int(md.NumDelivered)
 		}
@@ -1015,8 +1028,10 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 	// POISON se detecta ANTES del handler: el mensaje no es interpretable, así que el
 	// handler nunca llega a verlo — 04-errors.md §1.3.
 	event, err := ParseEvent(msg.Data())
+	stopWIP := b.keepAlive(msg)
+	defer stopWIP()
 	if err != nil {
-		b.handlePoison(subject, durable, msg, err)
+		b.handlePoison(stopped, subject, durable, msg, seq, attempt, err)
 		return
 	}
 
@@ -1026,25 +1041,6 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 		_ = msg.Ack()
 		return
 	}
-
-	// WIP mientras el handler vive: resetea el temporizador de reentrega en el
-	// servidor y evita que el mismo evento se ejecute en concurrencia consigo mismo.
-	// Cada ack_wait/2 para que un ciclo perdido no agote el plazo — 03-delivery.md §2.1.
-	stopWIP := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(DefaultAckWait / 2)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopWIP:
-				return
-			case <-ticker.C:
-				// Un error aquí significa que el mensaje ya está resuelto.
-				_ = msg.InProgress()
-			}
-		}
-	}()
-	defer close(stopWIP)
 
 	// El contexto del evento entrante se inyecta aquí. En Node esto lo hace
 	// AsyncLocalStorage de forma implícita; en Go viaja en el ctx y la aplicación
@@ -1123,11 +1119,11 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 		reason = DLQReasonRetryable // agotó los reintentos
 	}
 
-	if err := b.sendToDLQ(subject, event, durable, attempt, reason, c.Code+": "+handlerErr.Error()); err != nil {
-		// No se puede hacer más: si el term() se emitiera igualmente, el evento se
-		// perdería sin rastro. Se deja sin resolver para que JetStream lo reentregue.
-		b.logf(slog.LevelError, "no se pudo enrutar a la DLQ %s: %v — el mensaje se reentregará",
-			DLQSubject(subject), err)
+	// Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún sitio — 04-errors.md §3.1.
+	info := DLQInfo{Reason: reason, Attempts: attempt, Consumer: durable, Error: c.Code + ": " + handlerErr.Error()}
+	if !b.storeInDLQ(stopped, fmt.Sprintf("para %s (evento %s)", subject, event.ID), attempt, func(ctx context.Context) error {
+		return b.sendToDLQ(ctx, subject, event, seq, info)
+	}) {
 		return
 	}
 
@@ -1181,6 +1177,26 @@ func outcomeFor(reason DLQReason, code string) ConsumeOutcome {
 	}
 }
 
+// keepAlive envía WIP cada ack_wait/2 mientras no se llame a la función que devuelve: resetea el temporizador de
+// reentrega del servidor, y evita que el mismo evento se ejecute en concurrencia consigo mismo — 03-delivery.md §2.1.
+func (b *Bus) keepAlive(msg jetstream.Msg) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(DefaultAckWait / 2)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				// Un error aquí significa que el mensaje ya está resuelto.
+				_ = msg.InProgress()
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
 // firmaODe: en `warn`, `invalid_signature` ocupa el sitio del resultado.
 func firmaODe(aviso bool, outcome ConsumeOutcome) ConsumeOutcome {
 	if aviso {
@@ -1205,7 +1221,7 @@ func (b *Bus) invoke(ctx context.Context, handler Handler, event Event, d Delive
 	return handler(ctx, event, d)
 }
 
-func (b *Bus) handlePoison(subject, durable string, msg jetstream.Msg, err error) {
+func (b *Bus) handlePoison(stopped <-chan struct{}, subject, durable string, msg jetstream.Msg, seq uint64, attempt int, err error) {
 	if b.opts.OnPoison != nil {
 		b.opts.OnPoison(PoisonInfo{Subject: subject, Err: err, Raw: msg.Data()})
 	}
@@ -1214,112 +1230,15 @@ func (b *Bus) handlePoison(subject, durable string, msg jetstream.Msg, err error
 	if errors.As(err, &pe) && pe.Code != "" {
 		code = pe.Code
 	}
-	b.metrics.EventConsumed(subject, durable, ConsumePoison)
-	b.metrics.EventDLQ(subject, durable, DLQReasonPoison, code)
 	b.logf(slog.LevelError, "POISON en %s: %v", subject, err)
-	if dlqErr := b.sendRawToDLQ(subject, msg.Data(), durable, err.Error()); dlqErr != nil {
-		b.logf(slog.LevelError, "no se pudo enrutar el POISON a la DLQ: %v", dlqErr)
+	if !b.storeInDLQ(stopped, fmt.Sprintf("el POISON de %s (secuencia %d)", subject, seq), attempt, func(ctx context.Context) error {
+		return b.sendRawToDLQ(ctx, subject, msg.Data(), seq, attempt, durable, err.Error())
+	}) {
 		return // sin term(): mejor reentregar que perder el cuerpo sin rastro
 	}
+	b.metrics.EventConsumed(subject, durable, ConsumePoison)
+	b.metrics.EventDLQ(subject, durable, DLQReasonPoison, code)
 	_ = msg.Term()
-}
-
-// sendToDLQ publica el CloudEvent original íntegro más las extensiones dlq*.
-func (b *Bus) sendToDLQ(subject string, event Event, consumer string, attempts int, reason DLQReason, errText string) error {
-	dlqEvent := ToDLQEvent(event, DLQInfo{
-		Reason: reason, Attempts: attempts, Consumer: consumer, Error: errText,
-	})
-	payload, err := Serialize(dlqEvent)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	// El msgID incluye el consumidor: dos consumidores distintos del mismo evento
-	// producen dos entradas de DLQ, y son dos hechos distintos.
-	return b.publishDLQ(ctx, subject, payload, event.DataClassification, "dlq-"+event.ID+"-"+consumer)
-}
-
-// sendRawToDLQ guarda un mensaje ininterpretable.
-//
-// Un POISON no tiene CloudEvent que preservar, así que se envuelve el cuerpo crudo en
-// un envelope sintético del dominio `system`. Es la única excepción a la regla de "el
-// mensaje de DLQ es el original íntegro": no había original que preservar.
-func (b *Bus) sendRawToDLQ(subject string, raw []byte, consumer, errText string) error {
-	id, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-	eventID := id.String()
-	now := FormatTime(time.Now())
-
-	// El base64 se recorta para que el envelope quepa en 1 MiB con margen para el
-	// resto de atributos.
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	if len(encoded) > 700_000 {
-		encoded = encoded[:700_000]
-	}
-	data, err := marshalNoHTMLEscape(map[string]any{
-		"originalSubject": subject,
-		"rawBase64":       encoded,
-		"rawBytes":        len(raw),
-	})
-	if err != nil {
-		return err
-	}
-
-	envelope := Event{
-		SpecVersion:     SpecVersion,
-		ID:              eventID,
-		Source:          b.source,
-		Type:            "com.flux.system.poison.capturado.v1",
-		Time:            now,
-		DataContentType: DataContentType,
-		DataSchema:      "https://schemas.internal/system/poison/capturado/1.0.0.json",
-		CorrelationID:   eventID,
-		TenantID:        "system",
-		ProducerVersion: b.opts.Version,
-		// Lleva el cuerpo entero: hereda lo que diga de sí mismo, y si no se lee puede ser cualquier cosa, también PII.
-		DataClassification: declaredClassification(raw),
-		DLQReason:          DLQReasonPoison,
-		DLQAttempts:        1,
-		DLQConsumer:        consumer,
-		DLQError:           truncateUTF8Bytes(errText, 1024),
-		DLQTime:            now,
-		Data:               data,
-	}
-	payload, err := Serialize(envelope)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return b.publishDLQ(ctx, subject, payload, envelope.DataClassification, "poison-"+eventID)
-}
-
-// publishDLQ: la copia de la DLQ caduca como el evento. 90 días de un dato que se prometió borrar a los 7 es la
-// misma fuga.
-func (b *Bus) publishDLQ(ctx context.Context, subject string, payload []byte, class DataClassification, msgID string) error {
-	_, err := b.js.PublishMsg(ctx, eventMsg(DLQSubject(subject), payload, class), jetstream.WithMsgID(msgID))
-	if err != nil {
-		if p, perr := ParseSubject(subject); perr == nil {
-			if np := b.ttlNotProvisioned(err, DLQStreamName(p.Domain), class); np != nil {
-				return np
-			}
-		}
-	}
-	return err
-}
-
-// declaredClassification es la clasificación que declara un cuerpo ilegible como evento, o `confidential`.
-func declaredClassification(raw []byte) DataClassification {
-	var body struct {
-		C DataClassification `json:"dataclassification"`
-	}
-	if json.Unmarshal(raw, &body) == nil && body.C.IsValid() {
-		return body.C
-	}
-	return ClassificationConfidential
 }
 
 // ─── provisión de streams ────────────────────────────────────────────────────
