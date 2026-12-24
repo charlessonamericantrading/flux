@@ -423,7 +423,9 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	if metrics == nil {
 		metrics = NoMetrics{}
 	}
-	labels := newTenantLabels(metrics)
+	user := &userCode{logger: opts.Logger}
+	opts = user.isolate(opts)
+	labels := newTenantLabels(metrics, user)
 	metrics = labels
 	denials := newDenialHub(opts.Service, opts.Logger)
 

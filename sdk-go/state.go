@@ -205,7 +205,7 @@ func (b *Bus) State() *State { return b.state }
 
 func (s *State) metrics() StateMetricsSink {
 	if m, ok := bareSink(s.bus.metrics).(StateMetricsSink); ok {
-		return m
+		return isolatedState{m, s.bus.labels.user}
 	}
 	return nil
 }

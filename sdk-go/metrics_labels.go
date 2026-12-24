@@ -9,14 +9,15 @@ import "sync"
 // si no, cada uno pisaría el gauge de los demás.
 type tenantLabels struct {
 	MetricsSink
+	user *userCode
 
 	mu      sync.Mutex
 	labels  map[string]string
 	pending map[string]map[string]int // etiqueta → durable → pendientes
 }
 
-func newTenantLabels(sink MetricsSink) *tenantLabels {
-	return &tenantLabels{MetricsSink: sink, labels: map[string]string{}, pending: map[string]map[string]int{}}
+func newTenantLabels(sink MetricsSink, user *userCode) *tenantLabels {
+	return &tenantLabels{MetricsSink: sink, user: user, labels: map[string]string{}, pending: map[string]map[string]int{}}
 }
 
 func (t *tenantLabels) set(durable, label string) {
@@ -54,20 +55,28 @@ func (t *tenantLabels) forget(durable string) {
 	delete(t.pending[t.labelLocked(durable)], durable)
 }
 
+func (t *tenantLabels) EventPublished(subject string, outcome PublishOutcome) {
+	t.user.run("EventPublished", func() { t.MetricsSink.EventPublished(subject, outcome) })
+}
+
+func (t *tenantLabels) ConnectionState(state ConnState) {
+	t.user.run("ConnectionState", func() { t.MetricsSink.ConnectionState(state) })
+}
+
 func (t *tenantLabels) EventConsumed(subject, durable string, outcome ConsumeOutcome) {
-	t.MetricsSink.EventConsumed(subject, t.label(durable), outcome)
+	t.user.run("EventConsumed", func() { t.MetricsSink.EventConsumed(subject, t.label(durable), outcome) })
 }
 
 func (t *tenantLabels) HandlerDuration(subject, durable string, seconds float64) {
-	t.MetricsSink.HandlerDuration(subject, t.label(durable), seconds)
+	t.user.run("HandlerDuration", func() { t.MetricsSink.HandlerDuration(subject, t.label(durable), seconds) })
 }
 
 func (t *tenantLabels) EventDLQ(subject, durable string, reason DLQReason, code string) {
-	t.MetricsSink.EventDLQ(subject, t.label(durable), reason, code)
+	t.user.run("EventDLQ", func() { t.MetricsSink.EventDLQ(subject, t.label(durable), reason, code) })
 }
 
 func (t *tenantLabels) EventRetried(subject, durable string, attempt int) {
-	t.MetricsSink.EventRetried(subject, t.label(durable), attempt)
+	t.user.run("EventRetried", func() { t.MetricsSink.EventRetried(subject, t.label(durable), attempt) })
 }
 
 func (t *tenantLabels) ConsumerPending(subject, durable string, pending int) {
@@ -82,5 +91,5 @@ func (t *tenantLabels) ConsumerPending(subject, durable string, pending int) {
 		total += n
 	}
 	t.mu.Unlock()
-	t.MetricsSink.ConsumerPending(subject, label, total)
+	t.user.run("ConsumerPending", func() { t.MetricsSink.ConsumerPending(subject, label, total) })
 }

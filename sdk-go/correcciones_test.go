@@ -4,9 +4,12 @@ package flux
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -421,6 +424,69 @@ func TestC_SiQuedanEntregasSeSueltaYAlPararSeDiceLaVerdad(t *testing.T) {
 				t.Fatalf("num_ack_pending = %d: sin DLQ no hay term()", n)
 			}
 		})
+	}
+}
+
+// rotas entra en pánico en todos los métodos, también en los opcionales de `state`.
+type rotas struct{ MetricsSink }
+
+func (rotas) StateWrite(string, string) { panic("métricas rotas") }
+
+func TestC_ElCodigoDelUsuarioQueFallaNoDecideQuePasaConElEvento(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	streamDeEstado(t, js)
+	bus, log := conecta(t, b.URL, "facturacion-api", func(o *ConnectOptions) {
+		o.Metrics = rotas{} // la interfaz embebida es nil: cualquier métrica entra en pánico
+		o.OnPoison = func(PoisonInfo) { panic("aviso roto") }
+		o.OnDLQ = func(DLQEventInfo) { panic("aviso roto") }
+		o.Classifier.UnknownErrorPolicy = UnknownPermanent
+		o.Classifier.Rules = []Rule{func(err error) (Classification, bool) { panic("regla rota") }}
+	})
+	dueno, _ := conecta(t, b.URL, "crm-api", func(o *ConnectOptions) { o.Metrics = rotas{} })
+	pon(t, dueno, "cli-1")
+	var mu sync.Mutex
+	veces := map[string]int{}
+	suscribe(t, bus, func(_ context.Context, e Event, _ Delivery) error {
+		var d struct{ Caso string }
+		if err := json.Unmarshal(e.Data, &d); err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		veces[d.Caso]++
+		switch {
+		case d.Caso == "permanente":
+			return NewPermanentError("no")
+		case d.Caso == "desconocido":
+			return errors.New("sin código")
+		case d.Caso == "reintento" && veces[d.Caso] == 1:
+			return NewRetryableError("ocupado", WithRetryAfter(500*time.Millisecond))
+		}
+		return nil
+	})
+	observa(t, bus, func(context.Context, StateEntry, StateDelivery) error { return NewPermanentError("no") })
+	for _, caso := range []string{"bien", "permanente", "desconocido", "reintento"} {
+		if _, err := bus.Publish(context.Background(), subjPedido, map[string]any{"caso": caso}); err != nil {
+			t.Fatalf("una métrica rota no hace fallar a Publish: %v", err)
+		}
+	}
+	if _, err := js.Publish(context.Background(), subjPedido, []byte("esto no es un evento")); err != nil {
+		t.Fatal(err)
+	}
+	esperaHasta(t, 10*time.Second, "los tres en la DLQ, el de estado y el reintento", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return mensajes(t, js, "DLQ_PEDIDOS") == 3 && mensajes(t, js, "DLQ_CLIENTES") == 1 && veces["reintento"] == 2
+	})
+	esperaHasta(t, 5*time.Second, "nada sin confirmar", func() bool { return info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending == 0 })
+	mu.Lock()
+	defer mu.Unlock()
+	if want := map[string]int{"bien": 1, "permanente": 1, "desconocido": 1, "reintento": 2}; !reflect.DeepEqual(veces, want) {
+		t.Fatalf("ejecuciones = %v", veces)
+	}
+	if !log.Contains("OnPoison entró en pánico") {
+		t.Fatalf("no se dice en el log:\n%s", log.text())
 	}
 }
 

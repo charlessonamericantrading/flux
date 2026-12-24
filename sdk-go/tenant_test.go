@@ -150,7 +150,7 @@ func TestDurablePorTenant(t *testing.T) {
 
 func TestLaEtiquetaNoLlevaElTenantYLosPendientesSeSuman(t *testing.T) {
 	sink := NewInMemoryMetrics()
-	l := newTenantLabels(sink)
+	l := newTenantLabels(sink, &userCode{})
 	l.set("svc__s__acme", "svc__s")
 	l.set("svc__s__globex", "svc__s")
 	l.ConsumerPending("s", "svc__s__acme", 3)

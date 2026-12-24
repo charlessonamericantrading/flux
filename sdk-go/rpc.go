@@ -152,7 +152,7 @@ type RPCMetricsSink interface {
 
 func (c *rpcClient) metrics() RPCMetricsSink {
 	if m, ok := bareSink(c.bus.metrics).(RPCMetricsSink); ok {
-		return m
+		return isolatedRPC{m, c.bus.labels.user}
 	}
 	return nil
 }
