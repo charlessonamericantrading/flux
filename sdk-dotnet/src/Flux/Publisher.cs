@@ -120,12 +120,15 @@ internal static class Publisher
             "PUBLISH_UNKNOWN",
             innerException: causa);
 
+    // Con `discard: new` llega con 503, pero no es «ahora no puedo»: no se ha guardado (A-295).
+    private const int StreamLleno = 10077;
+
     // Si no es un «no» del broker, no se sabe. «Nadie contesta» en el primer intento es que ningún stream captura el subject; en
     // los siguientes puede ser el broker todavía arrancando.
     private static bool Perdido(Exception e, int intento) => e switch
     {
         NatsNoRespondersException => intento > 0,
-        NatsJSApiException api => api.Error.Code == 503,
+        NatsJSApiException api => api.Error.Code == 503 && api.Error.ErrCode != StreamLleno,
         NatsPayloadTooLargeException => false,
         NatsException or OperationCanceledException or TimeoutException or JsonException => true,
         _ => false,

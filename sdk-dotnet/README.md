@@ -118,7 +118,8 @@ await using var suscripcion = await bus.SubscribeAsync(
 - Si implementas `IEventValidator` a mano, `CheckRead` valida como `Check` mientras no lo redefinas.
 
 **Lo que no hace o no está probado:** con latencia de red real solo está probada la parada con 400 ms de retardo en un intermediario; no hay pruebas con un cluster. Un broker que tarde más de 2 s
-en contestar a una petición de pull hace que se vuelva a pedir antes de tiempo.
+en contestar a una petición de pull hace que se vuelva a pedir antes de tiempo. Un consumidor sin nada que recibir
+renueva su petición cada segundo (A-311): un mensaje corto por consumidor y segundo.
 
 ## Errores
 
@@ -1066,30 +1067,10 @@ cuando el evento muere en modo `Require`**, que es justo el escenario en el que 
 migración que pilotar (ver §N). Un log es para leer; una migración se pilota con una
 métrica.
 
-### N. 🔴 Node es el único SDK que NO emite `outcome="invalid_signature"`
+### N. ✅ RESUELTO — un fallo de firma se cuenta igual en los siete SDKs
 
-§2.1 lista `invalid_signature` entre los valores de `outcome`, y hay dos lecturas de cómo
-contabilizar un fallo de firma en modo `Require`:
-
-| SDK | `outcome` de un fallo de firma |
-|---|---|
-| Go, Rust, PHP, Java, **.NET** | `invalid_signature` (con `dlqreason` = `poison`) |
-| **Node** (la referencia) | `poison` |
-
-Este SDK sigue a la mayoría (`MetricLabels.ConsumeOutcomeFor`): la firma inválida se separa
-del POISON común porque son dos incidentes distintos —basura frente a suplantación— con dos
-respuestas distintas. Un pico de firmas rotas apunta a un productor con la clave equivocada
-o a alguien reinyectando eventos; un pico de JSON corrupto, a un productor roto.
-Confundirlos hace que la alerta no diga qué hacer. El `dlqreason` del evento **no** cambia,
-porque ése sí es el enum cerrado de [04-errors.md §1](../specification/04-errors.md).
-
-Pero mientras Node emita `poison`, `rate(flux_events_consumed_total{outcome="poison"})` mide
-cosas distintas según el lenguaje del servicio — que es exactamente lo que
-08-observability.md existe para evitar.
-
-**Sugerencia:** que §2.1 diga explícitamente **cuándo** se emite `invalid_signature`, en vez
-de limitarse a listarlo entre los valores posibles. Con eso, corregir `sdk-node` es una
-línea; sin eso, cada SDK seguirá eligiendo, que es como se llegó aquí.
+`outcome="invalid_signature"`, con `dlqreason` = `poison`: basura y suplantación son dos incidentes distintos. Node, que emitía
+`poison`, ya lo cumple, y [08-observability.md §2.1](../specification/08-observability.md) dice cuándo.
 
 ### O. La firma es la única parte del protocolo con **una sola** implementación correcta
 

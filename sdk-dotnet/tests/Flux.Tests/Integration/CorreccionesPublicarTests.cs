@@ -140,6 +140,21 @@ public partial class CorreccionesTests
         Assert.DoesNotContain(log.Lines, l => l.Contains("sin acuse", StringComparison.Ordinal));
     }
 
+    [BrokerFact]
+    public async Task E_UnStreamLlenoSeDiceEnElActo()
+    {
+        await using var broker = await BrokerAsync();
+        await using var ops = Abrir(broker);
+        await ops.Js.CreateStreamAsync(
+            new StreamConfig(Stream, ["pedidos.>"]) { MaxMsgs = 1, Discard = StreamConfigDiscard.New, AllowMsgTTL = true });
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        await bus.PublishAsync(Subject, Pedido(0));
+        var t = Stopwatch.StartNew();
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => bus.PublishAsync(Subject, Pedido(1)));
+        Assert.IsNotType<RetryableException>(e);
+        Assert.InRange(t.ElapsedMilliseconds, 0, 3000);
+    }
+
     // ─── F: el estado de la conexión ─────────────────────────────────────────
 
     [BrokerFact]
