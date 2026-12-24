@@ -42,6 +42,7 @@ from nats.js.errors import NotFoundError
 from .classify import ClassifierOptions, create_classifier
 from .context import active_traceparent, context_from_event, current_context, use_context
 from .envelope import (
+    VALID_CLASSIFICATIONS,
     DataClassification,
     DlqReason,
     FluxEvent,
@@ -51,11 +52,12 @@ from .envelope import (
     serialize,
     to_dlq_event,
 )
-from .errors import Classification, ErrorClass, PoisonError
+from .errors import Classification, ErrorClass, NotProvisionedError, PoisonError
 from .metrics import NO_METRICS, ConnectionState, ConsumeOutcome, MetricsSink
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
+    RETENTION_SECONDS,
     STREAM_DEFAULTS,
     dlq_stream_name,
     dlq_subject,
@@ -117,7 +119,7 @@ _SIGNING_CODES: Final[frozenset[str]] = frozenset(
 #: cerrado de 04-errors.md §1), pero el `outcome` de la métrica distingue "este consumidor
 #: rechaza el evento" de "el productor está publicando payloads que violan su contrato".
 #: Son dos incidentes con dos dueños distintos.
-_SCHEMA_CODES: Final[frozenset[str]] = frozenset({"SCHEMA_INVALID", "SCHEMA_NOT_FOUND"})
+_SCHEMA_CODES: Final[frozenset[str]] = frozenset({"INVALID_SCHEMA", "SCHEMA_NOT_FOUND"})
 
 
 # ─── Opciones ────────────────────────────────────────────────────────────────
@@ -278,6 +280,36 @@ def _same_duration(requested_s: float, effective: Any) -> bool:
     )
 
 
+def _ttl_headers(classification: str) -> dict[str, str]:
+    """`Nats-TTL` según la clasificación — 06-security.md §5."""
+    segundos = RETENTION_SECONDS.get(classification)
+    return {} if segundos is None else {"Nats-TTL": str(segundos)}
+
+
+def _declared_classification(raw: bytes) -> str | None:
+    """La clasificación que un cuerpo que no se puede tratar como evento dice de sí mismo."""
+    try:
+        valor = json.loads(raw)["dataclassification"]
+    except Exception:
+        return None
+    return valor if isinstance(valor, str) and valor in VALID_CLASSIFICATIONS else None
+
+
+def _ttl_disabled(e: BaseException) -> bool:
+    """10166: el stream no tiene `allow_msg_ttl` y el broker rechaza el mensaje (A-260)."""
+    return getattr(e, "err_code", None) == 10166
+
+
+def _ttl_not_provisioned(stream: str, classification: str) -> NotProvisionedError:
+    horas = RETENTION_SECONDS[classification] // 3600
+    return NotProvisionedError(
+        f'el stream "{stream}" no admite caducidad por mensaje (`allow_msg_ttl`), y un evento '
+        f"`{classification}` debe borrarse a las {horas} h (06-security.md §5). No se ha "
+        f"publicado. Actualízalo con `flux provision <services.json>`, con credenciales de "
+        f"operación; no toca los mensajes que ya tiene."
+    )
+
+
 # ─── Cliente ─────────────────────────────────────────────────────────────────
 
 
@@ -384,10 +416,16 @@ class FluxBus:
         # duplicate_window. NO deduplica reentregas de consumo — 03-delivery.md §3.
         try:
             await self._js.publish(
-                subject, serialize(publicado), headers={"Nats-Msg-Id": publicado.id}
+                subject,
+                serialize(publicado),
+                headers={"Nats-Msg-Id": publicado.id, **_ttl_headers(publicado.dataclassification)},
             )
-        except Exception:
+        except Exception as e:
             self._metrics.event_published(subject, "error")
+            if _ttl_disabled(e):
+                raise _ttl_not_provisioned(
+                    stream_name(parsed.domain), publicado.dataclassification
+                ) from e
             raise
         self._metrics.event_published(subject, "ok")
         return publicado
@@ -881,13 +919,30 @@ class FluxBus:
         dlq_event = to_dlq_event(
             event, reason=reason, attempts=attempts, consumer=consumer, error=error
         )
-        await self._js.publish(
-            dlq_subject(subject),
+        await self._publish_dlq(
+            subject,
             serialize(dlq_event),
             # El id lleva el consumidor: dos consumidores distintos del mismo evento
             # tienen derecho a un registro cada uno en la DLQ.
-            headers={"Nats-Msg-Id": f"dlq-{event.id}-{consumer}"},
+            f"dlq-{event.id}-{consumer}",
+            event.dataclassification,
         )
+
+    async def _publish_dlq(
+        self, subject: str, payload: bytes, msg_id: str, classification: str
+    ) -> None:
+        """La copia caduca como el evento: 90 días de un dato que se prometió borrar a los 7 es la misma fuga."""
+        try:
+            await self._js.publish(
+                dlq_subject(subject),
+                payload,
+                headers={"Nats-Msg-Id": msg_id, **_ttl_headers(classification)},
+            )
+        except Exception as e:
+            if _ttl_disabled(e):
+                domain = parse_subject(subject).domain
+                raise _ttl_not_provisioned(dlq_stream_name(domain), classification) from e
+            raise
 
     async def _safely_send_raw_to_dlq(
         self, subject: str, raw: bytes, consumer: str, error: str
@@ -911,6 +966,9 @@ class FluxBus:
     ) -> None:
         """Un POISON no tiene CloudEvent que preservar; se guarda el cuerpo crudo."""
         envelope_id = uuid7()
+        # Lleva el cuerpo entero, así que hereda lo que diga de sí mismo; si no lo dice,
+        # puede ser cualquier cosa, también PII — 06-security.md §5.
+        classification = _declared_classification(raw) or "confidential"
         envelope = {
             "specversion": "1.0",
             "id": envelope_id,
@@ -922,7 +980,7 @@ class FluxBus:
             "correlationid": envelope_id,
             "tenantid": "system",
             "producerversion": self._opts.version,
-            "dataclassification": "internal",
+            "dataclassification": classification,
             "dlqreason": "poison",
             "dlqattempts": 1,
             "dlqconsumer": consumer,
@@ -935,10 +993,11 @@ class FluxBus:
                 "rawBytes": len(raw),
             },
         }
-        await self._js.publish(
-            dlq_subject(subject),
+        await self._publish_dlq(
+            subject,
             json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-            headers={"Nats-Msg-Id": f"poison-{envelope_id}"},
+            f"poison-{envelope_id}",
+            classification,
         )
 
     # ─── provisión de streams ─────────────────────────────────────────────────
@@ -979,6 +1038,8 @@ class FluxBus:
                     storage=StorageType.FILE,
                     retention=RetentionPolicy.LIMITS,
                     discard=DiscardPolicy.OLD,
+                    # Sin esto el broker rechaza un evento `confidential` — 06-security.md §5.
+                    allow_msg_ttl=True,
                     **extra,
                 )
             )

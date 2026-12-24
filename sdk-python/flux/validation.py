@@ -115,7 +115,7 @@ class SchemaValidationError(PermanentError):
         detalle = "\n".join(f"  · {e}" for e in errors)
         super().__init__(
             f'el payload de "{subject}" no cumple su esquema ({dataschema}):\n{detalle}',
-            code="SCHEMA_INVALID",
+            code="INVALID_SCHEMA",
         )
         self.subject = subject
         self.dataschema = dataschema

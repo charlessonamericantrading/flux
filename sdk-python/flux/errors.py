@@ -16,6 +16,7 @@ __all__ = [
     "RetryableError",
     "PermanentError",
     "PoisonError",
+    "NotProvisionedError",
     "is_classified_error",
 ]
 
@@ -127,6 +128,16 @@ class PermanentError(FluxError):
     """
 
     flux_class = ErrorClass.PERMANENT
+
+
+class NotProvisionedError(PermanentError):
+    """
+    Falta algo que solo operación puede crear o cambiar en el broker — 04-errors.md §5. El código es
+    fijo: es lo que agrupa el panel.
+    """
+
+    def __init__(self, message: str, *, cause: BaseException | None = None) -> None:
+        super().__init__(message, code="NOT_PROVISIONED", cause=cause)
 
 
 class PoisonError(FluxError):

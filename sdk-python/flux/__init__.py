@@ -40,6 +40,7 @@ from .errors import (
     Classification,
     ErrorClass,
     FluxError,
+    NotProvisionedError,
     PermanentError,
     PoisonError,
     RetryableError,
@@ -58,6 +59,7 @@ from .metrics import (
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
+    MAX_EVENT_BYTES,
     MAX_MESSAGE_BYTES,
     STREAM_DEFAULTS,
     SUBJECT_PATTERN,
@@ -157,6 +159,7 @@ __all__ = [
     "RetryableError",
     "PermanentError",
     "PoisonError",
+    "NotProvisionedError",
     "Classification",
     "is_classified_error",
     # clasificación
@@ -181,6 +184,7 @@ __all__ = [
     "STREAM_DEFAULTS",
     "DEFAULT_PENDING_POLL_MS",
     "MAX_MESSAGE_BYTES",
+    "MAX_EVENT_BYTES",
     "SUBJECT_PATTERN",
     "ParsedSubject",
     "InvalidSubjectError",

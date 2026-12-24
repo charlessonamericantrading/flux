@@ -206,7 +206,7 @@ class TestClasificacion:
         # declara el propio error, así que no depende de `unknown_error_policy`.
         c = classify(SchemaValidationError(SUBJECT, URI, ["/totalCents no es integer"]))
         assert c.error_class is ErrorClass.PERMANENT
-        assert c.code == "SCHEMA_INVALID"
+        assert c.code == "INVALID_SCHEMA"
 
     def test_un_esquema_ausente_tambien_es_permanent(self):
         c = classify(SchemaNotFoundError(SUBJECT, URI))
