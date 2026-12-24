@@ -21,6 +21,9 @@ type tuning struct {
 	maxDeliver int
 	ackWait    time.Duration
 	shutdown   time.Duration
+	// connectWait y repeatMax son los de Publish.
+	connectWait time.Duration
+	repeatMax   time.Duration
 }
 
 func (b *Bus) maxDeliver() int {

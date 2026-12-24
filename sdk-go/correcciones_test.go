@@ -583,3 +583,98 @@ func TestD_UnDurableBorradoSeVuelveAAbrirYSeAvisa(t *testing.T) {
 		})
 	}
 }
+
+// ─── E. Publicar dice la verdad ──────────────────────────────────────────────
+
+func codigoReintentable(err error) string {
+	var re *RetryableError
+	if errors.As(err, &re) {
+		return re.Code
+	}
+	return ""
+}
+
+func TestE_SinConexionEsNotConnectedYNoSePublicaDespues(t *testing.T) {
+	b := jsBroker(t)
+	bus, _ := conecta(t, b.URL, "pedidos-api", nil)
+	publica(t, bus, 1)
+	b.Stop()
+	esperaHasta(t, 10*time.Second, "la caída", func() bool { return !bus.Connected() })
+	start := time.Now()
+	_, err := bus.Publish(context.Background(), subjPedido, pedido(2))
+	if codigoReintentable(err) != CodeNotConnected {
+		t.Fatalf("err = %v, se esperaba NOT_CONNECTED", err)
+	}
+	if d := time.Since(start); d < 4*time.Second || d > 8*time.Second {
+		t.Errorf("esperó %v, se esperaban 5 s", d)
+	}
+	b.Start()
+	esperaHasta(t, 20*time.Second, "la vuelta", bus.Connected)
+	time.Sleep(time.Second)
+	_, js := opsJS(t, b.URL)
+	if n := mensajes(t, js, "EVT_PEDIDOS"); n != 1 {
+		t.Errorf("hay %d mensajes: el publish fallido salió después", n)
+	}
+}
+
+func TestE_UnaCaidaCortaSeEsperaYSePublica(t *testing.T) {
+	b := jsBroker(t)
+	bus, _ := conecta(t, b.URL, "pedidos-api", nil)
+	bus.tune = tuning{connectWait: 20 * time.Second}
+	publica(t, bus, 1)
+	b.Stop()
+	esperaHasta(t, 10*time.Second, "la caída", func() bool { return !bus.Connected() })
+	go func() { time.Sleep(time.Second); b.Start() }()
+	publica(t, bus, 1)
+	_, js := opsJS(t, b.URL)
+	if n := mensajes(t, js, "EVT_PEDIDOS"); n != 2 {
+		t.Errorf("hay %d mensajes, se esperaban 2", n)
+	}
+}
+
+func TestE_UnAcusePerdidoSeRepiteConElMismoId(t *testing.T) {
+	b := jsBroker(t)
+	px := newProxy(t, b, 0)
+	bus, log := conecta(t, px.URL, "pedidos-api", nil)
+	publica(t, bus, 1)
+	px.cut.Store(true)
+	publica(t, bus, 1)
+	_, js := opsJS(t, b.URL)
+	if n := mensajes(t, js, "EVT_PEDIDOS"); n != 2 {
+		t.Errorf("hay %d mensajes, se esperaban 2 (sin duplicar el repetido)", n)
+	}
+	if px.cut.Load() || !log.Contains("sin acuse") {
+		t.Errorf("la prueba no perdió ningún acuse:\n%s", log.text())
+	}
+}
+
+func TestE_SinAcuseHastaElTopeEsPublishUnknown(t *testing.T) {
+	b := jsBroker(t)
+	px := newProxy(t, b, 0)
+	bus, _ := conecta(t, px.URL, "pedidos-api", nil)
+	bus.tune = tuning{repeatMax: 2 * time.Second}
+	publica(t, bus, 1)
+	px.mute.Store(true)
+	_, err := bus.Publish(context.Background(), subjPedido, pedido(2))
+	if codigoReintentable(err) != CodePublishUnknown {
+		t.Fatalf("err = %v, se esperaba PUBLISH_UNKNOWN", err)
+	}
+	_, js := opsJS(t, b.URL)
+	if n := mensajes(t, js, "EVT_PEDIDOS"); n != 2 {
+		t.Errorf("hay %d mensajes", n)
+	}
+}
+
+func TestE_UnNoDelBrokerEsUnFalloNormal(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "EVT_PEDIDOS", Subjects: []string{"pedidos.>"}, MaxMsgSize: 10}); err != nil {
+		t.Fatal(err)
+	}
+	bus, _ := conecta(t, b.URL, "pedidos-api", nil)
+	start := time.Now()
+	_, err := bus.Publish(context.Background(), subjPedido, pedido(1))
+	if err == nil || codigoReintentable(err) != "" || time.Since(start) > 2*time.Second {
+		t.Fatalf("err = %v en %v", err, time.Since(start))
+	}
+}

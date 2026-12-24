@@ -446,7 +446,7 @@ func (c *rpcClient) translate(ctx, gctx, rctx context.Context, err error, p *pre
 		return newPermissionDenied(b.opts.Service, pd.Operation, pd.Subject, c.hintCaller(pd), nil)
 	}
 	switch {
-	case errors.Is(err, nats.ErrNoResponders):
+	case errors.Is(err, nats.ErrNoResponders), errors.Is(err, nats.ErrReconnectBufExceeded): // sin conexión no sale
 		return &RPCUnavailableError{baseError{CodeRPCUnavailable, ClassRetryable, err}, p.operation}
 	case ctx.Err() != nil:
 		// Quien llamó canceló o venció SU contexto antes que el timeout de la llamada: no es un RPC_TIMEOUT.

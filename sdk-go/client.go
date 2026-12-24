@@ -349,6 +349,10 @@ type Bus struct {
 	state *State
 	rpc   *rpcClient
 
+	// closing se cierra al empezar Close: quien espera por la conexión o repite una publicación deja de hacerlo.
+	closing   chan struct{}
+	closeOnce sync.Once
+
 	// tune acorta plazos en las pruebas; a cero rigen los del protocolo.
 	tune tuning
 
@@ -437,6 +441,8 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 		// (medido). El bucle de la primera conexión es el de connectWhenAvailable. Lo que viene DESPUÉS de
 		// conectar, las reconexiones, sí es de la librería (MaxReconnects(-1)).
 		nats.RetryOnFailedConnect(false),
+		// Mientras reconecta no se guarda nada para después: un Publish que falla no puede salir luego (A-281).
+		nats.ReconnectBufSize(-1),
 		// Las denegaciones de permisos: la librería solo las entrega aquí (ver denials.go).
 		nats.ErrorHandler(denials.handle),
 
@@ -477,6 +483,7 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 		metrics:       metrics,
 		labels:        labels,
 		denials:       denials,
+		closing:       make(chan struct{}),
 		subscriptions: make(map[*Subscription]struct{}),
 		ensured:       make(map[string]struct{}),
 	}
@@ -513,10 +520,10 @@ func connectWhenAvailable(ctx context.Context, servers string, opts []nats.Optio
 	}
 }
 
-// Connected informa si la conexión sigue viva. Expuesto para el healthcheck que
+// Connected informa de si hay conexión AHORA: mientras se reconecta es false. Expuesto para el healthcheck que
 // exige 03-delivery.md §6.
 func (b *Bus) Connected() bool {
-	return b.nc != nil && !b.nc.IsClosed()
+	return b.nc != nil && b.nc.Status() == nats.CONNECTED
 }
 
 // Close detiene a quien responde, detiene las suscripciones y drena la conexión.
@@ -526,6 +533,7 @@ func (b *Bus) Connected() bool {
 // `connection closed` y quien llamó solo ve un timeout (medido con nats.go: 3 de 3 respuestas perdidas;
 // con `Drain` por suscripción, 3 de 3 llegaron — A-83).
 func (b *Bus) Close() error {
+	b.closeOnce.Do(func() { close(b.closing) })
 	b.rpc.stopAll(context.Background())
 
 	b.mu.Lock()
@@ -582,6 +590,12 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 	var cfg publishConfig
 	for _, o := range opts {
 		o(&cfg)
+	}
+
+	// Antes de tocar la librería: sin conexión se espera un poco y se dice que NO se ha publicado — 03-delivery.md §6.
+	if !b.waitConnected(ctx, time.Now().Add(b.connectWait())) {
+		b.metrics.EventPublished(subject, PublishError)
+		return Event{}, notConnected(subject, ctx.Err())
 	}
 
 	if err := b.ensureStream(ctx, parsed.Domain); err != nil {
@@ -714,7 +728,7 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 	// Bajo `guard`: un publish a un subject que la ACL no concede no devuelve error —el servidor descarta el
 	// mensaje y avisa aparte—, y esperaría el timeout de la API sin decir nada (06-security.md §3.7).
 	gctx, done := b.guard(ctx, subject)
-	_, err = b.js.PublishMsg(gctx, eventMsg(subject, payload, event.DataClassification), jetstream.WithMsgID(event.ID))
+	err = b.publishUntilKnown(gctx, eventMsg(subject, payload, event.DataClassification), event.ID)
 	done()
 	if err != nil {
 		b.metrics.EventPublished(subject, PublishError)
@@ -723,6 +737,10 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 		}
 		if pd := deniedCause(gctx); pd != nil {
 			return Event{}, pd
+		}
+		var re *RetryableError
+		if errors.As(err, &re) {
+			return Event{}, re
 		}
 		return Event{}, fmt.Errorf("flux: fallo al publicar en %q: %w", subject, err)
 	}
