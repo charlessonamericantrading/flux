@@ -143,6 +143,7 @@ protocolo a v2.
 │   ├── <dominio>/<agregado>/<evento>/<semver>.json
 │   ├── state/<dominio>/<agregado>/<semver>.json
 │   └── rpc/<dominio>/<agregado>/<operacion>/{request,reply}/<semver>.json
+├── bench/                  ← HTTP frente a flux, medido: node bench/run.mjs
 ├── cli/                    ← flux doctor · tail · dlq · validate · new · provision · state · call
 ├── gateway/                ← gateway HTTP de borde (Node, `node:http`): webhooks y sistemas sin conexión NATS
 ├── docs/plan-v1.1/         ← plan hacia v1.1 y la evidencia medida en que se apoya
@@ -160,6 +161,23 @@ protocolo a v2.
 ├── sdk-rust/               ← Rust
 └── sdk-php/                ← PHP
 ```
+
+---
+
+## Rendimiento
+
+flux se mide frente a lo que sustituye —APIs HTTP, sondeo y webhooks entre servicios de un mismo ecosistema— con una línea base HTTP **justa** (keep-alive, sondeo con `ETag`),
+sobre un `nats-server` real con la configuración segura. Se publica lo que sale, favorezca o no. Cifras de [`bench/RESULTS.md`](bench/RESULTS.md) (corrida completa en una máquina de 4 núcleos,
+**cargada por otros procesos** —la CPU, los bytes y los mensajes son robustos a eso; las latencias, orientativas—; todo en `127.0.0.1`, un solo nodo):
+
+- **Enterarse de un cambio:** con 100 consumidores de un dato que cambia 12 veces por minuto, `state.watch` tarda **~12 ms** en avisar (p50) y el sondeo cada 5 s, **2.5 s**; y gasta **la mitad de CPU** (1.7 % frente a 3.2 % de un núcleo).
+  Con 1 cambio/min gasta 6× menos; con 60 cambios/min, **~2× más** que sondear, y con 600, 11×: el sondeo cuesta lo mismo pase lo que pase, flux cuesta por cambio.
+- **Avisar a 1 000 receptores:** el productor gasta **1.4 ms de CPU por hecho** publicando un evento y **72 ms** haciendo 1 000 webhooks. Pero la CPU **total** por hecho de flux es **~2.8×** la de los webhooks
+  (~2/3 de la CPU del broker se va en persistir el estado de cada consumidor durable) y la entrega es más lenta: flux mueve el coste del productor al broker, no lo reduce.
+- **Una llamada puntual con respuesta:** HTTP con keep-alive **gana** en CPU: `request`/`respond` gasta entre 1.4× y 4.7× más por llamada, y hace entre 4× menos llamadas por segundo (de una en una) y las mismas
+  (256 a la vez). Son cifras del modo rápido con el SDK de hoy (A-327); las de `bench/RESULTS.md` para este caso (5.6–19×) son de antes de corregir un `import()` por llamada. Migrar solo por rendimiento una llamada que
+  ya funciona sobre HTTP **no compensa**.
+- **Cuándo no compensa migrar, y lo que no se mide** (red real, cluster, fallos): en `bench/RESULTS.md`. Reproducirlo: `node bench/run.mjs` (completo, ~1,5 h) o `node bench/run.mjs --rapido` (< 2 min); ver [`bench/README.md`](bench/README.md).
 
 ---
 
