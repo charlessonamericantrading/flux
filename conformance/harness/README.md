@@ -106,6 +106,10 @@ está en `vectors.json`: **no es un secreto y no debe usarse jamás fuera de los
 ```
 → `{ "ok": true }` o `{ "ok": false, "code": "INVALID_SIGNATURE" }`
 
+Los vectores `verify-texto-*` los firma el **runner**, sobre el texto literal de `firmarTexto`: el evento como lo escribiría un productor de
+otro lenguaje (`2.0`, `1E5`, claves numéricas…). Solo pasa quien comprueba los bytes de `data` que llegaron. Los ejecutan los SDKs de
+`verifyTextoSdks`; al corregir uno, se añade ahí.
+
 ### `parse`
 
 ```jsonc

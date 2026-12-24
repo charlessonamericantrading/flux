@@ -197,8 +197,8 @@ El **gateway de borde** ([`gateway/`](gateway/), [`12-edge.md`](specification/12
 clientes HTTP como servicios flux normales (`"via": "gateway"` en el manifiesto, con sus propios permisos). Es normativo solo el formato de la
 entrega saliente (`Flux-Signature`, `Idempotency-Key`) y el `id` determinista de un hecho importado ([`01-envelope.md` §2.6.1](specification/01-envelope.md)).
 
-Hoy declaran `security`, `state` y `rpc` Node, Rust y .NET: los otros cuatro salen **N/A** en las operaciones de estado y de
-petición/respuesta del arnés cruzado (`node conformance/cross-sdk.mjs`), y uno que **declara** una capacidad y no tiene la
+Un SDK que no declara `state` o `rpc` (columna *Capacidades*) sale **N/A** en las operaciones de estado y de petición/respuesta del
+arnés cruzado (`node conformance/cross-sdk.mjs`), y uno que **declara** una capacidad y no tiene la
 operación en su arnés **falla**. Un SDK no anuncia una capacidad hasta que la ha ejecutado contra un broker real.
 
 ---
