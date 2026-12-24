@@ -768,6 +768,12 @@ struct ConsumerName {
     label: String,
 }
 
+/// Lo único que se lee de un cuerpo que no es un evento válido.
+#[derive(serde::Deserialize)]
+struct DeclaredClass {
+    dataclassification: DataClassification,
+}
+
 /// Lo que el bucle de [`crate::pull`] necesita saber de una suscripción de eventos.
 struct EventSink {
     bus: Bus,
@@ -1807,16 +1813,9 @@ impl Bus {
             Some(d) => d.clone(),
             None => durable_name(&self.inner.opts.service, subject)?,
         };
-        let durable = match opts.durable.clone() {
-            Some(d) => d,
-            None => match &tenant_filter {
-                Some(tenant) => format!(
-                    "{}__{}",
-                    durable_name(&self.inner.opts.service, subject)?,
-                    tenant.replace('-', "_")
-                ),
-                None => durable_name(&self.inner.opts.service, subject)?,
-            },
+        let durable = match (&opts.durable, &tenant_filter) {
+            (None, Some(tenant)) => format!("{label}__{}", tenant.replace('-', "_")),
+            _ => label.clone(),
         };
         let max_ack_pending = opts.max_ack_pending.unwrap_or(DEFAULT_MAX_ACK_PENDING);
 
@@ -1837,9 +1836,19 @@ impl Bus {
 
         let stream_name = stream_name(&parsed.domain);
         let js_stream = self.open_stream(&stream_name).await?;
+        // Quien no declaró el tenant en su manifiesto tiene una ACL para el durable sin sufijo.
+        let hint = tenant_filter
+            .as_deref()
+            .filter(|_| opts.durable.is_none())
+            .map(|tenant| tenant_durable_hint(subject, tenant));
+        let explain = |e: FluxError| match &hint {
+            Some(h) => e.with_hint(h),
+            None => e,
+        };
         let consumer = self
             .obtain_consumer(&js_stream, &stream_name, &durable, requested.clone())
-            .await?;
+            .await
+            .map_err(explain)?;
 
         // El servidor no siempre devuelve lo que se le pide. Requisito L2.
         assert_config_honored(&durable, &requested, &consumer.cached_info().config)?;
@@ -1847,7 +1856,9 @@ impl Bus {
         // Sin permiso de pull el consumidor queda inerte y PARECE sano: es el peor modo de
         // fallo, y se descubriría semanas después por la ausencia de eventos. 06-security.md
         // §3.7 manda fallar aquí, antes de arrancar nada.
-        self.ensure_pull_allowed(&stream_name, &durable).await?;
+        self.ensure_pull_allowed(&stream_name, &durable)
+            .await
+            .map_err(explain)?;
 
         let (stop_tx, stop_rx) = watch::channel(false);
         lock(&self.inner.stops).push(stop_tx.clone());
@@ -2334,7 +2345,7 @@ impl Bus {
                 "omitido": "data",
                 "stream": stream,
                 "seq": sequence,
-                "bytes": msg.payload.len(),
+                "bytes": dlq_event.data.get().len(),
             }))
             .ok()?;
             match serialize(&dlq_event) {
@@ -2380,21 +2391,28 @@ impl Bus {
     ) -> bool {
         let (sequence, delivered) = position(msg);
         let envelope = self.poison_envelope(subject, &msg.payload, consumer, error);
-        let (id, payload) = match envelope.and_then(|e| Ok((e.id.clone(), serialize(&e)?))) {
-            Ok(x) => x,
-            Err(e) => {
-                self.log(
-                    LogLevel::Error,
-                    &format!("no se pudo construir el POISON de {subject}: {e}"),
-                );
-                return false;
-            }
-        };
+        let (ttl, payload) =
+            match envelope.and_then(|e| Ok((ttl_seconds(e.dataclassification), serialize(&e)?))) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.log(
+                        LogLevel::Error,
+                        &format!("no se pudo construir el POISON de {subject}: {e}"),
+                    );
+                    return false;
+                }
+            };
         self.publish_dlq_insisting(
             &dlq_subject(subject),
             payload,
-            &format!("dlq-{id}-{consumer}-{sequence}"),
-            None,
+            // Del mensaje y no del sobre, cuyo `id` es nuevo en cada reentrega.
+            &format!(
+                "poison-{}-{consumer}-{sequence}",
+                parse_subject(subject)
+                    .map(|p| stream_name(&p.domain))
+                    .unwrap_or_default()
+            ),
+            ttl,
             delivered,
             stop,
         )
@@ -2428,7 +2446,10 @@ impl Bus {
             source: self.inner.source.clone(),
             producerversion: self.inner.opts.version.clone(),
             tenantid: "system".to_string(),
-            dataclassification: DataClassification::Internal,
+            // Se guarda el cuerpo entero: lleva la clasificación que ese cuerpo declare y, si no
+            // se puede leer, `confidential`, porque no se sabe qué hay dentro (06-security.md §5).
+            dataclassification: serde_json::from_slice::<DeclaredClass>(raw)
+                .map_or(DataClassification::Confidential, |d| d.dataclassification),
             dataschema: "https://schemas.internal/system/poison/capturado/1.0.0.json".to_string(),
             correlationid: event_id,
             time: None,
@@ -3030,6 +3051,17 @@ fn effective_tenant_filter(subscription: Option<&str>, connection: Option<&str>)
         .or(connection)
         .filter(|t| !t.is_empty() && *t != "system")
         .map(ToString::to_string)
+}
+
+/// Cómo se arregla la ACL que no conoce el durable de un tenant — 06-security.md §3.0.
+fn tenant_durable_hint(subject: &str, tenant: &str) -> String {
+    format!(
+        "Esta suscripción filtra por el tenant \"{tenant}\" y tiene su propio durable; el \
+         manifiesto tiene que declararlo — \"consumes\": [{{ \"subject\": \"{subject}\", \
+         \"tenants\": [\"{tenant}\"] }}] — y hay que regenerar la ACL y ejecutar `flux provision` \
+         (06-security.md §3.0). Si el servicio atiende a todos los tenants, no debe conectar con un \
+         tenant."
+    )
 }
 
 /// El tenant de un filtro forma parte del nombre del durable — 02-naming.md §4.

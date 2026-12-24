@@ -558,7 +558,7 @@ async fn un_evento_que_no_cabe_en_la_dlq_se_guarda_sin_su_data() {
     let data: Value = serde_json::from_str(guardado.data.get()).unwrap();
     assert_eq!(
         data,
-        json!({ "omitido": "data", "stream": "EVT_PEDIDOS", "seq": 1, "bytes": bytes.len() })
+        json!({ "omitido": "data", "stream": "EVT_PEDIDOS", "seq": 1, "bytes": lleno.data.get().len() })
     );
     // …y eso no se puede reproducir como si fuera el hecho.
     assert!(consumidor.replay_from_dlq(guardado).await.is_err());
@@ -1098,4 +1098,110 @@ async fn sin_allow_msg_ttl_no_se_publica_y_se_dice_como_arreglarlo() {
     assert_eq!(err.code(), Some("NOT_PROVISIONED"), "{err}");
     assert!(err.to_string().contains("flux provision"), "{err}");
     assert_eq!(mensajes(&js, "EVT_PEDIDOS").await, 0);
+}
+
+/// El POISON se guarda con el cuerpo entero: sin una clasificación legible, es `confidential` y
+/// caduca. Antes iba como `internal`, sin caducidad.
+#[tokio::test]
+async fn un_poison_caduca_segun_lo_que_declare_su_cuerpo() {
+    let broker = broker!();
+    let js = broker.js().await;
+    let consumidor = bus(&broker.url(), "facturacion-api").await;
+    consumidor.subscribe(SUBJECT, acepta).await.unwrap();
+    let cuerpos = [
+        ("basura", Some("604800")),
+        (r#"{"dataclassification":"restricted"}"#, Some("86400")),
+        (r#"{"dataclassification":"internal"}"#, None),
+    ];
+    for (i, (cuerpo, ttl)) in cuerpos.into_iter().enumerate() {
+        js.publish(SUBJECT, cuerpo.into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let seq = i as u64 + 1;
+        espera_mensajes(&js, "DLQ_PEDIDOS", seq).await;
+        assert_eq!(
+            cabecera(&js, "DLQ_PEDIDOS", seq, "Nats-TTL")
+                .await
+                .as_deref(),
+            ttl,
+            "{cuerpo}"
+        );
+    }
+}
+
+// ─── El durable por tenant bajo una ACL que no lo conoce ─────────────────────
+
+/// Un broker en el que `u` no puede publicar en `denegado`, y el error de suscribirse con tenant.
+async fn suscripcion_denegada(denegado: &str) -> Option<FluxError> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let conf = std::env::temp_dir().join(format!(
+        "flux-cor-acl-{}-{}.conf",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::write(
+        &conf,
+        format!(
+            "authorization {{ users = [ {{ user: u, password: p, \
+             permissions: {{ publish: {{ deny: [\"{denegado}\"] }} }} }} ] }}\n"
+        ),
+    )
+    .unwrap();
+    let broker = Broker::nuevo(&["-c", conf.to_str().unwrap()])?;
+    let consumidor = connect(
+        opciones(&broker.url(), "facturacion-api")
+            .with_tenant_id("acme")
+            .with_credentials(flux::Credentials::UserPassword {
+                user: "u".into(),
+                password: "p".into(),
+            }),
+    )
+    .await
+    .unwrap();
+    let err = consumidor.subscribe(SUBJECT, acepta).await.unwrap_err();
+    let _ = std::fs::remove_file(conf);
+    Some(err)
+}
+
+fn dice_como_arreglarlo(err: &FluxError) {
+    let texto = err.to_string();
+    for trozo in [
+        "filtra por el tenant \"acme\"",
+        r#""consumes": [{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme"] }]"#,
+        "flux provision",
+        "no debe conectar con un tenant",
+    ] {
+        assert!(texto.contains(trozo), "falta `{trozo}`: {texto}");
+    }
+}
+
+#[tokio::test]
+async fn permiso_denegado_del_durable_por_tenant_dice_como_arreglarlo() {
+    let Some(err) = suscripcion_denegada("$JS.API.CONSUMER.INFO.>").await else {
+        return;
+    };
+    assert_eq!(err.code(), Some("PERMISSION_DENIED"), "{err}");
+    dice_como_arreglarlo(&err);
+}
+
+#[tokio::test]
+async fn durable_por_tenant_sin_aprovisionar_dice_como_arreglarlo() {
+    let Some(err) = suscripcion_denegada("$JS.API.CONSUMER.CREATE.>").await else {
+        return;
+    };
+    assert_eq!(err.code(), Some("NOT_PROVISIONED"), "{err}");
+    dice_como_arreglarlo(&err);
+}
+
+/// `system` es la ausencia de tenant: conectar con él no filtra ni cambia el durable.
+#[tokio::test]
+async fn conectar_como_system_usa_el_durable_sin_tenant() {
+    let broker = broker!();
+    let consumidor = connect(opciones(&broker.url(), "facturacion-api").with_tenant_id("system"))
+        .await
+        .unwrap();
+    let sub = consumidor.subscribe(SUBJECT, acepta).await.unwrap();
+    assert_eq!(sub.durable, DURABLE);
 }

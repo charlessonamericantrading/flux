@@ -1018,11 +1018,12 @@ fn format_not_provisioned(kind: ResourceKind, name: &str, denied: &str) -> Strin
              timeout."
         );
     }
+    let (denied, hint) = split_hint(denied);
     format!(
         "el {kind} `{name}` no existe y este servicio no tiene permiso para crearlo \
          (el broker denegó {denied}). En producción los streams y los consumidores se \
          aprovisionan fuera del SDK con `flux provision`, con credenciales de operación \
-         (06-security.md §3): aprovisiónalo y reinicia el servicio. No es un timeout."
+         (06-security.md §3): aprovisiónalo y reinicia el servicio. No es un timeout.{hint}"
     )
 }
 
@@ -1047,16 +1048,41 @@ fn format_connection_rejected(reason: RejectionReason, servers: &str, detail: &s
     )
 }
 
+/// Separa de un campo el consejo de arreglo que [`FluxError::with_hint`] le añadió.
+fn split_hint(field: &str) -> (&str, String) {
+    field
+        .split_once('\n')
+        .map_or((field, String::new()), |(f, hint)| (f, format!(" {hint}")))
+}
+
 fn format_permission_denied(operation: &str, denied: &str) -> String {
+    let (operation, hint) = split_hint(operation);
     format!(
         "el broker denegó {denied} al {operation}. La ACL de este servicio no concede ese \
          subject (06-security.md §3). Una ACL de la v1 —sin permisos sobre `$JS.API.*` ni \
          inbox privado `_INBOX.<servicio>.>`— no basta: ver «Seguridad» en el README del \
-         SDK para la lista exacta de permisos."
+         SDK para la lista exacta de permisos.{hint}"
     )
 }
 
 impl FluxError {
+    /// Añade al mensaje de un error de ACL o de aprovisionamiento cómo se arregla, sin cambiar su
+    /// variante, código ni clase. Viaja tras un salto de línea en el campo de texto libre, que la
+    /// denegación del broker nunca tiene: un campo nuevo rompería la API pública.
+    pub(crate) fn with_hint(mut self, hint: &str) -> Self {
+        match &mut self {
+            Self::PermissionDenied {
+                operation: field, ..
+            }
+            | Self::NotProvisioned { denied: field, .. } => {
+                field.push('\n');
+                field.push_str(hint);
+            }
+            _ => {}
+        }
+        self
+    }
+
     /// Construye un RETRYABLE.
     ///
     /// ```
