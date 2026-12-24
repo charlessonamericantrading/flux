@@ -1416,3 +1416,34 @@ func TestRPCL3ValidaLaPeticionYLaRespuestaYNoCopiaValores(t *testing.T) {
 		t.Errorf("sin los esquemas en el bundle: %v", err)
 	}
 }
+
+// Con L3 en `warn` la llamada sigue, y cuenta `invalid_schema` en el sitio del `ok`: una vez, no dos — 08-observability.md §2.5.
+func TestRPCConL3EnWarnCuentaUnaVezInvalidSchema(t *testing.T) {
+	env := startEnv(t, envOptions{})
+	bundle, err := LoadSchemaBundle("../schemas/bundle.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	avisa := func(m MetricsSink) func(*ConnectOptions) {
+		return func(o *ConnectOptions) {
+			o.SchemaBaseURL, o.Metrics = "", m
+			o.Validation = ValidationOptions{Mode: ValidationWarn, Bundle: bundle}
+		}
+	}
+	server, client := NewInMemoryMetrics(), NewInMemoryMetrics()
+	crm, _, _ := env.connectAs("crm-api", avisa(server))
+	responde(t, crm, opCalcular, func(context.Context, RPCRequest) (any, error) {
+		return map[string]any{"descuentoCents": "mucho"}, nil
+	})
+	caller, _, _ := env.connectAs("pedidos-api", avisa(client))
+	if _, err := caller.Request(ctxT(t, 10*time.Second), opCalcular, map[string]any{"clienteId": "cli-1"}); err != nil {
+		t.Fatalf("en `warn` la llamada sigue: %v", err)
+	}
+	esperaHasta(t, 5*time.Second, "la cuenta de quien responde", func() bool { return strings.Contains(server.Render(), "flux_rpc_server_requests_total{") })
+	for quien, m := range map[string]*InMemoryMetrics{"server": server, "client": client} {
+		texto := m.Render()
+		if !strings.Contains(texto, "flux_rpc_"+quien+`_requests_total{operation="`+opCalcular+`",outcome="invalid_schema"} 1`) || strings.Contains(texto, `outcome="ok"`) {
+			t.Errorf("%s:\n%s", quien, texto)
+		}
+	}
+}

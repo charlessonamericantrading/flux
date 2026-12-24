@@ -201,6 +201,8 @@ type preparedRequest struct {
 	replyURI  string
 	timeout   time.Duration
 	retries   int
+	// En `warn`, la petición o su respuesta incumplen su esquema: la llamada cuenta `invalid_schema` en vez de `ok`.
+	schemaWarned bool
 }
 
 // Request hace una **orden** o un **cálculo** con respuesta inmediata a otro servicio (11-request-reply.md). Devuelve el `data`
@@ -238,7 +240,7 @@ func (c *rpcClient) request(ctx context.Context, operation string, data any, opt
 		out, err := c.attempt(ctx, prep)
 		if err == nil {
 			if m != nil {
-				m.RPCClientRequest(prep.operation, "ok")
+				m.RPCClientRequest(prep.operation, okOrWarned(prep.schemaWarned))
 				m.RPCDuration(prep.operation, "client", time.Since(inicio).Seconds())
 			}
 			return out, nil
@@ -354,8 +356,9 @@ func (c *rpcClient) prepare(ctx context.Context, operation string, data any, opt
 	}
 
 	// L3: la petición contra su esquema, ANTES de abrir nada: reporta TODAS las rutas y ningún valor.
+	schemaWarned := false
 	if b.validate != nil {
-		if err := b.validate.checkRedacted(event, p.Operation); err != nil {
+		if schemaWarned, err = b.validate.checkRPC(event, p.Operation, false); err != nil {
 			if m := c.metrics(); m != nil {
 				m.RPCClientRequest(p.Operation, "invalid_schema")
 			}
@@ -375,7 +378,7 @@ func (c *rpcClient) prepare(ctx context.Context, operation string, data any, opt
 		return nil, err
 	}
 	return &preparedRequest{operation: p.Operation, subject: "rpc." + p.Operation, bytes: bytes, event: event,
-		replyURI: replyURI, timeout: timeout, retries: cfg.retries}, nil
+		replyURI: replyURI, timeout: timeout, retries: cfg.retries, schemaWarned: schemaWarned}, nil
 }
 
 // attempt hace UN intento: publica por core NATS con el inbox privado y espera, lo primero que ocurra: `no responders` →
@@ -435,9 +438,11 @@ func (c *rpcClient) attempt(ctx context.Context, p *preparedRequest) (json.RawMe
 		if !sameSchemaFamily(ev.DataSchema, p.replyURI) {
 			ev.DataSchema = p.replyURI
 		}
-		if err := b.validate.checkReadRedacted(ev, p.operation); err != nil {
+		warned, err := b.validate.checkRPC(ev, p.operation, true)
+		if err != nil {
 			return nil, c.asRPCSchemaError(err, "respuesta", p.operation)
 		}
+		p.schemaWarned = p.schemaWarned || warned
 	}
 	return event.Data, nil
 }
@@ -983,10 +988,12 @@ func (c *rpcClient) handle(r *Responder, m *nats.Msg) string {
 	}
 
 	// 6. Con L3: `data` contra el esquema de la petición. Falla → error `permanent` INVALID_SCHEMA con TODAS las rutas.
+	schemaWarned := false
 	if b.validate != nil {
 		ev := event
 		ev.DataSchema = r.requestURI
-		if err := b.validate.checkRedacted(ev, op); err != nil {
+		var err error
+		if schemaWarned, err = b.validate.checkRPC(ev, op, false); err != nil {
 			var sve *SchemaValidationError
 			var snf *SchemaNotFoundError
 			msg := ""
@@ -1027,7 +1034,9 @@ func (c *rpcClient) handle(r *Responder, m *nats.Msg) string {
 	if b.validate != nil {
 		cand := event
 		cand.DataSchema, cand.Data = r.replyURI, data
-		if err := b.validate.checkRedacted(cand, op); err != nil {
+		warned, err := b.validate.checkRPC(cand, op, false)
+		schemaWarned = schemaWarned || warned
+		if err != nil {
 			var sve *SchemaValidationError
 			var snf *SchemaNotFoundError
 			code, msg := CodeSchemaInvalid, "no se pudo validar la respuesta contra su esquema"
@@ -1071,6 +1080,14 @@ func (c *rpcClient) handle(r *Responder, m *nats.Msg) string {
 		return "permanent"
 	}
 	c.publish(reply, bytes, op)
+	return okOrWarned(schemaWarned)
+}
+
+// okOrWarned: con la validación en `warn`, `invalid_schema` ocupa el sitio del `ok` — 08-observability.md §2.5.
+func okOrWarned(warned bool) string {
+	if warned {
+		return "invalid_schema"
+	}
 	return "ok"
 }
 

@@ -346,12 +346,19 @@ func (v *schemaValidator) check(event Event, subject string) error {
 // checkRead es check al LEER: si el bundle no tiene ese `dataschema` pero sí otro del mismo contrato y mayor, valida en
 // modo lector — 05-compatibility.md §2.
 func (v *schemaValidator) checkRead(event Event, subject string) error {
-	return v.validateEvent(event, subject, false, true)
+	_, err := v.validateEvent(event, subject, false, true)
+	return err
 }
 
 // checkReadRedacted es checkRedacted al leer (estado y respuesta de rpc).
 func (v *schemaValidator) checkReadRedacted(event Event, subject string) error {
-	return v.validateEvent(event, subject, true, true)
+	_, err := v.validateEvent(event, subject, true, true)
+	return err
+}
+
+// checkRPC es checkRedacted para rpc, donde un incumplimiento en `warn` se cuenta — 08-observability.md §2.5.
+func (v *schemaValidator) checkRPC(event Event, operation string, read bool) (warned bool, err error) {
+	return v.validateEvent(event, operation, true, read)
 }
 
 // checkRedacted es check para una entrada de ESTADO o una petición/respuesta: el mensaje de cada incumplimiento cita la RUTA del
@@ -363,11 +370,12 @@ func (v *schemaValidator) checkRedacted(event Event, subject string) error {
 }
 
 func (v *schemaValidator) run(event Event, subject string, redact bool) error {
-	return v.validateEvent(event, subject, redact, false)
+	_, err := v.validateEvent(event, subject, redact, false)
+	return err
 }
 
-// validateEvent es el cuerpo común; `read` admite el modo lector.
-func (v *schemaValidator) validateEvent(event Event, subject string, redact, read bool) error {
+// validateEvent es el cuerpo común; `read` admite el modo lector y `warned` dice que incumple sin que sea un error (`warn`).
+func (v *schemaValidator) validateEvent(event Event, subject string, redact, read bool) (warned bool, _ error) {
 	sch, ok := v.schemas[event.DataSchema]
 	if !ok && read {
 		if family, _, _, known := schemaFamily(event.DataSchema); known {
@@ -377,17 +385,17 @@ func (v *schemaValidator) validateEvent(event Event, subject string, redact, rea
 	if !ok {
 		err := &SchemaNotFoundError{Subject: subject, DataSchema: event.DataSchema}
 		if v.mode == ValidationStrict {
-			return err
+			return false, err
 		}
 		v.warn(err.Error())
-		return nil
+		return true, nil
 	}
 
 	instancia, err := jsonschema.UnmarshalJSON(bytes.NewReader(event.Data))
 	if err != nil {
 		// No debería ocurrir: ParseEvent ya rechaza el JSON inválido como POISON, y al
 		// publicar el payload lo acaba de serializar BuildEvent.
-		return &SchemaValidationError{
+		return false, &SchemaValidationError{
 			Subject: subject, DataSchema: event.DataSchema,
 			Errors: []string{fmt.Sprintf("el payload no es JSON válido: %v", err)},
 		}
@@ -398,20 +406,21 @@ func (v *schemaValidator) validateEvent(event Event, subject string, redact, rea
 		if !errors.As(err, &verr) {
 			// Un fallo del validador que no es del payload —un $ref sin resolver, por
 			// ejemplo— no es culpa del evento. Se propaga tal cual.
-			return fmt.Errorf("flux: no se pudo validar %q contra %s: %w",
+			return false, fmt.Errorf("flux: no se pudo validar %q contra %s: %w",
 				subject, event.DataSchema, err)
 		}
 		e := &SchemaValidationError{
 			Subject: subject, DataSchema: event.DataSchema, Errors: leafErrors(verr, redact),
 		}
 		if v.mode == ValidationStrict {
-			return e
+			return false, e
 		}
 		// `warn` existe porque adoptar la validación en un ecosistema en marcha exige un
 		// periodo en el que unos productores ya cumplen y otros todavía no.
 		v.warn(e.Error())
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 func (v *schemaValidator) warn(message string) {
