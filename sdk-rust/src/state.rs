@@ -71,12 +71,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_nats::jetstream::consumer::pull::MessagesErrorKind;
 use async_nats::jetstream::consumer::{self, AckPolicy, DeliverPolicy, ReplayPolicy};
 use async_nats::jetstream::stream::{self, ConsumerErrorKind, DiscardPolicy, RetentionPolicy};
-use async_nats::jetstream::{AckKind, ErrorCode};
+use async_nats::jetstream::ErrorCode;
 use chrono::{DateTime, Utc};
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -84,6 +83,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::client::pending_poll;
 use crate::client::{
     assert_config_honored, effective_budget, is_schema_code, lock, permission_denied, retry_delay,
     transport, Bus, Delivery, DlqEventInfo, LogLevel, PoisonInfo, TenantIsolation,
@@ -103,6 +103,7 @@ use crate::protocol::{
     CANONICAL_BACKOFF, DATA_CONTENT_TYPE, DEFAULT_ACK_WAIT, DEFAULT_MAX_ACK_PENDING,
     DEFAULT_MAX_DELIVER, DLQ_STREAM_MAX_AGE, SPEC_VERSION,
 };
+use crate::pull::{BoxFuture, Disposition};
 
 // ─── Constantes del protocolo — protocol.json → state ───────────────────────
 
@@ -136,6 +137,9 @@ pub const TOMBSTONE_DATASCHEMA: &str = "https://schemas.internal/system/state/el
 /// Un SDK que solo reconozca el 10071 trata un conflicto corriente como un error desconocido y
 /// **no reintenta**: pasa todas sus pruebas contra un NATS de un nodo y falla en producción.
 pub const SEQUENCE_CONFLICT_CODES: [u64; 2] = [10071, 10164];
+
+/// Cada cuánto pregunta un `watch` sin sincronizar si lo pendiente ya lo terminó otra copia.
+const SYNC_POLL: Duration = Duration::from_secs(2);
 
 /// Cuánto espera una lectura o una publicación de estado. Una respuesta o una denegación llegan
 /// en ~1 ms; 5 s solo se agotan con un broker que no contesta.
@@ -1247,6 +1251,11 @@ pub struct WatchOptions {
     pub on_synced: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Ventana de mensajes sin confirmar. Por defecto [`DEFAULT_MAX_ACK_PENDING`].
     pub max_ack_pending: Option<u32>,
+    /// Número de copia, de 0 a 999, para el servicio cuyas copias guardan **cada una** su réplica
+    /// (en memoria o en un fichero propio): el durable termina en `__R<n>`. Sin él las copias
+    /// comparten durable y se **reparten** las claves (A-263), que es lo correcto solo si escriben
+    /// en una base de datos común — 10-state.md §5.2.
+    pub replica: Option<u16>,
     /// Ver [`AfterOpen`]. No es API.
     #[doc(hidden)]
     pub after_open: Option<AfterOpen>,
@@ -1258,6 +1267,7 @@ impl fmt::Debug for WatchOptions {
             .field("tenant_id", &self.tenant_id)
             .field("on_synced", &self.on_synced.is_some())
             .field("max_ack_pending", &self.max_ack_pending)
+            .field("replica", &self.replica)
             .finish_non_exhaustive()
     }
 }
@@ -1281,6 +1291,13 @@ impl WatchOptions {
     #[must_use]
     pub fn with_max_ack_pending(mut self, n: u32) -> Self {
         self.max_ack_pending = Some(n);
+        self
+    }
+
+    /// El número de esta copia, para que tenga su propio durable. Ver [`WatchOptions::replica`].
+    #[must_use]
+    pub fn with_replica(mut self, n: u16) -> Self {
+        self.replica = Some(n);
         self
     }
 
@@ -2266,7 +2283,7 @@ impl Bus {
         #[cfg(feature = "validation")]
         if self.inner.opts.validation.on_consume {
             if let Some(validator) = &self.inner.validator {
-                validator.validate_state(event, &c.name())?;
+                validator.validate_state_read(event, &c.name())?;
             }
         }
         #[cfg(not(feature = "validation"))]
@@ -2299,18 +2316,6 @@ fn assert_state_config_honored(
             effective: format!("{:?}", effective.deliver_policy),
         });
     }
-    let effective_filter = if effective.filter_subjects.is_empty() {
-        effective.filter_subject.clone()
-    } else {
-        effective.filter_subjects.join(",")
-    };
-    if requested.filter_subject != effective_filter {
-        differences.push(ConfigDifference {
-            field: "filter_subject".to_string(),
-            requested: requested.filter_subject.clone(),
-            effective: effective_filter,
-        });
-    }
     if differences.is_empty() {
         return Ok(());
     }
@@ -2337,6 +2342,47 @@ struct WatchCtx {
     /// **reabrir el consumo** si el durable se borra con el `watch` abierto (`flux state resync`).
     stream_name: String,
     requested: consumer::pull::Config,
+    /// Hay un handler propio en curso (§5.5, regla 4).
+    busy: AtomicBool,
+}
+
+/// Lo que el bucle de [`crate::pull`] necesita saber de un `watch`.
+struct StateSink {
+    bus: Bus,
+    ctx: Arc<WatchCtx>,
+    handler: Arc<dyn StateHandler>,
+}
+
+impl crate::pull::Sink for StateSink {
+    fn dispatch<'a>(
+        &'a self,
+        msg: &'a async_nats::jetstream::Message,
+        stop: watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Disposition> {
+        Box::pin(async move {
+            self.ctx.busy.store(true, Ordering::SeqCst);
+            self.bus
+                .state_dispatch(msg, &self.ctx, self.handler.as_ref(), stop)
+                .await
+        })
+    }
+
+    fn reopen(&self) -> BoxFuture<'_, Result<crate::pull::PullConsumer, FluxError>> {
+        Box::pin(self.bus.reopen_state_consumer(&self.ctx))
+    }
+
+    fn label(&self) -> String {
+        format!("watch de {}", self.ctx.metric_subject)
+    }
+
+    /// La que lleva `pending == 0` cierra la foto, pero solo DESPUÉS de procesarla: `on_synced`
+    /// promete que el handler ya terminó con todo lo que había al abrir.
+    fn settled(&self, msg: &async_nats::jetstream::Message) {
+        self.ctx.busy.store(false, Ordering::SeqCst);
+        if msg.info().is_ok_and(|i| synced_after_delivery(i.pending)) {
+            self.ctx.gate.fire_logged(&self.bus);
+        }
+    }
 }
 
 impl State {
@@ -2406,7 +2452,15 @@ impl State {
 
         let service = &bus.inner.opts.service;
         let stream_name = c.stream_name();
-        let durable = state_durable_name(service, &c.name(), tenant.as_deref())?;
+        let mut durable = state_durable_name(service, &c.name(), tenant.as_deref())?;
+        if let Some(n) = opts.replica {
+            if n > 999 {
+                return Err(FluxError::Config(format!(
+                    "`replica` va de 0 a 999 (10-state.md §5.2), no {n}"
+                )));
+            }
+            durable = format!("{durable}__R{n}");
+        }
         let consumer_label = state_durable_name(service, &c.name(), None)?;
 
         let requested = consumer::pull::Config {
@@ -2459,11 +2513,6 @@ impl State {
             after_open().await;
         }
 
-        let messages = consumer
-            .messages()
-            .await
-            .map_err(|e| transport(format!("no se pudo iniciar el consumo de `{durable}`"), e))?;
-
         let ctx = Arc::new(WatchCtx {
             metric_subject: format!("state.{}", c.name()),
             durable: durable.clone(),
@@ -2475,11 +2524,12 @@ impl State {
             gate: Arc::clone(&gate),
             stream_name: stream_name.clone(),
             requested: requested.clone(),
+            busy: AtomicBool::new(false),
         });
 
         self.spawn_pending_poll(consumer.clone(), &ctx, &stop_tx);
-
-        self.spawn_watch_loop(messages, stop_rx, Arc::new(handler), ctx);
+        self.spawn_sync_poll(consumer.clone(), &ctx, &stop_tx);
+        self.spawn_watch_loop(consumer, stop_rx, Arc::new(handler), ctx);
 
         Ok(StateWatch {
             contract: c.name(),
@@ -2490,114 +2540,77 @@ impl State {
         })
     }
 
-    /// El bucle de consumo de un `watch`: una entrada a la vez, en el orden en que el broker las
-    /// entrega, hasta que se pide parar.
+    /// El bucle de consumo de un `watch`, el mismo de los eventos ([`crate::pull`]): una entrada a
+    /// la vez, en el orden en que el broker las entrega, hasta que se pide parar.
     ///
-    /// **Si el durable se borra con el `watch` abierto** (`flux state resync`: borrar y recrear), el
-    /// broker contesta al pull pendiente `409 Consumer Deleted`, y `async-nats` da por **terminado**
-    /// el flujo de mensajes (un `Err(ConsumerDeleted)` y después `None`). Este bucle trataba el
-    /// `None` como «me pidieron parar» y **salía en silencio**: un `watch` muerto que parecía vivo,
-    /// con la conexión sana y sin ningún error. Medido con nats-server 2.14.5 y `async-nats` 0.50:
-    /// **no recibía nada nunca** tras el `resync` (120 s de espera, y ni siquiera un `put` en vivo
-    /// posterior). Ahora se **reabre el consumo** ([`Bus::reopen_state_stream`]): se vuelve a
-    /// consultar el durable por su nombre —`CONSUMER.INFO`, que el observador ya tiene; **no** hace
+    /// **Si el durable se borra con el `watch` abierto** (`flux state resync`: borrar y recrear),
+    /// se vuelve a consultar por su nombre —`CONSUMER.INFO`, que el observador ya tiene; **no** hace
     /// falta `CONSUMER.CREATE`— y se vuelve a pedir. `on_synced` no se invoca de nuevo.
     fn spawn_watch_loop(
         &self,
-        mut messages: consumer::pull::Stream,
-        mut stop_rx: watch::Receiver<bool>,
+        consumer: consumer::Consumer<consumer::pull::Config>,
+        stop_rx: watch::Receiver<bool>,
         handler: Arc<dyn StateHandler>,
         ctx: Arc<WatchCtx>,
     ) {
-        let loop_bus = self.bus.clone();
-        let loop_ctx = ctx;
-        tokio::spawn(async move {
-            loop {
-                let next = tokio::select! {
-                    // `biased`: si se pidió parar, gana sobre un `None` que llega a la vez.
-                    biased;
-                    _ = stop_rx.changed() => break,
-                    next = messages.next() => next,
-                };
-                let msg = match next {
-                    Some(Ok(m)) => m,
-                    Some(Err(e)) if matches!(e.kind(), MessagesErrorKind::ConsumerDeleted) => {
-                        // El durable se borró bajo el watch: el flujo de async-nats ya terminó.
-                        match loop_bus
-                            .reopen_state_stream(&loop_ctx, &mut stop_rx, "se borró")
-                            .await
-                        {
-                            Some(reopened) => {
-                                messages = reopened;
-                                continue;
-                            }
-                            None => break,
-                        }
-                    }
-                    Some(Err(e)) => {
-                        // Un error del stream de mensajes NO debe romper el bucle:
-                        // async-nats reconecta por dentro.
-                        loop_bus.log(
-                            LogLevel::Error,
-                            &format!(
-                                "error leyendo de `{}`: {e}. El consumo continúa.",
-                                loop_ctx.durable
-                            ),
-                        );
-                        continue;
-                    }
-                    None => {
-                        // El flujo terminó sin que nadie pidiera parar. Salir aquí dejaría el
-                        // watch muerto en silencio; se reabre (con backoff, hasta que se pare).
-                        match loop_bus
-                            .reopen_state_stream(&loop_ctx, &mut stop_rx, "terminó")
-                            .await
-                        {
-                            Some(reopened) => {
-                                messages = reopened;
-                                continue;
-                            }
-                            None => break,
-                        }
-                    }
-                };
-
-                // La que lleva `pending == 0` cierra la foto, pero solo DESPUÉS de procesarla:
-                // `onSynced` promete que el handler ya terminó con todo lo que había al abrir.
-                let closes_the_snapshot =
-                    msg.info().is_ok_and(|i| synced_after_delivery(i.pending));
-
-                // Un pánico FUERA del handler rompería el bucle y el consumidor dejaría de
-                // consumir en silencio — el mismo bug que `subscribe` evita.
-                let dispatched =
-                    AssertUnwindSafe(loop_bus.state_dispatch(msg, &loop_ctx, handler.as_ref()))
-                        .catch_unwind()
-                        .await;
-                if dispatched.is_err() {
-                    loop_bus.log(
-                        LogLevel::Error,
-                        &format!(
-                            "pánico despachando `{}`. La entrada no se confirma y será \
-                             reentregada; el consumo continúa.",
-                            loop_ctx.metric_subject
-                        ),
-                    );
-                }
-                if closes_the_snapshot {
-                    loop_ctx.gate.fire_logged(&loop_bus);
-                }
-            }
+        let bus = self.bus.clone();
+        let sink = StateSink {
+            bus: bus.clone(),
+            ctx: Arc::clone(&ctx),
+            handler,
+        };
+        let task = tokio::spawn(async move {
+            crate::pull::run(
+                bus.clone(),
+                consumer,
+                DEFAULT_ACK_WAIT,
+                ctx.durable.clone(),
+                sink,
+                stop_rx,
+            )
+            .await;
             // El `pending` de un durable que se va no debe seguir sumando.
-            if let Some(rest) = loop_bus.inner.state_pending.forget(
-                &loop_ctx.metric_subject,
-                &loop_ctx.consumer_label,
-                &loop_ctx.durable,
+            if let Some(rest) = bus.inner.state_pending.forget(
+                &ctx.metric_subject,
+                &ctx.consumer_label,
+                &ctx.durable,
             ) {
-                loop_bus.inner.metrics.consumer_pending(
-                    &loop_ctx.metric_subject,
-                    &loop_ctx.consumer_label,
-                    rest,
-                );
+                bus.inner
+                    .metrics
+                    .consumer_pending(&ctx.metric_subject, &ctx.consumer_label, rest);
+            }
+        });
+        lock(&self.bus.inner.loops).push(task);
+    }
+
+    /// §5.5, regla 4: si lo pendiente lo está procesando **otra copia** del durable, a esta no le
+    /// llegará ninguna entrega con `pending == 0`. Mientras no esté sincronizada, se vuelve a
+    /// preguntar por el consumidor (A-272).
+    fn spawn_sync_poll(
+        &self,
+        consumer: consumer::Consumer<consumer::pull::Config>,
+        ctx: &Arc<WatchCtx>,
+        stop_tx: &watch::Sender<bool>,
+    ) {
+        let bus = self.bus.clone();
+        let ctx = Arc::clone(ctx);
+        let mut stop = stop_tx.subscribe();
+        tokio::spawn(async move {
+            while !ctx.gate.fired.load(Ordering::SeqCst) {
+                tokio::select! {
+                    () = crate::pull::stopped(&mut stop) => break,
+                    () = tokio::time::sleep(SYNC_POLL) => {}
+                }
+                if ctx.gate.fired.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(info) = consumer.get_info().await {
+                    if synced_at_open(info.num_pending, info.num_ack_pending)
+                        && !ctx.busy.load(Ordering::SeqCst)
+                    {
+                        ctx.gate.fire_logged(&bus);
+                    }
+                }
             }
         });
     }
@@ -2706,26 +2719,46 @@ impl State {
     /// El `DLQ_<DOM>` de un dominio con estado: `dlq.<dom>.>` **y** `dlq.state.<dom>.>`.
     ///
     /// Como los demás streams, se **comprueba** y solo se crea si no existe y la ACL lo permite
-    /// (una comodidad de desarrollo): en producción lo provisiona `flux provision`.
+    /// (una comodidad de desarrollo): en producción lo provisiona `flux provision`. Que exista no
+    /// basta: uno creado solo para eventos no captura la DLQ de estado, y el primer fallo no
+    /// tendría dónde guardarse.
     async fn ensure_state_dlq(&self, c: &StateContract) -> Result<(), FluxError> {
         let name = dlq_stream_name(&c.domain);
+        let wanted = format!("dlq.state.{}.>", c.domain);
+        // Se consulta siempre: la caché de `ensure` no sabe qué subjects captura, ni si alguien
+        // lo ha borrado desde entonces.
+        lock(&self.bus.inner.ensured).remove(&name);
         self.bus
             .ensure(
                 &name,
                 stream::Config {
                     name: name.clone(),
-                    subjects: vec![
-                        format!("dlq.{}.>", c.domain),
-                        format!("dlq.state.{}.>", c.domain),
-                    ],
+                    subjects: vec![format!("dlq.{}.>", c.domain), wanted.clone()],
                     storage: stream::StorageType::File,
                     retention: RetentionPolicy::Limits,
                     discard: DiscardPolicy::Old,
                     max_age: DLQ_STREAM_MAX_AGE,
+                    allow_message_ttl: true,
                     ..Default::default()
                 },
             )
+            .await?;
+        // `ensure` ya comprobó que se puede consultar.
+        let stream = self
+            .bus
+            .inner
+            .js
+            .get_stream(&name)
             .await
+            .map_err(|e| transport(format!("no se pudo consultar el stream `{name}`"), e))?;
+        let subjects = &stream.cached_info().config.subjects;
+        if subjects.iter().any(|s| covers(s, &wanted)) {
+            return Ok(());
+        }
+        Err(FluxError::Config(format!(
+            "el stream `{name}` no captura `{wanted}` (solo {subjects:?}): una entrada que fallara \
+             no tendría dónde guardarse. Actualízalo con `flux provision` (02-naming.md §3.3)"
+        )))
     }
 
     /// La segunda fuente de `flux_consumer_pending`: el sondeo periódico de `num_pending`
@@ -2737,8 +2770,8 @@ impl State {
         ctx: &Arc<WatchCtx>,
         stop_tx: &watch::Sender<bool>,
     ) {
-        let every = self.bus.inner.opts.pending_poll;
-        if every.is_zero() || self.bus.inner.opts.metrics.is_none() {
+        let every = pending_poll(self.bus.inner.opts.pending_poll);
+        if self.bus.inner.opts.metrics.is_none() {
             return;
         }
         let bus = self.bus.clone();
@@ -2764,6 +2797,19 @@ impl State {
 
 // ─── despacho ────────────────────────────────────────────────────────────────
 
+/// ¿Captura el patrón `stream_subject` todo lo que captura `wanted` (un patrón acabado en `>`)?
+fn covers(stream_subject: &str, wanted: &str) -> bool {
+    let mut have = stream_subject.split('.');
+    let mut want = wanted.split('.');
+    loop {
+        match (have.next(), want.next()) {
+            (Some(">"), Some(_)) | (None, None) => return true,
+            (Some(h), Some(w)) if h == w || (h == "*" && w != ">") => {}
+            _ => return false,
+        }
+    }
+}
+
 /// `(tenant, clave)` del subject de NATS de una entrada: los tokens 5.º y 6.º.
 fn subject_tokens(nats_subject: &str) -> (&str, &str) {
     let mut tokens = nats_subject.split('.').skip(4);
@@ -2774,107 +2820,26 @@ fn subject_tokens(nats_subject: &str) -> (&str, &str) {
 }
 
 impl Bus {
-    /// Vuelve a abrir el consumo de un durable que se borró bajo un `watch` (o cuyo flujo terminó).
-    ///
-    /// Reintenta con backoff (100 ms … 5 s, con jitter) hasta que el durable exista —`flux state
-    /// resync` lo recrea a continuación del borrado— o hasta que se pida parar (devuelve `None`).
-    /// Antes de consumir comprueba la configuración como al abrir: un durable recreado con otro
-    /// filtro entregaría las claves de otro tenant sin ningún error, y ese no se consume.
-    async fn reopen_state_stream(
+    /// Vuelve a consultar el durable de un `watch` por su nombre y comprueba su configuración como
+    /// al abrir: un durable recreado con otro filtro entregaría las claves de otro tenant sin
+    /// ningún error, y ese no se consume.
+    async fn reopen_state_consumer(
         &self,
         w: &WatchCtx,
-        stop: &mut watch::Receiver<bool>,
-        what: &str,
-    ) -> Option<consumer::pull::Stream> {
-        self.log(
-            LogLevel::Warn,
-            &format!(
-                "el durable `{}` {what} con el watch de {} abierto (¿`flux state resync`?): se \
-                 vuelve a abrir el consumo cuando exista de nuevo",
-                w.durable, w.metric_subject
-            ),
-        );
-        let mut attempt: u32 = 0;
-        let mut last_reason = String::new();
-        loop {
-            if *stop.borrow() {
-                break;
-            }
-            attempt = attempt.saturating_add(1);
-            let reopened: Result<consumer::pull::Stream, FluxError> = async {
-                // CONSUMER.INFO por su nombre: el observador ya lo tiene.
-                let consumer = self
-                    .inner
-                    .js
-                    .get_consumer_from_stream::<consumer::pull::Config, _, _>(
-                        &w.durable,
-                        &w.stream_name,
-                    )
-                    .await
-                    .map_err(|e| {
-                        transport(
-                            format!("no se pudo consultar el consumidor `{}`", w.durable),
-                            e,
-                        )
-                    })?;
-                assert_state_config_honored(
-                    &w.durable,
-                    &w.requested,
-                    &consumer.cached_info().config,
-                )?;
-                consumer.messages().await.map_err(|e| {
-                    transport(
-                        format!("no se pudo reiniciar el consumo de `{}`", w.durable),
-                        e,
-                    )
-                })
-            }
-            .await;
-            match reopened {
-                Ok(stream) => {
-                    self.log(
-                        LogLevel::Warn,
-                        &format!(
-                            "consumo de `{}` reabierto (intento {attempt}): se entregará la foto \
-                             otra vez",
-                            w.durable
-                        ),
-                    );
-                    return Some(stream);
-                }
-                Err(e) => {
-                    // `consumer not found` (10014): el resync está entre el borrado y la creación.
-                    // Se avisa la primera vez, cada 10 intentos y SIEMPRE que la causa cambia: un
-                    // durable recreado con otra configuración no es «aún no existe».
-                    let reason = crate::errors::describe(&e);
-                    if attempt == 1 || attempt.is_multiple_of(10) || reason != last_reason {
-                        self.log(
-                            LogLevel::Warn,
-                            &format!(
-                                "no se pudo reabrir el consumo de `{}` (intento {attempt}): {reason}. \
-                                 Se reintenta",
-                                w.durable
-                            ),
-                        );
-                        last_reason = reason;
-                    }
-                }
-            }
-            tokio::select! {
-                _ = stop.changed() => break,
-                () = tokio::time::sleep(crate::client::connect_backoff(attempt)) => {}
-            }
-        }
-        // Se pidió parar (`close()`, `unsubscribe()`) mientras se esperaba al durable: se dice, para que
-        // un reintento que se detiene no sea indistinguible de uno que sigue colgado.
-        self.log(
-            LogLevel::Warn,
-            &format!(
-                "el watch de {} se detuvo sin haber podido reabrir el consumo de `{}`",
-                w.metric_subject, w.durable
-            ),
-        );
-        None
+    ) -> Result<consumer::Consumer<consumer::pull::Config>, FluxError> {
+        let consumer: consumer::Consumer<consumer::pull::Config> = self
+            .inner
+            .js
+            .get_consumer_from_stream(&w.durable, &w.stream_name)
+            .await
+            .map_err(|e| {
+                transport(
+                    format!("no se pudo consultar el consumidor `{}`", w.durable),
+                    e,
+                )
+            })?;
+        assert_state_config_honored(&w.durable, &w.requested, &consumer.cached_info().config)?;
+        Ok(consumer)
     }
 
     /// Anota el `pending` de este durable y publica la **suma** de los de su serie.
@@ -2890,10 +2855,11 @@ impl Bus {
 
     async fn state_dispatch(
         &self,
-        msg: async_nats::jetstream::Message,
+        msg: &async_nats::jetstream::Message,
         w: &WatchCtx,
         handler: &dyn StateHandler,
-    ) {
+        stop: watch::Receiver<bool>,
+    ) -> Disposition {
         let info = msg.info().ok();
         let attempt = info
             .as_ref()
@@ -2909,9 +2875,9 @@ impl Bus {
         let incoming = match self.check_incoming(&w.contract, &subject, &msg.payload, revision) {
             Ok(i) => i,
             Err(reject) => {
-                self.state_reject(w, &msg, &subject, revision, attempt, reject)
+                return self
+                    .state_reject(w, msg, &subject, revision, attempt, reject, stop)
                     .await;
-                return;
             }
         };
         let Incoming {
@@ -2928,13 +2894,12 @@ impl Bus {
             durable: w.durable.clone(),
         };
         let outcome = self
-            .run_state_handler(handler, &msg, &event, entry, delivery)
+            .run_state_handler(handler, &event, entry, delivery)
             .await;
 
         let handler_err: HandlerError = match outcome {
             Ok(Ok(())) => {
                 // El SDK confirma cuando el handler termina SIN error, nunca antes.
-                let _ = msg.ack().await;
                 self.inner.metrics.event_consumed(
                     &w.metric_subject,
                     &w.consumer_label,
@@ -2949,7 +2914,7 @@ impl Bus {
                     &w.consumer_label,
                     inicio.elapsed().as_secs_f64(),
                 );
-                return;
+                return Disposition::Ack;
             }
             Ok(Err(e)) => e,
             Err(_) => Box::new(
@@ -2972,13 +2937,12 @@ impl Bus {
             self.inner
                 .metrics
                 .event_retried(&w.metric_subject, &w.consumer_label, attempt);
-            let _ = msg.ack_with(AckKind::Nak(Some(delay))).await;
-            return;
+            return Disposition::Nak(Some(delay));
         }
 
         self.state_route_to_dlq(
             w,
-            &msg,
+            msg,
             event,
             &key,
             revision,
@@ -2987,18 +2951,18 @@ impl Bus {
             attempt,
             inicio,
             signature_warning,
+            stop,
         )
-        .await;
+        .await
     }
 
-    /// Ejecuta el handler emitiendo WIP cada `ack_wait / 2` mientras siga vivo, con el contexto
-    /// del evento instalado para que un `publish` o un `put` a cualquier profundidad herede
-    /// `correlationid`, `causationid`, tenant y `traceparent`.
+    /// Ejecuta el handler con el contexto del evento instalado para que un `publish` o un `put` a
+    /// cualquier profundidad herede `correlationid`, `causationid`, tenant y `traceparent`. El
+    /// `WIP` lo manda el bucle ([`crate::pull`]).
     #[allow(clippy::type_complexity)]
     async fn run_state_handler(
         &self,
         handler: &dyn StateHandler,
-        msg: &async_nats::jetstream::Message,
         event: &Event,
         entry: StateEntry,
         delivery: Delivery,
@@ -3007,22 +2971,10 @@ impl Bus {
             Some(EventContext::from_event(event)),
             handler.call(entry, delivery),
         );
-        let call = AssertUnwindSafe(call).catch_unwind();
-        tokio::pin!(call);
-
-        let mut wip = tokio::time::interval(DEFAULT_ACK_WAIT / 2);
-        wip.tick().await; // el primer tick de un interval es inmediato
-
-        loop {
-            tokio::select! {
-                result = &mut call => return result,
-                _ = wip.tick() => {
-                    let _ = msg.ack_with(AckKind::Progress).await;
-                }
-            }
-        }
+        AssertUnwindSafe(call).catch_unwind().await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn state_reject(
         &self,
         w: &WatchCtx,
@@ -3031,15 +2983,16 @@ impl Bus {
         revision: u64,
         attempt: u32,
         reject: Reject,
-    ) {
+        stop: watch::Receiver<bool>,
+    ) -> Disposition {
         match reject {
             Reject::Unreadable(err) => {
-                self.state_poison(w, msg, subject, revision, attempt, None, err)
-                    .await;
+                self.state_poison(w, subject, revision, attempt, None, err, stop)
+                    .await
             }
             Reject::Poison(event, err) => {
-                self.state_poison(w, msg, subject, revision, attempt, Some(*event), err)
-                    .await;
+                self.state_poison(w, subject, revision, attempt, Some(*event), err, stop)
+                    .await
             }
             Reject::Permanent(event, err) => {
                 let event = *event;
@@ -3057,8 +3010,9 @@ impl Bus {
                     attempt,
                     Instant::now(),
                     false,
+                    stop,
                 )
-                .await;
+                .await
             }
         }
     }
@@ -3070,13 +3024,13 @@ impl Bus {
     async fn state_poison(
         &self,
         w: &WatchCtx,
-        msg: &async_nats::jetstream::Message,
         subject: &str,
         revision: u64,
         attempt: u32,
         original: Option<Event>,
         err: FluxError,
-    ) {
+        stop: watch::Receiver<bool>,
+    ) -> Disposition {
         let (tenant, key) = subject_tokens(subject);
         let code = err.code().unwrap_or("POISON").to_string();
 
@@ -3140,11 +3094,12 @@ impl Bus {
             });
         }
 
-        if self.publish_state_dlq(w, &dlq_event).await.is_err() {
-            // NO se hace term(): terminar aquí borraría la entrada sin haberla guardado.
-            return;
+        // NO se hace term() si no se guardó: terminar borraría la entrada sin rastro.
+        if self.publish_state_dlq(w, &dlq_event, attempt, stop).await {
+            Disposition::Term
+        } else {
+            Disposition::Leave
         }
-        let _ = msg.ack_with(AckKind::Term).await;
     }
 
     /// El sobre de un mensaje ilegible: no hay original que conservar, así que se sintetiza con
@@ -3173,28 +3128,29 @@ impl Bus {
     }
 
     /// Publica un evento de DLQ de estado en `dlq.state.<contrato>`, con `Nats-Msg-Id`
-    /// `dlq-<id>-<dlqconsumer>`. Si falla, lo registra y devuelve el error: quien llama **no**
-    /// termina el mensaje.
-    async fn publish_state_dlq(&self, w: &WatchCtx, dlq_event: &Event) -> Result<(), FluxError> {
-        let published = async {
-            let payload = serialize(dlq_event)?;
-            let msg_id = format!("dlq-{}-{}", dlq_event.id, w.durable);
-            self.publish_raw(&w.contract.dlq_subject(), payload, &msg_id)
-                .await
-        }
-        .await;
-        if let Err(e) = &published {
-            // Es preferible reprocesar una entrada que perderla sin rastro.
-            self.log(
-                LogLevel::Error,
-                &format!(
-                    "no se pudo enrutar a la DLQ de estado {}: {e}. El mensaje NO se termina; se \
-                     reentregará.",
-                    w.contract.dlq_subject()
-                ),
-            );
-        }
-        published
+    /// `dlq-<id>-<dlqconsumer>`, insistiendo como la de eventos. El estado no lleva `Nats-TTL`.
+    /// `false` si no se guardó: quien llama **no** termina el mensaje.
+    async fn publish_state_dlq(
+        &self,
+        w: &WatchCtx,
+        dlq_event: &Event,
+        delivered: u32,
+        stop: watch::Receiver<bool>,
+    ) -> bool {
+        let subject = w.contract.dlq_subject();
+        let payload = match serialize(dlq_event) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log(
+                    LogLevel::Error,
+                    &format!("el evento de DLQ de estado {subject} no se puede serializar: {e}"),
+                );
+                return false;
+            }
+        };
+        let msg_id = format!("dlq-{}-{}", dlq_event.id, w.durable);
+        self.publish_dlq_insisting(&subject, payload, &msg_id, None, delivered, stop)
+            .await
     }
 
     /// El final del despacho de una entrada que el handler (o una comprobación) rechazó para
@@ -3212,7 +3168,8 @@ impl Bus {
         attempt: u32,
         inicio: Instant,
         signature_warning: bool,
-    ) {
+        stop: watch::Receiver<bool>,
+    ) -> Disposition {
         let reason = DlqReason::from(c.class);
         let dlq_event = to_state_dlq_event(
             event,
@@ -3226,8 +3183,8 @@ impl Bus {
             },
             Utc::now(),
         );
-        if self.publish_state_dlq(w, &dlq_event).await.is_err() {
-            return;
+        if !self.publish_state_dlq(w, &dlq_event, attempt, stop).await {
+            return Disposition::Leave;
         }
 
         self.inner.metrics.event_consumed(
@@ -3266,7 +3223,7 @@ impl Bus {
                 c.code, w.metric_subject
             ),
         );
-        let _ = msg.ack_with(AckKind::Term).await;
+        Disposition::Term
     }
 }
 

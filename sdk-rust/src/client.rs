@@ -17,12 +17,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, ReplayPolicy};
-use async_nats::jetstream::context::{ConsumerInfoErrorKind, GetStreamErrorKind};
+use async_nats::jetstream::context::{
+    ConsumerInfoErrorKind, GetStreamErrorKind, PublishError, PublishErrorKind,
+};
 use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::stream::{DiscardPolicy, RetentionPolicy, StorageType};
-use async_nats::jetstream::{consumer, stream, AckKind, ErrorCode};
+use async_nats::jetstream::{consumer, stream, ErrorCode};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
@@ -42,11 +45,12 @@ use crate::metrics::{
     ConnectionState, ConsumeOutcome, DlqReasonLabel, MetricsSink, NoMetrics, PublishOutcome,
 };
 use crate::protocol::{
-    dlq_stream_name, dlq_subject, durable_name, inbox_prefix, parse_subject, source_uri,
-    stream_name, validate_service_name, ParsedSubject, CANONICAL_BACKOFF, DEFAULT_ACK_WAIT,
-    DEFAULT_MAX_ACK_PENDING, DEFAULT_MAX_DELIVER, DLQ_STREAM_MAX_AGE, DUPLICATE_WINDOW,
-    STREAM_MAX_AGE,
+    dlq_stream_name, dlq_subject, durable_name, inbox_prefix, is_kebab_lower, parse_subject,
+    source_uri, stream_name, validate_service_name, ParsedSubject, CANONICAL_BACKOFF,
+    DEFAULT_ACK_WAIT, DEFAULT_MAX_ACK_PENDING, DEFAULT_MAX_DELIVER, DLQ_STREAM_MAX_AGE,
+    DUPLICATE_WINDOW, MAX_MESSAGE_BYTES, MAX_PUBLISH_BYTES, STREAM_MAX_AGE,
 };
+use crate::pull::{BoxFuture, Disposition, SHUTDOWN_WAIT};
 use crate::security::{
     connect_error_detail, fatal_connect_kind, parse_violation, validate_nkey_seed, Denial,
     DenialLog, DeniedAction, FatalConnect, TlsOptions,
@@ -62,11 +66,28 @@ use crate::security::{
 /// una alerta de "consumidor atascado" que dispara a los 10 minutos.
 pub const DEFAULT_PENDING_POLL: Duration = Duration::from_secs(15);
 
+/// El intervalo efectivo: `0` es «el de siempre», no «nunca».
+pub(crate) fn pending_poll(configured: Duration) -> Duration {
+    if configured.is_zero() {
+        DEFAULT_PENDING_POLL
+    } else {
+        configured
+    }
+}
+
 /// Cuánto espera la sonda del permiso de pull (`Bus::ensure_pull_allowed`) antes de darse por
 /// no concluyente. Una respuesta o una denegación llegan en ~1 ms; 2 s solo se agotan con un
 /// broker que no contesta, y entonces `subscribe()` sigue —no poder comprobar un permiso no es
 /// lo mismo que no tenerlo— y avisa por el `logger`.
 const PULL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Margen para las cabeceras al medir si un evento de DLQ cabe en el broker.
+const DLQ_HEADER_ROOM: usize = 256;
+/// Espera entre intentos de publicar en la DLQ: de 0,25 s a 5 s — `errors.dlqDelivery`.
+const DLQ_RETRY_FIRST: Duration = Duration::from_millis(250);
+const DLQ_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Cuánto insiste en una entrega que no es la última antes de dejar la reentrega.
+const DLQ_PATIENCE: Duration = Duration::from_secs(15);
 
 /// Severidad de un mensaje del SDK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,8 +267,9 @@ pub struct ConnectOptions {
     /// Base para derivar `dataschema` cuando el subject no está en [`Self::schemas`].
     pub schema_base_url: Option<String>,
 
-    /// Cada cuánto preguntar al servidor el `num_pending` de cada consumidor.
-    /// [`Duration::ZERO`] lo desactiva. Default: 15 s.
+    /// Cada cuánto preguntar al servidor el `num_pending` de cada consumidor. Default: 15 s,
+    /// que es también lo que significa [`Duration::ZERO`]: el sondeo no se desactiva
+    /// (08-observability.md §2.3).
     ///
     /// No es un capricho de configuración: `flux_consumer_pending` tiene **dos** fuentes y
     /// un SDK L2 **DEBE** usar las dos, porque cada una falla justo donde la otra sirve
@@ -288,7 +310,7 @@ pub struct ConnectOptions {
 impl fmt::Debug for ConnectOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectOptions")
-            .field("servers", &self.servers)
+            .field("servers", &redact_servers(&self.servers))
             .field("service", &self.service)
             .field("environment", &self.environment)
             .field("version", &self.version)
@@ -303,6 +325,44 @@ impl fmt::Debug for ConnectOptions {
             .field("tls", &self.tls)
             .finish_non_exhaustive()
     }
+}
+
+/// La lista de servidores sin las credenciales que lleve en la URL (`nats://usuario:clave@host`):
+/// es lo único que puede salir en un `Debug`, un log o un error.
+pub(crate) fn redact_servers(servers: &str) -> String {
+    servers
+        .split(',')
+        .map(|address| {
+            let start = address.find("://").map_or(0, |i| i + 3);
+            // `rfind`: una clave puede llevar `@` o `/`, y la URL de un broker no tiene ruta.
+            match address[start..].rfind('@') {
+                Some(at) => format!("{}***{}", &address[..start], &address[start + at..]),
+                None => address.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Quita de un texto ajeno (un error de la librería) las credenciales de la lista de servidores.
+fn scrub(text: &str, servers: &str) -> String {
+    let mut clean = text.to_string();
+    for address in split_servers(servers) {
+        let rest = address
+            .find("://")
+            .map_or(&address[..], |i| &address[i + 3..]);
+        if let Some(at) = rest.rfind('@') {
+            let userinfo = &rest[..at];
+            // Con usuario y clave, la clave sola también; sin `:`, todo es un token.
+            let secret = userinfo.split_once(':').map_or(userinfo, |(_, p)| p);
+            for s in [userinfo, secret] {
+                if !s.is_empty() {
+                    clean = clean.replace(s, "***");
+                }
+            }
+        }
+    }
+    clean
 }
 
 /// Separa la lista de servidores de [`ConnectOptions::servers`]: por comas, sin espacios
@@ -444,7 +504,7 @@ impl ConnectOptions {
         self
     }
 
-    /// Cada cuánto sondear `num_pending`. [`Duration::ZERO`] lo desactiva
+    /// Cada cuánto sondear `num_pending`. [`Duration::ZERO`] es el default (15 s)
     /// — 08-observability.md §2.3.
     #[must_use]
     pub fn with_pending_poll(mut self, every: Duration) -> Self {
@@ -701,6 +761,76 @@ impl Subscription {
     }
 }
 
+/// Los dos nombres de un consumidor. La métrica lleva el durable **sin** el sufijo de tenant: un
+/// tenant nuevo no debe crear series (08-observability.md §2.2). El resto, el durable entero.
+struct ConsumerName {
+    durable: String,
+    label: String,
+}
+
+/// Lo único que se lee de un cuerpo que no es un evento válido.
+#[derive(serde::Deserialize)]
+struct DeclaredClass {
+    dataclassification: DataClassification,
+}
+
+/// Lo que el bucle de [`crate::pull`] necesita saber de una suscripción de eventos.
+struct EventSink {
+    bus: Bus,
+    subject: String,
+    name: ConsumerName,
+    handler: Arc<dyn Handler>,
+    tenant_filter: Option<String>,
+    stream_name: String,
+    requested: consumer::pull::Config,
+}
+
+impl crate::pull::Sink for EventSink {
+    fn dispatch<'a>(
+        &'a self,
+        msg: &'a async_nats::jetstream::Message,
+        stop: watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Disposition> {
+        Box::pin(self.bus.dispatch(
+            msg,
+            &self.subject,
+            &self.name,
+            self.handler.as_ref(),
+            self.tenant_filter.as_deref(),
+            stop,
+        ))
+    }
+
+    fn reopen(&self) -> BoxFuture<'_, Result<crate::pull::PullConsumer, FluxError>> {
+        Box::pin(async {
+            // Solo se consulta, no se crea: un durable recreado entregaría otra vez toda la
+            // historia (03-delivery.md §2.4).
+            let consumer: crate::pull::PullConsumer = self
+                .bus
+                .inner
+                .js
+                .get_consumer_from_stream(&self.name.durable, &self.stream_name)
+                .await
+                .map_err(|e| {
+                    transport(
+                        format!("no se pudo consultar el consumidor `{}`", self.name.durable),
+                        e,
+                    )
+                })?;
+            assert_config_honored(
+                &self.name.durable,
+                &self.requested,
+                &consumer.cached_info().config,
+            )?;
+            Ok(consumer)
+        })
+    }
+
+    fn label(&self) -> String {
+        format!("consumo de {}", self.subject)
+    }
+}
+
 // ─── Bus ─────────────────────────────────────────────────────────────────────
 
 // Los campos son `pub(crate)` porque el estado replicado ([`crate::state`]) es un módulo
@@ -720,8 +850,12 @@ pub(crate) struct BusInner {
     /// `None` cuando el modo es `Off`: en L2 no se compila ni un esquema.
     #[cfg(feature = "validation")]
     pub(crate) validator: Option<crate::validation::Validator>,
-    ensured: Mutex<HashSet<String>>,
+    pub(crate) ensured: Mutex<HashSet<String>>,
     pub(crate) stops: Mutex<Vec<watch::Sender<bool>>>,
+    /// Los bucles de consumo vivos: `close()` espera a que terminen.
+    pub(crate) loops: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// `true` cuando `close()` va a cerrar la conexión: nadie debe seguir esperando un acuse.
+    pub(crate) closing: watch::Sender<bool>,
     /// Denegaciones de permisos que el broker comunica por la conexión. Ver
     /// [`crate::security`]: sin esto, un permiso que falta es un timeout mudo.
     pub(crate) denials: Arc<DenialLog>,
@@ -834,10 +968,23 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
     let denials = Arc::new(DenialLog::new());
     let inbox = inbox_prefix(&opts.service);
 
+    let metrics: Arc<dyn MetricsSink> = opts
+        .metrics
+        .clone()
+        .unwrap_or_else(|| Arc::new(NoMetrics) as Arc<dyn MetricsSink>);
+    // `true` desde la primera conexión: antes de ella no hay nada que escalonar ni que anunciar.
+    let link = Arc::new(LinkState::default());
+
     let mut nats = async_nats::ConnectOptions::new()
         .name(format!("{}@{}", opts.service, opts.environment))
         // -1 en Go, None aquí: reconexión indefinida.
         .max_reconnects(None)
+        // Con jitter: sin él, todos los clientes de un broker que vuelve reconectan a la vez
+        // (03-delivery.md §6).
+        .reconnect_delay_callback({
+            let link = Arc::clone(&link);
+            move |attempts| link.reconnect_delay(attempts)
+        })
         // Inbox PRIVADO del servicio, siempre — 06-security.md §3. async-nats lo usa para
         // TODO lo que viaja por un inbox: las peticiones a la API de JetStream (la
         // multiplexión de `request`), las entregas de los consumidores pull y el acuse de
@@ -851,10 +998,15 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
             let denials = Arc::clone(&denials);
             let slow = Arc::new(SlowConsumerLog::default());
             let logger = opts.logger.clone();
+            let (link, metrics) = (Arc::clone(&link), Arc::clone(&metrics));
             move |event| {
                 let (denials, slow, logger) =
                     (Arc::clone(&denials), Arc::clone(&slow), logger.clone());
-                async move { handle_connection_event(&denials, &slow, logger.as_ref(), event) }
+                let (link, metrics) = (Arc::clone(&link), Arc::clone(&metrics));
+                async move {
+                    link.observe(&event, metrics.as_ref(), logger.as_ref());
+                    handle_connection_event(&denials, &slow, logger.as_ref(), event);
+                }
             }
         });
 
@@ -872,6 +1024,8 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
     }
 
     let client = open_connection(&nats, &opts, &servers).await?;
+    link.connected_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 
     let js = async_nats::jetstream::new(client.clone());
     let source = source_uri(&opts.environment, &opts.service);
@@ -880,10 +1034,6 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
     // cambiar bajo los pies de un consumidor en marcha.
     let classifier = Classifier::new(std::mem::take(&mut opts.classifier));
 
-    let metrics: Arc<dyn MetricsSink> = opts
-        .metrics
-        .clone()
-        .unwrap_or_else(|| Arc::new(NoMetrics) as Arc<dyn MetricsSink>);
     metrics.connection_state(ConnectionState::Connected);
 
     Ok(Bus {
@@ -902,12 +1052,64 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
             validator,
             ensured: Mutex::new(HashSet::new()),
             stops: Mutex::new(Vec::new()),
+            loops: Mutex::new(Vec::new()),
+            closing: watch::Sender::new(false),
             denials,
             inbox_prefix: inbox,
             state_pending: crate::state::PendingSum::default(),
             rpc: crate::rpc::RpcRegistry::default(),
         }),
     })
+}
+
+/// Lo que se sabe del enlace con el broker a lo largo de la vida del bus.
+#[derive(Default)]
+struct LinkState {
+    connected_once: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl LinkState {
+    fn reconnect_delay(&self, attempts: usize) -> Duration {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.connected_once.load(SeqCst) {
+            return Duration::ZERO;
+        }
+        connect_backoff(u32::try_from(attempts).unwrap_or(u32::MAX))
+    }
+
+    /// Cada caída y cada vuelta se anuncian: `flux_connection_state` fijo en `1` con el broker
+    /// muerto es peor que no tenerlo (08-observability.md §2.1).
+    fn observe(
+        &self,
+        event: &async_nats::Event,
+        metrics: &dyn MetricsSink,
+        logger: Option<&LogFn>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (state, message) = match event {
+            async_nats::Event::Disconnected => {
+                self.down.store(true, SeqCst);
+                (
+                    ConnectionState::Reconnecting,
+                    Some((
+                        LogLevel::Error,
+                        "se perdió la conexión con el broker: reconectando",
+                    )),
+                )
+            }
+            async_nats::Event::Connected if self.down.swap(false, SeqCst) => (
+                ConnectionState::Connected,
+                Some((LogLevel::Warn, "conexión con el broker restablecida")),
+            ),
+            async_nats::Event::Closed => (ConnectionState::Disconnected, None),
+            _ => return,
+        };
+        metrics.connection_state(state);
+        if let (Some(log), Some((level, text))) = (logger, message) {
+            log(level, &format!("[flux] {text}"));
+        }
+    }
 }
 
 /// Traduce [`Credentials`] a las del cliente de NATS, validando antes de tocar la red.
@@ -993,7 +1195,7 @@ async fn open_connection(
             Err(e) => e,
         };
         if let Some(fatal) = fatal_connect_kind(&err) {
-            return Err(fatal_connect_error(opts, fatal, err));
+            return Err(fatal_connect_error(opts, fatal, &err));
         }
         attempt = attempt.saturating_add(1);
         let wait = connect_backoff(attempt);
@@ -1001,8 +1203,9 @@ async fn open_connection(
             log(
                 LogLevel::Warn,
                 &format!(
-                    "[flux] el broker `{}` aún no responde ({err}). Reintento en {wait:?}",
-                    opts.servers
+                    "[flux] el broker `{}` aún no responde ({}). Reintento en {wait:?}",
+                    redact_servers(&opts.servers),
+                    scrub(&err.to_string(), &opts.servers)
                 ),
             );
         }
@@ -1030,22 +1233,22 @@ pub(crate) fn connect_backoff(attempt: u32) -> Duration {
 fn fatal_connect_error(
     opts: &ConnectOptions,
     fatal: FatalConnect,
-    err: async_nats::ConnectError,
+    err: &async_nats::ConnectError,
 ) -> FluxError {
     match fatal {
         FatalConnect::Rejected(reason) => FluxError::ConnectionRejected {
             reason,
-            servers: opts.servers.clone(),
-            detail: connect_error_detail(&err),
-            source: Box::new(err),
+            servers: redact_servers(&opts.servers),
+            detail: scrub(&connect_error_detail(err), &opts.servers),
+            source: scrub(&describe(err), &opts.servers).into(),
         },
         FatalConnect::BadServers => transport(
             format!(
                 "no se pudo conectar a `{}`: la lista de servidores no se entiende \
                  (`nats://host:4222`, o varias direcciones separadas por coma)",
-                opts.servers
+                redact_servers(&opts.servers)
             ),
-            err,
+            scrub(&describe(err), &opts.servers),
         ),
     }
 }
@@ -1067,26 +1270,41 @@ impl Bus {
         &self.inner.source
     }
 
-    /// Detiene las suscripciones y drena la conexión.
+    /// Para en orden y cierra — 03-delivery.md §2.5: las suscripciones y los `watch` dejan de
+    /// pedir, se **espera al handler en curso y a su `ack`** (hasta 25 s), lo pedido y sin empezar
+    /// vuelve con `nak` para que otra copia lo tome ya, y solo entonces se drena la conexión.
     ///
-    /// Drena en vez de cerrar: los acks pendientes no se pierden en silencio. Los **responders** de
-    /// petición/respuesta se paran antes —dejar de escuchar y esperar a lo que está en vuelo, hasta
-    /// 25 s—: cerrar la conexión de golpe pierde la petición que se atiende.
+    /// Los **responders** de petición/respuesta se paran a la vez, con el mismo tope.
     ///
     /// # Errores
     ///
     /// [`FluxError::Transport`] si el drenado falla.
     pub async fn close(&self) -> Result<(), FluxError> {
-        let stops: Vec<_> = {
-            let mut guard = lock(&self.inner.stops);
-            std::mem::take(&mut *guard)
-        };
+        let stops: Vec<_> = std::mem::take(&mut *lock(&self.inner.stops));
         for s in stops {
             let _ = s.send(true);
         }
-        // Los que responden peticiones, ANTES de cerrar: dejar de escuchar, esperar a lo que está en
-        // vuelo y solo entonces drenar. Cerrar de golpe pierde lo que se atiende (A-62, 11-request-reply.md §5.5).
-        self.inner.rpc.stop_all().await;
+        let loops: Vec<_> = std::mem::take(&mut *lock(&self.inner.loops));
+        // Un `close()` llamado desde un handler no puede esperarse a sí mismo.
+        let me = tokio::task::try_id();
+        let consumers = futures::future::join_all(loops.into_iter().filter(|t| Some(t.id()) != me));
+        // Los que responden peticiones, ANTES de cerrar: cerrar de golpe pierde lo que se atiende
+        // (A-62, 11-request-reply.md §5.5).
+        let (stopped, ()) = tokio::join!(
+            tokio::time::timeout(SHUTDOWN_WAIT + Duration::from_secs(1), consumers),
+            self.inner.rpc.stop_all()
+        );
+        if stopped.is_err() {
+            self.log(
+                LogLevel::Warn,
+                "hay un handler que no termina: se cierra sin su `ack` y su mensaje se reentregará",
+            );
+        }
+        self.inner.closing.send_replace(true);
+        // Los `ack` y `nak` de arriba están en la cola del cliente: hay que sacarlos antes.
+        if self.is_connected() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.inner.client.flush()).await;
+        }
         self.inner
             .metrics
             .connection_state(ConnectionState::Disconnected);
@@ -1263,7 +1481,20 @@ impl Bus {
                 return Err(e);
             }
         };
-        if let Err(e) = self.publish_raw(subject, payload, &event.id).await {
+        if payload.len() > MAX_PUBLISH_BYTES {
+            self.inner
+                .metrics
+                .event_published(subject, PublishOutcome::Error);
+            return Err(FluxError::Envelope(format!(
+                "evento de {} bytes supera el límite de publicación de {MAX_PUBLISH_BYTES} (1 MiB \
+                 menos 8 KiB, el sitio de las extensiones de la DLQ: un evento mayor no se podría \
+                 guardar allí). Aplica claim-check: sube el contenido y publica \
+                 {{uri, sha256, bytes}} (01-envelope.md §7)",
+                payload.len()
+            )));
+        }
+        let ttl = ttl_seconds(event.dataclassification);
+        if let Err(e) = self.publish_raw(subject, payload, &event.id, ttl).await {
             self.inner
                 .metrics
                 .event_published(subject, PublishOutcome::Error);
@@ -1275,7 +1506,7 @@ impl Bus {
         Ok(event)
     }
 
-    /// Publica por **JetStream** y espera el acuse.
+    /// Publica por **JetStream** y espera el acuse, **sin dejar la duda para quien llama**.
     ///
     /// Esperar el ack no es opcional: un `publish` de **core** NATS a un subject que
     /// ningún stream captura **no da ningún error** y el evento se evapora sin rastro.
@@ -1287,12 +1518,112 @@ impl Bus {
     /// broker por un corte de red y se reintenta no deja dos copias en el stream. **NO**
     /// deduplica reentregas de consumo: un `nak` reentrega el mismo mensaje con el mismo
     /// `Nats-Msg-Id` y eso es correcto y deseado — 03-delivery.md §3.
+    ///
+    /// # Un `Err` significa que no se ha publicado — 03-delivery.md §6
+    ///
+    /// `async-nats` guarda en una cola lo que se le entrega sin conexión y lo envía al volver, y
+    /// esa cola no se puede vaciar (A-267). De ahí las dos reglas: **sin conexión no se le entrega
+    /// nada** (`Err` al instante, 0 copias), y lo que ya se le ha entregado y se quedó sin acuse
+    /// **lo repite esta función** con el mismo `id` y los mismos bytes hasta que el broker
+    /// conteste. Por eso, si la conexión cae con una publicación en vuelo, tarda lo que tarde el
+    /// broker en volver. `close()` corta la espera: ese `Err` dice que el resultado se desconoce.
+    ///
+    /// Devuelve `true` si el broker lo descartó por duplicado **en el primer intento**: en un
+    /// reintento, «duplicado» es que el primero llegó.
     pub(crate) async fn publish_raw(
         &self,
         subject: &str,
         payload: Vec<u8>,
         message_id: &str,
-    ) -> Result<(), FluxError> {
+        ttl: Option<u64>,
+    ) -> Result<bool, FluxError> {
+        if !self.is_connected() {
+            return Err(transport(
+                format!(
+                    "sin conexión con el broker: no se ha publicado nada en `{subject}`, \
+                     vuelve a intentarlo cuando `is_connected()` lo diga"
+                ),
+                "el cliente está reconectando",
+            ));
+        }
+        let payload = bytes_of(payload);
+        let mut closing = self.inner.closing.subscribe();
+        let mut first = true;
+        let mut attempt: u32 = 0;
+        loop {
+            let failure = match self.publish_once(subject, &payload, message_id, ttl).await {
+                Ok(duplicate) => return Ok(first && duplicate),
+                Err(f) => f,
+            };
+            let unknown = match failure.fate {
+                Fate::NotStored => false,
+                // Con un intento anterior sin contestar, «nadie contesta» puede ser el broker
+                // todavía arrancando: no dice nada del primero.
+                Fate::Unreachable | Fate::NotSent => !first,
+                Fate::Unknown => true,
+            };
+            if !unknown {
+                return Err(failure.error);
+            }
+            if first {
+                self.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "publicación en `{subject}` sin acuse: {}. Se repite con el mismo `id` \
+                         hasta que el broker conteste",
+                        describe(&failure.error)
+                    ),
+                );
+                first = false;
+            }
+            attempt = attempt.saturating_add(1);
+            loop {
+                if *closing.borrow() {
+                    return Err(transport(
+                        format!(
+                            "el bus se cierra con la publicación en `{subject}` sin acuse: puede \
+                             haberse publicado o no"
+                        ),
+                        failure.error,
+                    ));
+                }
+                tokio::select! {
+                    _ = closing.changed() => {}
+                    () = tokio::time::sleep(connect_backoff(attempt)) => {
+                        if self.is_connected() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Un solo intento de publicación, diciendo qué se sabe del mensaje si falla.
+    /// `Ok(true)`: el stream ya tenía ese `Nats-Msg-Id`.
+    pub(crate) async fn publish_once(
+        &self,
+        subject: &str,
+        payload: &Bytes,
+        message_id: &str,
+        ttl: Option<u64>,
+    ) -> Result<bool, PublishFailure> {
+        let failed = |fate, error| PublishFailure { fate, error };
+        if !self.is_connected() {
+            return Err(failed(
+                Fate::NotSent,
+                transport(
+                    format!("no se ha publicado en `{subject}`: sin conexión con el broker"),
+                    "el cliente está reconectando",
+                ),
+            ));
+        }
+        let mut message = PublishMessage::build()
+            .payload(payload.clone())
+            .message_id(message_id);
+        if let Some(seconds) = ttl {
+            message = message.header("Nats-TTL", seconds.to_string());
+        }
         // Sin permiso de publicación sobre `subject` el broker descarta el mensaje y el
         // acuse nunca llega: el síntoma sería un timeout de hasta 30 s. La carrera con la
         // denegación lo convierte en un error que nombra el subject y la regla.
@@ -1301,32 +1632,68 @@ impl Bus {
                 let ack = self
                     .inner
                     .js
-                    .send_publish(
-                        subject.to_string(),
-                        PublishMessage::build()
-                            .payload(payload.into())
-                            .message_id(message_id),
-                    )
+                    .send_publish(subject.to_string(), message)
                     .await
-                    .map_err(|e| transport(format!("fallo al publicar en `{subject}`"), e))?;
-                ack.await.map_err(|e| {
-                    transport(
-                        format!("el stream no confirmó la publicación en `{subject}`"),
-                        e,
-                    )
-                })?;
-                Ok::<(), FluxError>(())
+                    .map_err(|e| {
+                        failed(
+                            Fate::NotSent,
+                            transport(format!("fallo al publicar en `{subject}`"), e),
+                        )
+                    })?;
+                match ack.await {
+                    Ok(ack) => Ok(ack.duplicate),
+                    Err(e) => Err(Self::ack_failure(subject, e)),
+                }
             })
             .await;
         match sent {
             Ok(result) => result,
-            Err(denial) => Err(permission_denied(
-                format!(
-                    "publicar en `{subject}`: solo el servicio dueño del dominio publica en él \
-                     y `dlq.<subject>` solo en lo que consume"
+            Err(denial) => Err(failed(
+                Fate::NotStored,
+                permission_denied(
+                    format!(
+                        "publicar en `{subject}`: solo el servicio dueño del dominio publica en él \
+                         y `dlq.<subject>` solo en lo que consume"
+                    ),
+                    &denial,
                 ),
-                &denial,
             )),
+        }
+    }
+
+    /// Qué se sabe de un mensaje cuyo acuse fue un error.
+    fn ack_failure(subject: &str, e: PublishError) -> PublishFailure {
+        let api = std::error::Error::source(&e)
+            .and_then(|s| s.downcast_ref::<async_nats::jetstream::Error>())
+            .map(|je| (je.error_code(), je.code()));
+        if api.is_some_and(|(code, _)| code == ErrorCode::MESSAGE_TTL_DISABLED) {
+            return PublishFailure {
+                fate: Fate::NotStored,
+                error: FluxError::NotProvisioned {
+                    kind: ResourceKind::Stream,
+                    name: stream_of(subject),
+                    denied: crate::errors::TTL_DISABLED.to_string(),
+                },
+            };
+        }
+        let fate = match (e.kind(), api) {
+            (PublishErrorKind::StreamNotFound, _) | (_, Some((_, 503))) => Fate::Unreachable,
+            (PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe, _) => Fate::Unknown,
+            (_, Some(_))
+            | (
+                PublishErrorKind::WrongLastMessageId
+                | PublishErrorKind::WrongLastSequence
+                | PublishErrorKind::MaxPayloadExceeded,
+                _,
+            ) => Fate::NotStored,
+            _ => Fate::Unknown,
+        };
+        PublishFailure {
+            fate,
+            error: transport(
+                format!("el stream no confirmó la publicación en `{subject}`"),
+                e,
+            ),
         }
     }
 
@@ -1433,12 +1800,22 @@ impl Bus {
             });
         }
 
+        if let Some(tenant) = &tenant_filter {
+            validate_tenant_filter(tenant)?;
+        }
+
         self.ensure_stream(&parsed).await?;
         self.ensure_dlq_stream(&parsed).await?;
 
-        let durable = match opts.durable.clone() {
-            Some(d) => d,
+        // Un durable compartido REPARTE: con filtro de tenant, cada tenant necesita el suyo, o
+        // una copia confirma y descarta lo que era de otra (A-261).
+        let label = match &opts.durable {
+            Some(d) => d.clone(),
             None => durable_name(&self.inner.opts.service, subject)?,
+        };
+        let durable = match (&opts.durable, &tenant_filter) {
+            (None, Some(tenant)) => format!("{label}__{}", tenant.replace('-', "_")),
+            _ => label.clone(),
         };
         let max_ack_pending = opts.max_ack_pending.unwrap_or(DEFAULT_MAX_ACK_PENDING);
 
@@ -1459,9 +1836,19 @@ impl Bus {
 
         let stream_name = stream_name(&parsed.domain);
         let js_stream = self.open_stream(&stream_name).await?;
+        // Quien no declaró el tenant en su manifiesto tiene una ACL para el durable sin sufijo.
+        let hint = tenant_filter
+            .as_deref()
+            .filter(|_| opts.durable.is_none())
+            .map(|tenant| tenant_durable_hint(subject, tenant));
+        let explain = |e: FluxError| match &hint {
+            Some(h) => e.with_hint(h),
+            None => e,
+        };
         let consumer = self
             .obtain_consumer(&js_stream, &stream_name, &durable, requested.clone())
-            .await?;
+            .await
+            .map_err(explain)?;
 
         // El servidor no siempre devuelve lo que se le pide. Requisito L2.
         assert_config_honored(&durable, &requested, &consumer.cached_info().config)?;
@@ -1469,69 +1856,45 @@ impl Bus {
         // Sin permiso de pull el consumidor queda inerte y PARECE sano: es el peor modo de
         // fallo, y se descubriría semanas después por la ausencia de eventos. 06-security.md
         // §3.7 manda fallar aquí, antes de arrancar nada.
-        self.ensure_pull_allowed(&stream_name, &durable).await?;
-
-        let mut messages = consumer
-            .messages()
+        self.ensure_pull_allowed(&stream_name, &durable)
             .await
-            .map_err(|e| transport(format!("no se pudo iniciar el consumo de `{durable}`"), e))?;
+            .map_err(explain)?;
 
-        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
         lock(&self.inner.stops).push(stop_tx.clone());
 
-        self.spawn_pending_poll(&js_stream, subject, &durable, &stop_tx);
+        self.spawn_pending_poll(&js_stream, subject, &durable, &label, &stop_tx);
 
+        let sink = EventSink {
+            bus: self.clone(),
+            subject: subject.to_string(),
+            name: ConsumerName {
+                durable: durable.clone(),
+                label: label.clone(),
+            },
+            handler: Arc::new(handler),
+            tenant_filter,
+            stream_name,
+            requested,
+        };
         let bus = self.clone();
-        let handler: Arc<dyn Handler> = Arc::new(handler);
-        let sub_subject = subject.to_string();
-        let sub_durable = durable.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let msg = tokio::select! {
-                    _ = stop_rx.changed() => break,
-                    next = messages.next() => match next {
-                        Some(Ok(m)) => m,
-                        Some(Err(e)) => {
-                            // Un error del stream de mensajes NO debe romper el bucle:
-                            // async-nats reconecta por dentro y aquí solo llegan cosas
-                            // como un heartbeat perdido. Salir dejaría un consumidor
-                            // muerto con is_connected() == true, que es peor que uno
-                            // que se cae.
-                            bus.log(LogLevel::Error, &format!(
-                                "error leyendo de `{sub_durable}`: {e}. El consumo continúa."
-                            ));
-                            continue;
-                        }
-                        None => break,
-                    },
-                };
-
-                // Sin este catch_unwind, un pánico FUERA del handler —por ejemplo al
-                // serializar el evento de DLQ— rompería el bucle y el consumidor dejaría
-                // de consumir EN SILENCIO. Es el bug que el SDK de Node tuvo con el
-                // `for await`, portado a la forma que toma en Rust.
-                let dispatched = AssertUnwindSafe(bus.dispatch(
-                    msg,
-                    &sub_subject,
-                    &sub_durable,
-                    handler.as_ref(),
-                    tenant_filter.as_deref(),
-                ))
-                .catch_unwind()
-                .await;
-
-                if dispatched.is_err() {
-                    bus.log(
-                        LogLevel::Error,
-                        &format!(
-                            "pánico despachando `{sub_subject}`. El mensaje no se confirma \
-                             y será reentregado; el consumo continúa."
-                        ),
-                    );
-                }
+        let (series, held) = (subject.to_string(), durable.clone());
+        let task = tokio::spawn(async move {
+            crate::pull::run(
+                bus.clone(),
+                consumer,
+                DEFAULT_ACK_WAIT,
+                held.clone(),
+                sink,
+                stop_rx,
+            )
+            .await;
+            // El `pending` de un durable que se va no debe seguir sumando.
+            if let Some(rest) = bus.inner.state_pending.forget(&series, &label, &held) {
+                bus.inner.metrics.consumer_pending(&series, &label, rest);
             }
         });
+        lock(&self.inner.loops).push(task);
 
         Ok(Subscription {
             subject: subject.to_string(),
@@ -1552,17 +1915,17 @@ impl Bus {
     ///
     /// El sondeo sigue corriendo y reporta el `num_pending` creciente. Ésa es la señal.
     ///
-    /// Se salta si no hay destino de métricas —la petición no le serviría a nadie— o si el
-    /// intervalo es cero.
+    /// Se salta si no hay destino de métricas: la petición no le serviría a nadie.
     fn spawn_pending_poll(
         &self,
         js_stream: &stream::Stream,
         subject: &str,
         durable: &str,
+        label: &str,
         stop_tx: &watch::Sender<bool>,
     ) {
-        let every = self.inner.opts.pending_poll;
-        if every.is_zero() || self.inner.opts.metrics.is_none() {
+        let every = pending_poll(self.inner.opts.pending_poll);
+        if self.inner.opts.metrics.is_none() {
             return;
         }
 
@@ -1571,6 +1934,8 @@ impl Bus {
         let mut stop = stop_tx.subscribe();
         let subject = subject.to_string();
         let durable = durable.to_string();
+        let label = label.to_string();
+        let bus = self.clone();
 
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
@@ -1585,7 +1950,13 @@ impl Bus {
                         // siguiente tick. Ni se propaga ni se registra: un broker con hipos
                         // llenaría el log de ruido y escondería los fallos de verdad.
                         if let Ok(info) = stream.consumer_info(&durable).await {
-                            metrics.consumer_pending(&subject, &durable, info.num_pending);
+                            let sum = bus.inner.state_pending.set(
+                                &subject,
+                                &label,
+                                &durable,
+                                info.num_pending,
+                            );
+                            metrics.consumer_pending(&subject, &label, sum);
                         }
                     }
                 }
@@ -1597,12 +1968,14 @@ impl Bus {
 
     async fn dispatch(
         &self,
-        msg: async_nats::jetstream::Message,
+        msg: &async_nats::jetstream::Message,
         subject: &str,
-        durable: &str,
+        name: &ConsumerName,
         handler: &dyn Handler,
         tenant_filter: Option<&str>,
-    ) {
+        stop: watch::Receiver<bool>,
+    ) -> Disposition {
+        let durable = name.durable.as_str();
         let info = msg.info().ok();
         // `delivered` empieza en 1 en la primera entrega, no en 0.
         let attempt = info
@@ -1612,9 +1985,13 @@ impl Bus {
         // La única señal que delata a un consumidor cuyo bucle murió: la conexión sigue
         // sana y solo el crecimiento de `pending` lo evidencia — 08-observability.md §4.
         if let Some(i) = &info {
-            self.inner
-                .metrics
-                .consumer_pending(subject, durable, i.pending);
+            self.inner.metrics.consumer_pending(
+                subject,
+                &name.label,
+                self.inner
+                    .state_pending
+                    .set(subject, &name.label, durable, i.pending),
+            );
         }
 
         // POISON se detecta ANTES del handler: el mensaje no es interpretable, así que el
@@ -1622,8 +1999,7 @@ impl Bus {
         let event = match parse_event(&msg.payload) {
             Ok(e) => e,
             Err(err) => {
-                self.handle_poison(subject, durable, &msg, err).await;
-                return;
+                return self.handle_poison(subject, name, msg, err, stop).await;
             }
         };
 
@@ -1631,8 +2007,7 @@ impl Bus {
         // nosotros. Se ACKea y se descarta — 09-multitenancy.md §3.
         if let Some(want) = tenant_filter {
             if event.tenantid != want {
-                let _ = msg.ack().await;
-                return;
+                return Disposition::Ack;
             }
         }
 
@@ -1645,19 +2020,17 @@ impl Bus {
 
         let inicio = std::time::Instant::now();
 
-        let (signature_warning, outcome) =
-            self.verify_and_run(handler, &msg, &event, delivery).await;
+        let (signature_warning, outcome) = self.verify_and_run(handler, &event, delivery).await;
 
         let handler_err: HandlerError = match outcome {
             Ok(Ok(())) => {
-                let _ = msg.ack().await;
                 // El aviso de firma GANA sobre el `ok`: el evento se procesó, sí, pero la
                 // pregunta que hay que poder responder antes de pasar a `require` es
                 // cuántos eventos siguen sin firmar. Contarlo como `ok` la borraría, y
                 // contarlo dos veces rompería `sum by (outcome) == total consumido`.
                 self.inner.metrics.event_consumed(
                     subject,
-                    durable,
+                    &name.label,
                     if signature_warning {
                         ConsumeOutcome::InvalidSignature
                     } else {
@@ -1666,10 +2039,10 @@ impl Bus {
                 );
                 self.inner.metrics.handler_duration(
                     subject,
-                    durable,
+                    &name.label,
                     inicio.elapsed().as_secs_f64(),
                 );
-                return;
+                return Disposition::Ack;
             }
             Ok(Err(e)) => e,
             // Un pánico es un bug del consumidor, y reintentarlo cinco veces no lo
@@ -1695,23 +2068,25 @@ impl Bus {
                     c.code, delay
                 ),
             );
-            self.inner.metrics.event_retried(subject, durable, attempt);
-            let _ = msg.ack_with(AckKind::Nak(Some(delay))).await;
-            return;
+            self.inner
+                .metrics
+                .event_retried(subject, &name.label, attempt);
+            return Disposition::Nak(Some(delay));
         }
 
         self.route_to_dlq(
             msg,
             subject,
-            durable,
+            name,
             event,
             &handler_err,
             &c,
             attempt,
             inicio,
             signature_warning,
+            stop,
         )
-        .await;
+        .await
     }
 
     /// Verifica la firma y ejecuta el handler.
@@ -1729,7 +2104,6 @@ impl Bus {
     async fn verify_and_run(
         &self,
         handler: &dyn Handler,
-        msg: &async_nats::jetstream::Message,
         event: &Event,
         delivery: Delivery,
     ) -> (bool, Result<HandlerResult, Box<dyn std::any::Any + Send>>) {
@@ -1756,7 +2130,7 @@ impl Bus {
 
         (
             signature_warning,
-            self.run_handler(handler, msg, event, delivery).await,
+            self.run_handler(handler, event, delivery).await,
         )
     }
 
@@ -1780,7 +2154,7 @@ impl Bus {
         if self.inner.opts.validation.on_consume {
             if let Some(validator) = &self.inner.validator {
                 validator
-                    .validate(event, subject)
+                    .validate_read(event, subject)
                     .map_err(|e| Box::new(e) as HandlerError)?;
             }
         }
@@ -1797,39 +2171,29 @@ impl Bus {
     #[allow(clippy::too_many_arguments)]
     async fn route_to_dlq(
         &self,
-        msg: async_nats::jetstream::Message,
+        msg: &async_nats::jetstream::Message,
         subject: &str,
-        durable: &str,
+        name: &ConsumerName,
         event: Event,
         handler_err: &HandlerError,
         c: &Classification,
         attempt: u32,
         inicio: std::time::Instant,
         signature_warning: bool,
-    ) {
+        stop: watch::Receiver<bool>,
+    ) -> Disposition {
+        let durable = name.durable.as_str();
         let reason = DlqReason::from(c.class);
         let error_text = format!("{}: {}", c.code, describe(handler_err.as_ref()));
 
-        let dlq_event = match self
-            .send_to_dlq(subject, event, durable, attempt, reason, error_text)
+        let Some(dlq_event) = self
+            .send_to_dlq(
+                msg, subject, event, durable, attempt, reason, error_text, stop,
+            )
             .await
-        {
-            Ok(e) => e,
-            Err(e) => {
-                // **NO** se hace term(): terminar aquí borraría el evento sin haberlo
-                // guardado en ningún sitio. Se deja reentregar — es preferible
-                // reprocesar un evento que perderlo sin rastro. La causa suele ser un
-                // problema del broker, no del evento.
-                self.log(
-                    LogLevel::Error,
-                    &format!(
-                        "no se pudo enrutar a la DLQ {}: {e}. El mensaje NO se termina; \
-                         se reentregará.",
-                        dlq_subject(subject)
-                    ),
-                );
-                return;
-            }
+        else {
+            // **NO** se hace term(): terminar aquí borraría el evento sin haberlo guardado.
+            return Disposition::Leave;
         };
 
         // `invalid_signature` no es una clase de error aparte —un fallo de firma es POISON,
@@ -1846,7 +2210,7 @@ impl Bus {
         // "mi lógica de negocio rechazó el evento". Son dos preguntas con dos dueños.
         self.inner.metrics.event_consumed(
             subject,
-            durable,
+            &name.label,
             if signature_warning || is_signature_code(&c.code) {
                 ConsumeOutcome::InvalidSignature
             } else if is_schema_code(&c.code) {
@@ -1857,10 +2221,10 @@ impl Bus {
         );
         self.inner
             .metrics
-            .event_dlq(subject, durable, DlqReasonLabel::from(reason), &c.code);
+            .event_dlq(subject, &name.label, DlqReasonLabel::from(reason), &c.code);
         self.inner
             .metrics
-            .handler_duration(subject, durable, inicio.elapsed().as_secs_f64());
+            .handler_duration(subject, &name.label, inicio.elapsed().as_secs_f64());
 
         if let Some(cb) = &self.inner.opts.on_dlq {
             cb(DlqEventInfo {
@@ -1877,65 +2241,44 @@ impl Bus {
                 describe(handler_err.as_ref())
             ),
         );
-        let _ = msg.ack_with(AckKind::Term).await;
+        Disposition::Term
     }
 
-    /// Ejecuta el handler emitiendo WIP cada `ack_wait / 2` mientras siga vivo.
-    ///
-    /// El WIP resetea el temporizador de reentrega en el servidor y evita que el mismo
-    /// evento se ejecute en concurrencia consigo mismo. Cada `ack_wait / 2` para que un
-    /// ciclo perdido no agote el plazo — 03-delivery.md §2.1.
-    ///
-    /// Va en el mismo task que el handler —con `select!` en vez de un task aparte— para
-    /// no tener que clonar el mensaje ni coordinar la parada del ticker: cuando el
-    /// handler termina, el bucle sale y el ticker muere con él.
+    /// Ejecuta el handler con el contexto del evento entrante instalado, de modo que un
+    /// `publish()` a cualquier profundidad de la pila herede `correlationid` y `traceparent`
+    /// sin que nadie pase nada — ver el módulo `context`. El `WIP` lo manda el bucle
+    /// ([`crate::pull`]) por este mensaje y por todos los que esperan.
     #[allow(clippy::type_complexity)]
     async fn run_handler(
         &self,
         handler: &dyn Handler,
-        msg: &async_nats::jetstream::Message,
         event: &Event,
         delivery: Delivery,
     ) -> Result<HandlerResult, Box<dyn std::any::Any + Send>> {
-        // El contexto del evento entrante se instala aquí, de modo que un publish() a
-        // cualquier profundidad de la pila hereda correlationid y traceparent sin que
-        // nadie pase nada — ver el módulo `context`.
         let call = context::scope(
             Some(EventContext::from_event(event)),
             handler.call(event.clone(), delivery),
         );
-        let call = AssertUnwindSafe(call).catch_unwind();
-        tokio::pin!(call);
-
-        let mut wip = tokio::time::interval(DEFAULT_ACK_WAIT / 2);
-        wip.tick().await; // el primer tick de un interval es inmediato
-
-        loop {
-            tokio::select! {
-                result = &mut call => return result,
-                _ = wip.tick() => {
-                    // Un error aquí significa que el mensaje ya está resuelto.
-                    let _ = msg.ack_with(AckKind::Progress).await;
-                }
-            }
-        }
+        AssertUnwindSafe(call).catch_unwind().await
     }
 
     async fn handle_poison(
         &self,
         subject: &str,
-        durable: &str,
+        name: &ConsumerName,
         msg: &async_nats::jetstream::Message,
         err: FluxError,
-    ) {
+        stop: watch::Receiver<bool>,
+    ) -> Disposition {
+        let durable = name.durable.as_str();
         let text = describe(&err);
         let code = err.code().unwrap_or("POISON").to_string();
         self.inner
             .metrics
-            .event_consumed(subject, durable, ConsumeOutcome::Poison);
+            .event_consumed(subject, &name.label, ConsumeOutcome::Poison);
         self.inner
             .metrics
-            .event_dlq(subject, durable, DlqReasonLabel::Poison, &code);
+            .event_dlq(subject, &name.label, DlqReasonLabel::Poison, &code);
         self.log(LogLevel::Error, &format!("POISON en {subject}: {text}"));
         if let Some(cb) = &self.inner.opts.on_poison {
             cb(PoisonInfo {
@@ -1944,33 +2287,32 @@ impl Bus {
                 raw: msg.payload.to_vec(),
             });
         }
-        if let Err(e) = self
-            .send_raw_to_dlq(subject, &msg.payload, durable, &text)
+        // Igual que arriba: no se termina lo que no se ha llegado a guardar.
+        if self
+            .send_raw_to_dlq(subject, msg, durable, &text, stop)
             .await
         {
-            // Igual que arriba: no se termina lo que no se ha llegado a guardar.
-            self.log(
-                LogLevel::Error,
-                &format!(
-                    "no se pudo guardar el POISON de {subject} en la DLQ: {e}. Se reentregará."
-                ),
-            );
-            return;
+            Disposition::Term
+        } else {
+            Disposition::Leave
         }
-        let _ = msg.ack_with(AckKind::Term).await;
     }
 
-    /// Publica el CloudEvent original **íntegro** más las extensiones `dlq*`.
+    /// Publica el CloudEvent original **íntegro** más las extensiones `dlq*`. `None` si no se
+    /// pudo guardar.
+    #[allow(clippy::too_many_arguments)]
     async fn send_to_dlq(
         &self,
+        msg: &async_nats::jetstream::Message,
         subject: &str,
         event: Event,
         consumer: &str,
         attempts: u32,
         reason: DlqReason,
         error: String,
-    ) -> Result<Event, FluxError> {
-        let dlq_event = to_dlq_event(
+        stop: watch::Receiver<bool>,
+    ) -> Option<Event> {
+        let mut dlq_event = to_dlq_event(
             event,
             &DlqInfo {
                 reason,
@@ -1980,13 +2322,58 @@ impl Bus {
             },
             Utc::now(),
         );
-        let payload = serialize(&dlq_event)?;
-        // El msgID incluye el consumidor: dos consumidores distintos del mismo evento
-        // producen dos entradas de DLQ, y son dos hechos distintos.
-        let msg_id = format!("dlq-{}-{consumer}", dlq_event.id);
-        self.publish_raw(&dlq_subject(subject), payload, &msg_id)
-            .await?;
-        Ok(dlq_event)
+        let (sequence, delivered) = position(msg);
+        let fits = |e: &Event| {
+            serialize(e).ok().filter(|p| {
+                let limit = self
+                    .inner
+                    .client
+                    .try_server_info()
+                    .map_or(MAX_MESSAGE_BYTES, |i| i.max_payload.min(MAX_MESSAGE_BYTES));
+                // Las cabeceras también cuentan para el broker.
+                p.len() + DLQ_HEADER_ROOM <= limit
+            })
+        };
+        let payload = if let Some(p) = fits(&dlq_event) {
+            p
+        } else {
+            // No cabe: se guarda sin `data`, que sigue en su stream — 04-errors.md §3.1.
+            let stream = parse_subject(subject)
+                .map(|p| stream_name(&p.domain))
+                .unwrap_or_default();
+            dlq_event.data = serde_json::value::to_raw_value(&json!({
+                "omitido": "data",
+                "stream": stream,
+                "seq": sequence,
+                "bytes": dlq_event.data.get().len(),
+            }))
+            .ok()?;
+            match serialize(&dlq_event) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.log(
+                        LogLevel::Error,
+                        &format!("el evento de DLQ de {subject} no se puede serializar: {e}"),
+                    );
+                    return None;
+                }
+            }
+        };
+        // El msgID incluye el consumidor —dos consumidores del mismo evento son dos hechos— y la
+        // secuencia: un evento reproducido que vuelve a fallar es otro hecho, y sin ella el
+        // broker lo descartaría por duplicado.
+        let msg_id = format!("dlq-{}-{consumer}-{sequence}", dlq_event.id);
+        let saved = self
+            .publish_dlq_insisting(
+                &dlq_subject(subject),
+                payload,
+                &msg_id,
+                ttl_seconds(dlq_event.dataclassification),
+                delivered,
+                stop,
+            )
+            .await;
+        saved.then_some(dlq_event)
     }
 
     /// Guarda un mensaje ininterpretable.
@@ -1997,10 +2384,48 @@ impl Bus {
     async fn send_raw_to_dlq(
         &self,
         subject: &str,
+        msg: &async_nats::jetstream::Message,
+        consumer: &str,
+        error: &str,
+        stop: watch::Receiver<bool>,
+    ) -> bool {
+        let (sequence, delivered) = position(msg);
+        let envelope = self.poison_envelope(subject, &msg.payload, consumer, error);
+        let (ttl, payload) =
+            match envelope.and_then(|e| Ok((ttl_seconds(e.dataclassification), serialize(&e)?))) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.log(
+                        LogLevel::Error,
+                        &format!("no se pudo construir el POISON de {subject}: {e}"),
+                    );
+                    return false;
+                }
+            };
+        self.publish_dlq_insisting(
+            &dlq_subject(subject),
+            payload,
+            // Del mensaje y no del sobre, cuyo `id` es nuevo en cada reentrega.
+            &format!(
+                "poison-{}-{consumer}-{sequence}",
+                parse_subject(subject)
+                    .map(|p| stream_name(&p.domain))
+                    .unwrap_or_default()
+            ),
+            ttl,
+            delivered,
+            stop,
+        )
+        .await
+    }
+
+    fn poison_envelope(
+        &self,
+        subject: &str,
         raw: &[u8],
         consumer: &str,
         error: &str,
-    ) -> Result<(), FluxError> {
+    ) -> Result<Event, FluxError> {
         let event_id = Uuid::now_v7().to_string();
         let now = format_time(Utc::now());
 
@@ -2021,9 +2446,12 @@ impl Bus {
             source: self.inner.source.clone(),
             producerversion: self.inner.opts.version.clone(),
             tenantid: "system".to_string(),
-            dataclassification: DataClassification::Internal,
+            // Se guarda el cuerpo entero: lleva la clasificación que ese cuerpo declare y, si no
+            // se puede leer, `confidential`, porque no se sabe qué hay dentro (06-security.md §5).
+            dataclassification: serde_json::from_slice::<DeclaredClass>(raw)
+                .map_or(DataClassification::Confidential, |d| d.dataclassification),
             dataschema: "https://schemas.internal/system/poison/capturado/1.0.0.json".to_string(),
-            correlationid: event_id.clone(),
+            correlationid: event_id,
             time: None,
             aggregate_id: None,
             causationid: None,
@@ -2037,14 +2465,67 @@ impl Bus {
         // 1024 BYTES UTF-8 sin partir un carácter (04-errors.md §3), no 1024 caracteres.
         envelope.dlqerror = Some(crate::envelope::truncate_utf8_bytes(error, 1024));
         envelope.dlqtime = Some(now);
+        Ok(envelope)
+    }
 
-        let payload = serialize(&envelope)?;
-        self.publish_raw(
-            &dlq_subject(subject),
-            payload,
-            &format!("poison-{event_id}"),
-        )
-        .await
+    /// Publica en la DLQ **insistiendo** — 04-errors.md §3.1. En la última entrega JetStream no
+    /// devuelve el mensaje pase lo que pase: rendirse sería perderlo. Antes de la última se
+    /// desiste a los ~15 s y se deja la reentrega. Mientras tanto el bucle manda `WIP`.
+    ///
+    /// `false` si no se guardó: el mensaje **no** se termina.
+    pub(crate) async fn publish_dlq_insisting(
+        &self,
+        subject: &str,
+        payload: Vec<u8>,
+        msg_id: &str,
+        ttl: Option<u64>,
+        delivered: u32,
+        mut stop: watch::Receiver<bool>,
+    ) -> bool {
+        let last = delivered >= DEFAULT_MAX_DELIVER;
+        let started = tokio::time::Instant::now();
+        let payload = bytes_of(payload);
+        let mut wait = DLQ_RETRY_FIRST;
+        let mut tries: u32 = 0;
+        loop {
+            tries += 1;
+            let error = match self.publish_once(subject, &payload, msg_id, ttl).await {
+                Ok(_) => return true,
+                Err(f) => f.error,
+            };
+            let give_up = *stop.borrow() || (!last && started.elapsed() >= DLQ_PATIENCE);
+            if tries == 1 || tries.is_multiple_of(10) || give_up {
+                let next = match (last, give_up) {
+                    (false, false) => "Se reintenta; el mensaje NO se termina",
+                    (false, true) => "El mensaje NO se termina: se reentregará",
+                    (true, false) => "Última entrega: se reintenta la DLQ hasta conseguirlo",
+                    (true, true) => {
+                        "Última entrega y el servicio se para: JetStream no lo volverá a \
+                         entregar; recupéralo con `flux dlq rescue`"
+                    }
+                };
+                self.log(
+                    LogLevel::Error,
+                    &format!(
+                        "no se pudo enrutar a la DLQ{} {subject} (intento {tries}): {}. {next}",
+                        if subject.starts_with("dlq.state.") {
+                            " de estado"
+                        } else {
+                            ""
+                        },
+                        describe(&error)
+                    ),
+                );
+            }
+            if give_up {
+                return false;
+            }
+            tokio::select! {
+                () = crate::pull::stopped(&mut stop) => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(DLQ_RETRY_MAX);
+        }
     }
 
     // ─── provisión de streams ────────────────────────────────────────────────
@@ -2064,6 +2545,8 @@ impl Bus {
                 max_age: STREAM_MAX_AGE,
                 // Duplicates solo aplica a publicaciones. Ver DUPLICATE_WINDOW.
                 duplicate_window: DUPLICATE_WINDOW,
+                // Sin él el broker rechaza un mensaje con `Nats-TTL` — 02-naming.md §3.3.
+                allow_message_ttl: true,
                 ..Default::default()
             },
         )
@@ -2083,6 +2566,7 @@ impl Bus {
                 retention: RetentionPolicy::Limits,
                 discard: DiscardPolicy::Old,
                 max_age: DLQ_STREAM_MAX_AGE,
+                allow_message_ttl: true,
                 ..Default::default()
             },
         )
@@ -2467,6 +2951,12 @@ impl Bus {
     /// El replay es exactamente "borrar las extensiones `dlq*` y republicar" — el mismo
     /// `jq 'del(.dlq*)'` de 04-errors.md §4.1 — y **conserva el `id` original**.
     ///
+    /// El `Nats-Msg-Id` **no** es el `id`: con él, el broker descartaría por duplicado todo lo
+    /// reproducido a menos de 2 minutos de publicarse, que es cuando se reproduce un fallo recién
+    /// arreglado. Si conoces la secuencia del mensaje en la DLQ, usa
+    /// [`Bus::replay_from_dlq_at`]: con ella, repetir la orden dentro de la ventana no publica dos
+    /// veces.
+    ///
     /// Antes de llamar a esto, **dos comprobaciones obligatorias**:
     ///
     /// 1. **¿Se ha arreglado la causa?** Reproducir contra el mismo bug devuelve el evento
@@ -2478,15 +2968,61 @@ impl Bus {
     ///
     /// # Errores
     ///
-    /// [`FluxError::InvalidSubject`] si el `type` del evento no es parseable, y
-    /// [`FluxError::Transport`] si la republicación falla.
+    /// [`FluxError::ReservedDomain`] si el evento es de un dominio reservado (un POISON, una
+    /// entrada de la DLQ de estado), [`FluxError::InvalidSubject`] si el `type` no es parseable,
+    /// [`FluxError::Envelope`] si se guardó sin su `data`, y [`FluxError::Transport`] si la
+    /// republicación falla o el broker la descarta por duplicada.
     pub async fn replay_from_dlq(&self, event: Event) -> Result<Event, FluxError> {
+        let unique = Uuid::now_v7().to_string();
+        self.replay(event, &unique).await
+    }
+
+    /// Como [`Bus::replay_from_dlq`], con la secuencia del mensaje **en el stream de la DLQ**:
+    /// `Nats-Msg-Id` = `replay-<secuencia>-<id>` (04-errors.md §4.1).
+    ///
+    /// # Errores
+    ///
+    /// Los de [`Bus::replay_from_dlq`].
+    pub async fn replay_from_dlq_at(
+        &self,
+        event: Event,
+        dlq_sequence: u64,
+    ) -> Result<Event, FluxError> {
+        self.replay(event, &dlq_sequence.to_string()).await
+    }
+
+    async fn replay(&self, event: Event, discriminator: &str) -> Result<Event, FluxError> {
+        // Se mira el `type` antes de parsearlo: el de un estado tiene otra forma.
+        if let Some(rest) = event.event_type.strip_prefix("com.flux.") {
+            crate::state::reject_reserved_domain(rest)?;
+        }
         let subject = event.parsed_type()?.subject();
+        if serde_json::from_str::<serde_json::Value>(event.data.get())
+            .is_ok_and(|d| d.get("omitido").is_some_and(|v| v == "data"))
+        {
+            return Err(FluxError::Envelope(format!(
+                "el evento `{}` se guardó en la DLQ sin su `data` porque no cabía: reproducirlo \
+                 publicaría ese aviso como si fuera el hecho. El original sigue en el stream y la \
+                 secuencia que dice su `data`",
+                event.id
+            )));
+        }
         let clean = strip_dlq_extensions(event);
         let payload = serialize(&clean)?;
-        // El id original se CONSERVA: regenerarlo rompería la idempotencia de todos los
+        let msg_id = format!("replay-{discriminator}-{}", clean.id);
+        // El id del sobre se CONSERVA: regenerarlo rompería la idempotencia de todos los
         // consumidores aguas abajo y convertiría una recuperación en un incidente nuevo.
-        self.publish_raw(&subject, payload, &clean.id).await?;
+        let ttl = ttl_seconds(clean.dataclassification);
+        if self.publish_raw(&subject, payload, &msg_id, ttl).await? {
+            return Err(transport(
+                format!(
+                    "el broker descartó por duplicado el replay de `{}` en `{subject}`: NO se ha \
+                     republicado nada",
+                    clean.id
+                ),
+                format!("ya había un mensaje con `Nats-Msg-Id` {msg_id}"),
+            ));
+        }
         Ok(clean)
     }
 }
@@ -2515,6 +3051,28 @@ fn effective_tenant_filter(subscription: Option<&str>, connection: Option<&str>)
         .or(connection)
         .filter(|t| !t.is_empty() && *t != "system")
         .map(ToString::to_string)
+}
+
+/// Cómo se arregla la ACL que no conoce el durable de un tenant — 06-security.md §3.0.
+fn tenant_durable_hint(subject: &str, tenant: &str) -> String {
+    format!(
+        "Esta suscripción filtra por el tenant \"{tenant}\" y tiene su propio durable; el \
+         manifiesto tiene que declararlo — \"consumes\": [{{ \"subject\": \"{subject}\", \
+         \"tenants\": [\"{tenant}\"] }}] — y hay que regenerar la ACL y ejecutar `flux provision` \
+         (06-security.md §3.0). Si el servicio atiende a todos los tenants, no debe conectar con un \
+         tenant."
+    )
+}
+
+/// El tenant de un filtro forma parte del nombre del durable — 02-naming.md §4.
+fn validate_tenant_filter(tenant: &str) -> Result<(), FluxError> {
+    if tenant.len() <= 64 && is_kebab_lower(tenant) {
+        return Ok(());
+    }
+    Err(FluxError::Config(format!(
+        "el tenant del filtro `{tenant}` no cumple `^[a-z0-9]+(-[a-z0-9]+)*$` (64 caracteres como \
+         máximo) y forma parte del nombre del durable (02-naming.md §4)"
+    )))
 }
 
 /// Por qué `strict` no encontró filtro, dicho de forma accionable.
@@ -2553,6 +3111,59 @@ impl From<DlqReason> for ConsumeOutcome {
             DlqReason::Permanent => Self::Permanent,
             DlqReason::Poison => Self::Poison,
         }
+    }
+}
+
+/// Qué se sabe de un mensaje cuya publicación falló.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// Nunca salió de este proceso.
+    NotSent,
+    /// El broker contestó que no lo guarda.
+    NotStored,
+    /// Nadie captura el subject (o JetStream no está disponible): no se ha guardado **este**
+    /// intento.
+    Unreachable,
+    /// Se entregó a la librería y no hubo acuse: puede estar guardado o llegar después.
+    Unknown,
+}
+
+/// Un intento de publicación fallido.
+#[derive(Debug)]
+pub(crate) struct PublishFailure {
+    pub(crate) fate: Fate,
+    pub(crate) error: FluxError,
+}
+
+pub(crate) fn bytes_of(payload: Vec<u8>) -> Bytes {
+    Bytes::from(payload)
+}
+
+/// `(secuencia en el stream, número de entrega)` de un mensaje de un consumidor.
+fn position(msg: &async_nats::jetstream::Message) -> (u64, u32) {
+    msg.info().map_or((0, 1), |i| {
+        (
+            i.stream_sequence,
+            u32::try_from(i.delivered).unwrap_or(1).max(1),
+        )
+    })
+}
+
+/// `Nats-TTL`: la retención por clasificación la aplica el broker mensaje a mensaje —
+/// 06-security.md §5.
+fn ttl_seconds(classification: DataClassification) -> Option<u64> {
+    match classification {
+        DataClassification::Confidential => Some(604_800),
+        DataClassification::Restricted => Some(86_400),
+        DataClassification::Public | DataClassification::Internal => None,
+    }
+}
+
+/// El stream que captura un subject de eventos o de su DLQ, para nombrarlo en un error.
+fn stream_of(subject: &str) -> String {
+    match subject.strip_prefix("dlq.") {
+        Some(rest) => dlq_stream_name(rest.split('.').next().unwrap_or_default()),
+        None => stream_name(subject.split('.').next().unwrap_or_default()),
     }
 }
 
@@ -2637,6 +3248,17 @@ pub(crate) fn assert_config_honored(
         "backoff",
         format!("{:?}", requested.backoff),
         format!("{:?}", effective.backoff),
+    );
+    // Un durable, un subject: con otro filtro, quien lo abre recibiría los eventos de otro
+    // (A-262).
+    check(
+        "filter_subject",
+        requested.filter_subject.clone(),
+        if effective.filter_subjects.is_empty() {
+            effective.filter_subject.clone()
+        } else {
+            effective.filter_subjects.join(",")
+        },
     );
 
     // Invariante del protocolo, no solo del SDK: aunque el servidor haya devuelto lo
@@ -3077,7 +3699,7 @@ mod tests {
         }
     }
 
-    /// El default del sondeo es el de la spec, y `Duration::ZERO` lo desactiva
+    /// El default del sondeo es el de la spec, y `Duration::ZERO` equivale a él
     /// — 08-observability.md §2.3.
     #[test]
     fn el_sondeo_de_pendientes_viene_activado_por_defecto() {

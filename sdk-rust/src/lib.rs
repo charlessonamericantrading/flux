@@ -112,6 +112,7 @@ pub mod envelope;
 pub mod errors;
 pub mod metrics;
 pub mod protocol;
+mod pull;
 pub mod security;
 
 /// Estado replicado — **extensión OPCIONAL** de v1.1 (capacidad `state`): `put`, `delete`,
@@ -185,8 +186,8 @@ pub use protocol::{
     is_valid_subject, parse_subject, source_uri, state_stream_name, stream_name, subject_to_type,
     total_time_to_dlq, validate_service_name, ParsedSubject, CANONICAL_BACKOFF, CONFORMANCE_LEVEL,
     DATA_CONTENT_TYPE, DEFAULT_ACK_WAIT, DEFAULT_MAX_ACK_PENDING, DEFAULT_MAX_DELIVER,
-    DLQ_STREAM_MAX_AGE, DUPLICATE_WINDOW, MAX_MESSAGE_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
-    RESERVED_DOMAINS, SPEC_VERSION, STREAM_MAX_AGE,
+    DLQ_STREAM_MAX_AGE, DUPLICATE_WINDOW, MAX_MESSAGE_BYTES, MAX_PUBLISH_BYTES, PROTOCOL_NAME,
+    PROTOCOL_VERSION, RESERVED_DOMAINS, SPEC_VERSION, STREAM_MAX_AGE,
 };
 pub use rpc::{
     build_rpc_error, build_rpc_reply, build_rpc_request, parse_rpc_time, resolve_timeout_ms,
