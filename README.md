@@ -145,18 +145,20 @@ protocolo a v2.
 │   └── rpc/<dominio>/<agregado>/<operacion>/{request,reply}/<semver>.json
 ├── cli/                    ← flux doctor · tail · dlq · validate · new · provision · state · call
 ├── gateway/                ← gateway HTTP de borde (Node, `node:http`): webhooks y sistemas sin conexión NATS
+├── docs/plan-v1.1/         ← plan hacia v1.1 y la evidencia medida en que se apoya
 ├── docs/migracion.md       ← guía de migración de APIs y webhooks a flux, fila a fila
 ├── examples/ecosistema/    ← un CRM, una tienda, facturación y una web en PHP, de extremo a extremo y bajo la configuración segura
-├── conformance/            ← el contrato, ejecutable contra NATS real
+├── conformance/            ← el contrato, ejecutable: contra NATS real y entre SDKs
 ├── docker-compose.yml      ← NATS JetStream local
 ├── examples/services.json  ← manifiesto de ownership → ACLs
-├── scripts/                ← build-llms · check-compat · bundle-schemas · gen-acl · dev-secure · check-migracion
-├── sdk-node/               ← fase 1
-├── sdk-python/             ← fase 1
-├── sdk-go/                 ← fase 1
-├── sdk-java/               ← fase 2
-├── sdk-dotnet/             ← fase 2
-└── sdk-php/                ← fase 2
+├── scripts/                ← build-llms · check-compat · check-protocol-json · check-workflow · bundle-schemas · gen-acl · dev-secure · check-migracion
+├── sdk-node/               ← Node / TypeScript (el SDK de referencia)
+├── sdk-python/             ← Python
+├── sdk-go/                 ← Go
+├── sdk-java/               ← Java
+├── sdk-dotnet/             ← .NET
+├── sdk-rust/               ← Rust
+└── sdk-php/                ← PHP
 ```
 
 ---
@@ -173,8 +175,9 @@ protocolo a v2.
 | [Rust](sdk-rust/) | L2 | 175 | ✅ (incl. 14 contra NATS real) | `signing` `security` `state` `rpc` |
 | [PHP](sdk-php/) | **L3** | 839 | ✅ incl. 171 contra un NATS real (las de seguridad, con TLS, nkeys y las ACLs generadas) | `signing` `security` `state` `rpc` |
 
-Los cinco primeros se compilan y ejecutan en CI en cada push. La suite de conformidad corre
-aparte, contra un NATS real: **14/14**.
+Los siete tienen su job en CI (`.github/workflows/spec.yml`), con un NATS real y sin permitir que una prueba se
+salte por no encontrarlo. Otro job, `cross-sdk`, compara los siete byte a byte. Los recuentos son los de una
+ejecución local. La suite de conformidad del broker corre aparte: **14/14**.
 
 > **PHP.** Es **síncrono y sin bucle de eventos**: `publish`, firmar, un `get` de estado y una petición puntual sirven en un script
 > corriente; `watch` y `respond` piden un **worker de larga vida**, y en hosting compartido el camino es el
@@ -214,11 +217,12 @@ Un SDK **no** necesita implementarlo todo para ser útil:
   que **falla la publicación** si no cumple, reportando **todos** los errores y no solo el
   primero.
 
-Node, Python, Go, Java y .NET implementan **L3** de forma opt-in: el default es `off` y
-entonces se comportan exactamente como L2, sin pagar ni la dependencia del validador. Los
-esquemas **no** se resuelven por red: se empaquetan con `node scripts/bundle-schemas.mjs` y
-se despliegan con el servicio, así que la versión del esquema queda clavada a la del
-servicio.
+Los siete SDKs implementan **L3** de forma opt-in: el default es `off` y entonces se
+comportan exactamente como L2, sin coste en ejecución. El validador es además una
+dependencia opcional —extra en Python, *feature* `validation` en Rust, `suggest` en PHP—,
+salvo en Go, donde no existe esa figura y va en `go.mod`. Los esquemas **no** se resuelven
+por red: se empaquetan con `node scripts/bundle-schemas.mjs` y se despliegan con el
+servicio, así que la versión del esquema queda clavada a la del servicio.
 
 > En Java la dependencia del validador es `<optional>true</optional>` dentro del mismo
 > artefacto; en .NET, donde toda `PackageReference` es transitiva, "opcional" solo puede

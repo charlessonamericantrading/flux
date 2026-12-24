@@ -29,7 +29,7 @@ que ahorras.
 ### 1.1 UTF-8 literal, sin escapes `\u`
 
 El JSON **DEBE** emitirse en UTF-8 con los caracteres no-ASCII **literales**. `"café"`
-se serializa como `café`, no como `café`.
+se serializa como `café`, no como `caf\u00e9`.
 
 Ambas formas son JSON válido y se parsean al mismo string, pero **no son los mismos
 bytes** — y §6 explica por qué eso importa. El encoder por defecto de
@@ -99,7 +99,7 @@ El resultado sería que **dos servicios del mismo ecosistema emiten `time` disti
 para el mismo instante**. Eso rompe:
 
 - El **replay verbatim** desde la DLQ, que deja de ser byte a byte idéntico.
-- Cualquier **firma criptográfica** sobre el evento serializado (fase 4).
+- Cualquier **firma criptográfica** sobre el evento serializado ([07-signing.md](07-signing.md)).
 - La **deduplicación por hash de contenido**.
 - Los **fixtures compartidos** entre SDKs en la suite de conformidad.
 
@@ -440,7 +440,7 @@ Un objeto JSON con las mismas claves en otro orden es equivalente como dato y
 **distinto como bytes**, y flux depende de la secuencia de bytes en cuatro sitios:
 
 - El **replay verbatim** desde la DLQ deja de producir el mismo mensaje.
-- Una **firma criptográfica** sobre el evento serializado (fase 4) no verifica.
+- Una **firma criptográfica** sobre el evento serializado ([07-signing.md](07-signing.md)) no verifica.
 - La **deduplicación por hash de contenido** ve dos eventos donde hay uno.
 - Los **fixtures compartidos** entre SDKs dejan de comparar.
 

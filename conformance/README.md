@@ -8,9 +8,20 @@ Un SDK está **terminado** cuando pasa esta suite. No cuando su autor lo dice.
 
 ```
 conformance/
+├── run.mjs                 ← runner contra un NATS real (`npm test`): habla NATS directamente
+├── cross-sdk.mjs           ← runner cruzado: los mismos vectores en los siete SDKs, byte a byte
+├── harnesses.json          ← cómo se invoca el arnés de cada SDK; `pending` = no verificado
+├── harness/
+│   ├── README.md           ← el contrato del arnés: una operación por stdin, un resultado por stdout
+│   ├── vectors.json        ← los vectores que ejecutan los siete arneses
+│   ├── keys.json           ← claves de TEST para los vectores de firma
+│   └── build-java.mjs      ← construye el arnés de Java (javac + jar)
 ├── cases/
 │   ├── broker-invariants.json   ← invariantes de NATS de las que depende el protocolo
 │   ├── consumer-config.json     ← la config canónica sobrevive al servidor sin alterarse
+│   ├── nak-delay-ignored-with-backoff.json ← con backoff, el delay de un nak solo cuenta la primera vez
+│   ├── cross-sdk-envelope.json  ← el envelope es idéntico byte a byte entre SDKs
+│   ├── cross-sdk-dlq-envelope.json ← ídem para el evento de DLQ
 │   ├── security-acl.json        ← los permisos generados, ejecutados contra un broker con TLS (S1–S34; S30–S34, con los SDKs reales)
 │   ├── interop-rpc.json         ← petición/respuesta entre los SDKs de Node y de Rust, bajo los permisos generados (I1–I5)
 │   ├── state-broker.json        ← estado replicado: lo que hace el BROKER (A-31 … A-49), con ACL y cluster
@@ -26,13 +37,16 @@ conformance/
 │                                  mutantes del generador (mutantes.mjs) y de los SDKs (mutantes-sdk.mjs)
 ├── interop-rpc.mjs              ← runner de interop-rpc.json: los casos son DATOS, con `matrix` (quien llama × quien responde)
 ├── state-broker.mjs             ← runner de los tres ficheros de estado: los casos son DATOS
-├── cross-sdk.mjs                ← runner de la conformidad cruzada: los siete SDKs, byte a byte
-├── harness/                     ← su contrato (README.md), los vectores y la clave de prueba
-├── harnesses.json               ← cómo se invoca el arnés de cada SDK
 ├── rpc-broker.mjs               ← runner de los dos ficheros de rpc: los casos son DATOS; con --mutant
 ├── probes/rpc-async-nats/       ← la sonda de Rust (async-nats) que ejecuta rpc-broker.mjs
 └── README.md
 ```
+
+`run.mjs` ejecuta las comprobaciones de `broker-invariants` y `consumer-config`; las lleva
+escritas en el código y los JSON las documentan (norma, porqué y medición). Los
+`cross-sdk-*` son fixtures que leen los tests de Rust y copian los de Java y .NET. La
+medición de `nak-delay-ignored-with-backoff` está documentada, pero **ningún runner la
+ejecuta todavía**.
 
 ## Por qué existe
 
@@ -71,8 +85,12 @@ Contrastado contra **nats-server 2.14.5** el 2026-08-20:
 ## Ejecutar
 
 ```bash
+# broker — necesita un NATS con JetStream
 docker compose up -d
-docker compose exec nats-box nats stream ls
+(cd conformance && npm install && npm test)
+
+# sdk — sin broker (prepara antes cada SDK, como hace el job `cross-sdk` de CI)
+node conformance/cross-sdk.mjs                 # --only rust,php · --verbose
 ```
 
 Sin Docker, `nats-server` es un binario único sin instalación:
@@ -83,13 +101,16 @@ Sin Docker, `nats-server` es un binario único sin instalación:
 
 | Nivel | Qué comprueba | Necesita |
 |---|---|---|
-| **broker** | Que las suposiciones sobre NATS siguen siendo ciertas | solo el `nats` CLI |
-| **sdk** | Que una implementación cumple el protocolo | el SDK a probar |
+| **broker** (`run.mjs`) | Que las suposiciones sobre NATS siguen siendo ciertas | Node y un NATS con JetStream |
+| **sdk** (`cross-sdk.mjs`) | Que los siete SDKs construyen, firman y parsean **los mismos bytes** | los SDKs a probar; ningún broker |
 | **seguridad** | Que los permisos que genera `gen-acl.mjs` funcionan con los SDKs **y** confinan de verdad: TLS, nkeys, inbox privado, lo permitido y lo denegado, y el ciclo completo de los SDKs de Node y de Rust | `nats-server` 2.14.5, `openssl`, `sdk-node/dist` y `cargo` |
 
-Los casos `broker` corren hoy. Los casos `sdk` se definen aquí como datos y su runner
-llega con el primer SDK — deliberadamente en ese orden, para que el runner no herede
-las suposiciones de una implementación concreta.
+Los dos niveles corren hoy. `run.mjs` habla NATS directamente, sin pasar por ningún SDK:
+un runner construido sobre un SDK heredaría justo las suposiciones que debe verificar. El
+runner `sdk` invoca el arnés de cada SDK (`<sdk>/conformance-harness.*`, contrato en
+[`harness/README.md`](harness/README.md)) con los mismos vectores y compara las salidas
+byte a byte; el SDK de Node es la referencia que fija lo esperado. Un SDK en `pending` de
+`harnesses.json` se reporta como **no verificado**, nunca se salta en silencio.
 
 ## La suite de seguridad
 

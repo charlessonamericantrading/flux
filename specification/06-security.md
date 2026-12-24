@@ -649,8 +649,12 @@ En v1, el aislamiento de tenant es **responsabilidad del consumidor**: filtrar p
 ofrecer un filtro declarativo en `subscribe()` para que ese filtrado no dependa de que
 cada handler se acuerde.
 
-> Aislamiento real por tenant (account o subject prefix por tenant) queda en **fase 4**.
-> Se documenta aquí para que nadie asuma que ya existe.
+> El aislamiento **duro** entre tenants, el que aplica el broker y no una convención del
+> SDK, es el Modelo B de [09-multitenancy.md](09-multitenancy.md): una account de NATS
+> por tenant (`gen-acl.mjs --tenants` genera la configuración). El default de v1, el
+> filtrado en consumidor, **no** resiste a un servicio legítimo comprometido. El prefijo
+> de subject por tenant (Modelo C) se rechazó en v1: rompe la regla de 4 tokens.
+> No hay fase pendiente: lo que falta es elegir modelo según la amenaza.
 
 ## 5. Clasificación de datos
 
@@ -731,9 +735,9 @@ rediseñarse: pasar el dato al estado y dejar la referencia en el evento. La alt
 | Tema | Estado | Nota |
 |---|---|---|
 | Firma de eventos | ✅ **Implementada** | Ed25519, extensión opcional — ver [07-signing.md](07-signing.md). Traslada la autenticidad del canal al evento. |
-| Cifrado a nivel de campo | Fase 4 | Hoy: no metas ahí lo que no puedas guardar en claro. |
+| Cifrado a nivel de campo | Fuera de v1 | Propuesto como Fase 7 opcional en [`docs/plan-v1.1/PLAN.md`](../docs/plan-v1.1/PLAN.md). Hoy: no metas ahí lo que no puedas guardar en claro. |
 | Aislamiento real de tenant | ✅ **Documentado** | Tres modelos con su coste real — ver [09-multitenancy.md](09-multitenancy.md). El default de v1 (filtrado en consumidor) NO resiste a un servicio legítimo comprometido; el Modelo B sí. |
-| Auditoría inmutable de acceso | Fase 4 | Hoy: logs del servidor NATS. |
+| Auditoría inmutable de acceso | Fuera de v1 | Hoy: logs y advisories del servidor NATS. |
 
 Esta tabla existe para que nadie confunda "no está en el documento" con "está
 resuelto".

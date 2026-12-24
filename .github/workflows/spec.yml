@@ -612,18 +612,33 @@ jobs:
       - run: pip install pytest ruff -e "sdk-python[signing,validation]"
       # Python descubre un nombre que no existe al ejecutar esa línea, y las que casi nunca se ejecutan son las de los fallos.
       - run: ruff check --select F sdk-python
-      # Sin `FLUX_REQUIRE_BROKER`, una prueba que no encuentra el broker se salta y el CI queda verde sin probar nada.
-      - run: python -m pytest sdk-python/tests -q
+      # `importorskip` convierte una dependencia ausente en un SALTO, no en un fallo, y pytest no tiene un
+      # `--fail-on-skipped` como PHPUnit. Aquí están todas, así que un salto significa que falta una y la cobertura
+      # sería ficticia: se hace fallar a mano. Sin `FLUX_REQUIRE_BROKER` pasaría lo mismo con el broker.
+      - name: Suite completa, sin un solo test saltado
         env:
           FLUX_REQUIRE_BROKER: '1'
-      # Y sin el extra: el resto de la suite DEBE seguir pasando, saltando solo la
-      # firma. Una dependencia opcional que rompe la recolección entera no es opcional.
+        run: |
+          set -o pipefail
+          python -m pytest sdk-python/tests -q -rs | tee pytest.out
+          if grep -q '^SKIPPED' pytest.out; then
+            echo "✗ Hay tests saltados: falta una dependencia en el paso de instalación"
+            exit 1
+          fi
+      # Y sin los extras: el resto de la suite DEBE seguir pasando, saltando solo lo que
+      # los necesita. Una dependencia opcional que rompe la recolección entera no es
+      # opcional. Aquí SÍ se esperan saltos (la firma; luego también la validación), así
+      # que basta con exigir que la suite salga en verde.
       - name: La suite pasa también SIN el extra de firma
         env:
           FLUX_REQUIRE_BROKER: '1'
         run: |
           pip uninstall -y cryptography
-          python -m pytest sdk-python/tests -q
+          python -m pytest sdk-python/tests -q -rs
+      - name: La suite pasa también SIN el extra de validación
+        run: |
+          pip uninstall -y jsonschema
+          python -m pytest sdk-python/tests -q -rs
 
   sdk-go:
     name: SDK Go — vet, test, gofmt y NATS real con los permisos que genera gen-acl.mjs
