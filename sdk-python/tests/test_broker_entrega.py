@@ -137,7 +137,7 @@ def test_un_durable_borrado_se_reabre_y_avisa():
                 await _publica(b, 0, 1)
                 await until(lambda: len(vistos) == 1)
                 await _borra(nc)
-                await until(lambda: registro.dice("no se pudo reabrir"), 15, "el aviso")
+                await until(lambda: registro.dice("no se pudo reabrir"), 20, "el aviso")  # o el latido (A-285)
                 await _recrea(nc, filter_subject=SUBJECT)
                 await _publica(b, 1, 2)
                 await until(lambda: any(n == 1 for n, _ in vistos), 15, "la reapertura")
@@ -168,9 +168,9 @@ def test_un_durable_recreado_con_otro_filtro_no_entrega_nada(durante_el_handler)
                 await _recrea(nc, filter_subject=OTRO)
                 await _publica(b, 1, 6, OTRO)
                 seguir.set()
-                await asyncio.sleep(2)
+                await until(lambda: registro.dice("filter_subject"), 20, "la causa en el log")
+                await asyncio.sleep(0.5)
                 assert vistos == [0]
-                assert registro.dice("filter_subject")
 
     asyncio.run(caso())
 
