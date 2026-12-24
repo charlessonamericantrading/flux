@@ -474,6 +474,24 @@ func TestC_ElTamanoMaximoYLoQueNoCabeEnLaDLQ(t *testing.T) {
 	if got := string(guardado(t, js, "DLQ_PEDIDOS", 2).Data); got != want {
 		t.Errorf("data = %s, se esperaba %s", got, want)
 	}
+
+	// Una copia de 1 MiB justo tampoco cabe: el broker cuenta también las cabeceras (A-278).
+	enDLQ := guardado(t, js, "DLQ_PEDIDOS", 2)
+	enDLQ.ID, enDLQ.Data = "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e11", []byte(`{"blob":""}`)
+	copia, _ := Serialize(enDLQ)
+	justo := grande
+	justo.ID = enDLQ.ID
+	justo.Data = []byte(`{"blob":"` + strings.Repeat("x", MaxMessageBytes-len(copia)) + `"}`)
+	if bytes, err = Serialize(justo); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Publish(subjPedido, bytes); err != nil {
+		t.Fatal(err)
+	}
+	esperaHasta(t, 15*time.Second, "la copia que roza el límite", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == 3 })
+	if got := string(guardado(t, js, "DLQ_PEDIDOS", 3).Data); !strings.Contains(got, "omitido") {
+		t.Errorf("data = %.60s…, se esperaba la referencia", got)
+	}
 }
 
 // ─── D. Pedir solo lo que cabe ───────────────────────────────────────────────

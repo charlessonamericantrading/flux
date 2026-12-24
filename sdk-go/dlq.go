@@ -45,8 +45,9 @@ const (
 	dlqRetryMax = 5 * time.Second
 	// En una entrega que no es la última basta con esto: si la DLQ sigue sin contestar, el mensaje se reentrega.
 	dlqNotLastBudget = 15 * time.Second
-	// El broker cuenta las cabeceras dentro de su `max_payload`.
-	dlqHeaderRoom = 512
+	// Lo que ocupan las cabeceras además del `Nats-Msg-Id`, que se mide aparte: el broker las cuenta dentro de su
+	// `max_payload` (A-278).
+	dlqHeaderRoom = 128
 )
 
 // storeInDLQ publica en la DLQ insistiendo, mientras el consumo mantiene vivo el mensaje con `WIP`. Devuelve si lo
@@ -129,14 +130,14 @@ func fitDLQEvent(e Event, limit int, stream string, seq uint64) Event {
 	return e
 }
 
-func (b *Bus) dlqLimit() int {
+func (b *Bus) dlqLimit(msgID string) int {
 	limit := MaxMessageBytes
 	if b.nc != nil {
 		if p := int(b.nc.MaxPayload()); p > 0 && p < limit {
 			limit = p
 		}
 	}
-	return limit - dlqHeaderRoom
+	return limit - dlqHeaderRoom - len(msgID)
 }
 
 // sendToDLQ publica el CloudEvent original íntegro más las extensiones dlq*. El `Nats-Msg-Id` lleva la secuencia: sin
@@ -146,12 +147,12 @@ func (b *Bus) sendToDLQ(ctx context.Context, subject string, event Event, seq ui
 	if err != nil {
 		return err
 	}
-	payload, err := Serialize(fitDLQEvent(ToDLQEvent(event, info), b.dlqLimit(), StreamName(p.Domain), seq))
+	msgID := fmt.Sprintf("dlq-%s-%s-%d", event.ID, info.Consumer, seq)
+	payload, err := Serialize(fitDLQEvent(ToDLQEvent(event, info), b.dlqLimit(msgID), StreamName(p.Domain), seq))
 	if err != nil {
 		return err
 	}
-	return b.publishDLQ(ctx, subject, DLQSubject(subject), DLQStreamName(p.Domain), payload, event.DataClassification,
-		fmt.Sprintf("dlq-%s-%s-%d", event.ID, info.Consumer, seq))
+	return b.publishDLQ(ctx, subject, DLQSubject(subject), DLQStreamName(p.Domain), payload, event.DataClassification, msgID)
 }
 
 // sendRawToDLQ guarda un mensaje ininterpretable.

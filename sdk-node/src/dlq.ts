@@ -20,13 +20,23 @@ export function dlqMsgId(id: string, consumer: string, streamSequence: number): 
   return `dlq-${id}-${consumer}-${streamSequence}`;
 }
 
+/** Lo que ocupan las cabeceras además del `Nats-Msg-Id`: la línea de versión, los nombres y `Nats-TTL`. */
+const HEADER_ROOM = 128;
+
 /**
  * Un evento que con sus extensiones `dlq*` ya no cabe en el broker se guarda sin su `data`, con la referencia a dónde está
  * el original. `publish()` deja sitio para ellas, así que solo ocurre con un productor que no lo hace.
+ *
+ * El broker cuenta las cabeceras dentro de su `max_payload`: una copia que solo cupiera sin ellas no entraría nunca (A-278).
  */
-export function fitDlqEvent(event: FluxEvent, from: { stream: string; seq: number }): FluxEvent {
-  const bytes = Buffer.byteLength(JSON.stringify(event));
-  if (bytes <= MAX_MESSAGE_BYTES) return event;
+export function fitDlqEvent(
+  event: FluxEvent,
+  from: { stream: string; seq: number },
+  msgID: string,
+  maxPayload: number | undefined,
+): FluxEvent {
+  const limite = Math.min(MAX_MESSAGE_BYTES, maxPayload ?? MAX_MESSAGE_BYTES) - HEADER_ROOM - Buffer.byteLength(msgID);
+  if (Buffer.byteLength(JSON.stringify(event)) <= limite) return event;
   return {
     ...event, // `data` conserva su sitio, que es el último
     data: { omitido: "data", stream: from.stream, seq: from.seq, bytes: Buffer.byteLength(JSON.stringify(event.data)) },
