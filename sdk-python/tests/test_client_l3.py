@@ -52,7 +52,7 @@ class _JetStreamFalso:
     async def stream_info(self, name: str) -> SimpleNamespace:
         return SimpleNamespace(config=SimpleNamespace(name=name))
 
-    async def publish(self, subject: str, payload: bytes, headers=None) -> SimpleNamespace:
+    async def publish(self, subject: str, payload: bytes, timeout=None, headers=None) -> SimpleNamespace:
         self.publicados.append((subject, payload))
         return SimpleNamespace(seq=len(self.publicados))
 
@@ -68,7 +68,7 @@ def _bus(mode: str, metrics: InMemoryMetrics) -> tuple[FluxBus, _JetStreamFalso]
         metrics=metrics,
         validation=ValidationOptions(mode=mode, bundle=BUNDLE),  # type: ignore[arg-type]
     )
-    return FluxBus(SimpleNamespace(is_closed=False), js, opciones), js  # type: ignore[arg-type]
+    return FluxBus(SimpleNamespace(is_closed=False, is_connected=True), js, opciones), js  # type: ignore[arg-type]
 
 
 class TestPublishEnStrict:

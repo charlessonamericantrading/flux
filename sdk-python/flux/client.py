@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -56,6 +57,8 @@ from .envelope import (
 from .dlq import dlq_limit, dlq_msg_id, fit_dlq_event, store_in_dlq
 from .errors import Classification, ErrorClass, NotProvisionedError, PoisonError
 from .metrics import NO_METRICS, ConnectionState, ConsumeOutcome, MetricsSink
+from . import publish
+from .publish import publish_until_known
 from .pull import Disposition, PullLoop
 from .protocol import (
     CONSUMER_DEFAULTS,
@@ -125,6 +128,13 @@ _SIGNING_CODES: Final[frozenset[str]] = frozenset(
 #: Son dos incidentes con dos dueños distintos.
 _SCHEMA_CODES: Final[frozenset[str]] = frozenset({"INVALID_SCHEMA", "SCHEMA_NOT_FOUND"})
 
+
+#: El texto del `-ERR` del broker ante una publicación denegada.
+_DENEGADA: Final = re.compile(r'permissions violation for publish to "([^"]+)"', re.IGNORECASE)
+
+
+#: Tope del cierre de la conexión: con el broker parado, el socket puede no terminar de cerrarse.
+_CLOSE_WAIT_S: Final = 5.0
 
 # ─── Opciones ────────────────────────────────────────────────────────────────
 
@@ -376,12 +386,21 @@ class _SafeMetrics:
 
 
 class FluxBus:
-    def __init__(self, nc: nats.NATS, js: JetStreamContext, options: ConnectOptions) -> None:
+    def __init__(
+        self,
+        nc: nats.NATS,
+        js: JetStreamContext,
+        options: ConnectOptions,
+        denied: dict[str, float] | None = None,
+    ) -> None:
         self._nc = nc
         # En `nats-py` el contexto de JetStream hereda de `JetStreamManager`, así que
         # no hay dos objetos como en Node (`js` + `jsm`): este único `js` sirve para
         # publicar y para administrar streams y consumidores.
         self._js = js
+        #: subject → cuándo lo denegó el broker. Solo llega por el aviso de la conexión.
+        self._denied = denied if denied is not None else {}
+        self._closing = asyncio.Event()
         self._opts = options
         self._classify = create_classifier(options.classifier)
         self._source = source_uri(options.environment, options.service)
@@ -427,7 +446,6 @@ class FluxBus:
         el error más frecuente al adoptar CloudEvents sobre NATS (01-envelope.md §2.1).
         """
         parsed = parse_subject(subject)  # falla temprano y con un mensaje útil
-        await self._ensure_stream(parsed.domain)
 
         event_id = uuid7()
         inherited = current_context()
@@ -479,13 +497,20 @@ class FluxBus:
         # Con las extensiones `dlq*`, un evento mayor ya no cabría en la DLQ — 04-errors.md §3.1.
         payload = serialize(publicado, MAX_EVENT_BYTES)
 
-        # La cabecera Nats-Msg-Id deduplica reintentos de PUBLICACIÓN dentro de
-        # duplicate_window. NO deduplica reentregas de consumo — 03-delivery.md §3.
         try:
-            await self._js.publish(
-                subject,
-                payload,
-                headers={"Nats-Msg-Id": publicado.id, **_ttl_headers(publicado.dataclassification)},
+            await self._ensure_stream_connected(subject, parsed.domain)
+            # La cabecera Nats-Msg-Id deduplica reintentos de PUBLICACIÓN dentro de
+            # duplicate_window. NO deduplica reentregas de consumo — 03-delivery.md §3.
+            headers = {"Nats-Msg-Id": publicado.id, **_ttl_headers(publicado.dataclassification)}
+            await publish_until_known(
+                lambda timeout: self._js.publish(
+                    subject, payload, timeout=timeout, headers=dict(headers)
+                ),
+                subject=subject,
+                connected=lambda: self.connected,
+                closing=self._closing,
+                denied_since=lambda s, t: self._denied.get(s, -1.0) >= t,
+                log=self._log,
             )
         except Exception as e:
             self._metrics.event_published(subject, "error")
@@ -496,6 +521,18 @@ class FluxBus:
             raise
         self._metrics.event_published(subject, "ok")
         return publicado
+
+    async def _ensure_stream_connected(self, subject: str, domain: str) -> None:
+        """Sin conexión no se pregunta por el stream: el fallo sería otro y no diría la verdad."""
+        deadline = time.monotonic() + publish.CONNECT_WAIT_S
+        if not await publish.wait_connected(lambda: self.connected, self._closing, deadline):
+            raise publish.not_connected(subject)
+        try:
+            await self._ensure_stream(domain)
+        except Exception as e:
+            if not self.connected:
+                raise publish.not_connected(subject, e) from e
+            raise
 
     def _schema_for(self, subject: str) -> str:
         explicit = self._opts.schemas.get(subject)
@@ -1068,17 +1105,27 @@ class FluxBus:
 
     @property
     def connected(self) -> bool:
-        return not self._nc.is_closed
+        """¿Conectado AHORA? Mientras la librería reintenta, no — 03-delivery.md §6."""
+        return self._nc.is_connected and not self._nc.is_closed
 
     async def close(self) -> None:
+        self._closing.set()
         await asyncio.gather(*(loop.stop() for loop in list(self._loops)))
         self._loops.clear()
         for task in list(self._polls):
             task.cancel()
+        # No `drain()`: con el broker caído lanza y la conexión se queda reconectando. Lo que había
+        # que vaciar ya se vació al parar cada consumidor.
+        try:
+            if self._nc.is_connected:
+                await self._nc.flush(timeout=2)
+        except Exception as e:
+            self._log("warning", "[flux] al cerrar, lo pendiente no llegó al broker: %s", e)
+        try:
+            await asyncio.wait_for(self._nc.close(), _CLOSE_WAIT_S)
+        except Exception as e:
+            self._log("warning", "[flux] al cerrar la conexión: %r", e)
         self._metrics.connection_state(ConnectionState.DISCONNECTED)
-        # drain, no close: vacía lo pendiente antes de cortar. Los acks que no lleguen
-        # provocan reentrega, y eso es correcto — 03-delivery.md §6.
-        await self._nc.drain()
 
     def _log(self, level: str, message: str, *args: Any) -> None:
         if self._opts.logger is not None:
@@ -1163,16 +1210,28 @@ async def connect(
     # flux_connection_state: 1 conectado, 0 desconectado, 2 reconectando
     # — 08-observability.md §2.1. Sin estos callbacks el gauge valdría 1 hasta close() y
     # no diría nada, que es peor que no publicarlo.
+    def _estado(estado: ConnectionState, nivel: str, texto: str) -> None:
+        try:
+            sink.connection_state(estado)
+        except Exception as e:
+            if logger is not None:
+                logger.warning("[flux] la métrica connection_state falló: %s", e)
+        if logger is not None:
+            getattr(logger, nivel)("[flux] %s", texto)
+
     async def _reconectando() -> None:
-        # Con max_reconnect_attempts=-1 una caída SIEMPRE es "reconectando".
-        sink.connection_state(ConnectionState.RECONNECTING)
+        # Con max_reconnect_attempts=-1 una caída SIEMPRE es "reconectando". `nats-py` llama también
+        # a este aviso al cerrar, y entonces no hay caída que contar.
+        if not (nc_ref and nc_ref[0].is_closed):
+            _estado(ConnectionState.RECONNECTING, "warning", "conexión con el broker perdida")
 
     async def _reconectado() -> None:
-        sink.connection_state(ConnectionState.CONNECTED)
+        _estado(ConnectionState.CONNECTED, "warning", "conexión con el broker recuperada")
 
     async def _cerrada() -> None:
-        sink.connection_state(ConnectionState.DISCONNECTED)
+        _estado(ConnectionState.DISCONNECTED, "info", "conexión cerrada")
 
+    nc_ref: list[nats.NATS] = []
     creds = credentials or Credentials()
     auth: dict[str, Any] = {}
     if creds.creds:
@@ -1184,15 +1243,30 @@ async def connect(
     if creds.password:
         auth["password"] = creds.password
 
+    denied: dict[str, float] = {}
+
+    async def _aviso(e: Exception) -> None:
+        texto = str(e)
+        encontrado = _DENEGADA.search(texto)
+        if encontrado:
+            denied[encontrado.group(1)] = time.monotonic()
+        if logger is not None:
+            logger.warning("[flux] aviso de la conexión: %s", texto or type(e).__name__)
+
     nc = await nats.connect(
         servers=list(servers) if not isinstance(servers, str) else servers,
         name=f"{service}@{environment}",
         max_reconnect_attempts=-1,
         reconnect_time_wait=1.0 + random.random() * 0.5,
         allow_reconnect=True,
+        # Sin conexión, `nats-py` guarda lo publicado y lo envía al volver aunque `publish()` ya
+        # hubiera fallado. Con 0 lo rechaza en el acto.
+        pending_size=0,
+        error_cb=_aviso,
         disconnected_cb=_reconectando,
         reconnected_cb=_reconectado,
         closed_cb=_cerrada,
         **auth,
     )
-    return FluxBus(nc, nc.jetstream(), options)
+    nc_ref.append(nc)
+    return FluxBus(nc, nc.jetstream(), options, denied)

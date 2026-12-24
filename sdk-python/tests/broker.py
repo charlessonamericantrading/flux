@@ -47,7 +47,7 @@ def _puerto_libre() -> int:
 
 
 class Broker:
-    def __init__(self, max_payload: int | None = None) -> None:
+    def __init__(self, max_payload: int | None = None, extra: str = "") -> None:
         self._bin = binario()
         self._dir = tempfile.mkdtemp(prefix="flux-nats-")
         self.port = _puerto_libre()
@@ -56,7 +56,7 @@ class Broker:
         if max_payload is not None:
             conf += f"max_payload: {max_payload}\n"
         self._conf = Path(self._dir) / "nats.conf"
-        self._conf.write_text(conf)
+        self._conf.write_text(conf + extra)
         self._p: subprocess.Popen | None = None
 
     def start(self) -> None:

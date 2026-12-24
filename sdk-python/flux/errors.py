@@ -17,6 +17,7 @@ __all__ = [
     "PermanentError",
     "PoisonError",
     "NotProvisionedError",
+    "PermissionDeniedError",
     "is_classified_error",
 ]
 
@@ -138,6 +139,13 @@ class NotProvisionedError(PermanentError):
 
     def __init__(self, message: str, *, cause: BaseException | None = None) -> None:
         super().__init__(message, code="NOT_PROVISIONED", cause=cause)
+
+
+class PermissionDeniedError(PermanentError):
+    """El broker deniega la operación por permisos — 04-errors.md §5. El código es fijo."""
+
+    def __init__(self, message: str, *, cause: BaseException | None = None) -> None:
+        super().__init__(message, code="PERMISSION_DENIED", cause=cause)
 
 
 class PoisonError(FluxError):
