@@ -712,6 +712,120 @@ async fn la_ultima_entrega_insiste_con_la_dlq() {
     espera_mensajes(&js, "DLQ_PEDIDOS", 1).await;
 }
 
+struct Rotas;
+
+impl flux::MetricsSink for Rotas {
+    fn event_published(&self, _: &str, _: flux::PublishOutcome) {
+        panic!("métricas rotas");
+    }
+    fn event_consumed(&self, _: &str, _: &str, _: flux::ConsumeOutcome) {
+        panic!("métricas rotas");
+    }
+    fn handler_duration(&self, _: &str, _: &str, _: f64) {
+        panic!("métricas rotas");
+    }
+    fn event_dlq(&self, _: &str, _: &str, _: flux::DlqReasonLabel, _: &str) {
+        panic!("métricas rotas");
+    }
+    fn event_retried(&self, _: &str, _: &str, _: u32) {
+        panic!("métricas rotas");
+    }
+    fn consumer_pending(&self, _: &str, _: &str, _: u64) {
+        panic!("métricas rotas");
+    }
+    fn connection_state(&self, _: flux::ConnectionState) {
+        panic!("métricas rotas");
+    }
+}
+
+/// Métricas, avisos y reglas que entran en pánico no cambian qué pasa con un evento (A-288). Antes, el ilegible y el que una regla
+/// no sabía clasificar se perdían al agotar las entregas, sin pasar por la DLQ.
+#[tokio::test]
+async fn el_codigo_del_usuario_que_falla_no_decide_que_pasa_con_el_evento() {
+    let broker = broker!();
+    let js = broker.js().await;
+    stream_de_estado(&js, &["dlq.clientes.>", "dlq.state.clientes.>"]).await;
+    let dueno = connect(opciones(&broker.url(), "crm-api").with_tenant_id("acme"))
+        .await
+        .unwrap();
+    escribe(&dueno, 1).await;
+    let (log, lineas) = espia();
+    let mut opts = opciones(&broker.url(), "facturacion-api")
+        .with_logger(log)
+        .with_metrics(Arc::new(Rotas));
+    opts.on_poison = Some(Arc::new(|_| panic!("aviso roto")));
+    opts.on_dlq = Some(Arc::new(|_| panic!("aviso roto")));
+    opts.classifier.unknown_policy = flux::UnknownPolicy::Permanent;
+    opts.classifier.rules = vec![Box::new(|_| panic!("regla rota"))];
+    let bus = connect(opts).await.unwrap();
+    let veces = Arc::new(Mutex::new(std::collections::BTreeMap::<String, u32>::new()));
+    let visto = Arc::clone(&veces);
+    bus.subscribe(SUBJECT, move |e: Event, _: Delivery| {
+        let datos: Value = serde_json::from_str(e.data.get()).unwrap();
+        let caso = datos["caso"].as_str().unwrap().to_string();
+        let n = {
+            let mut v = visto.lock().unwrap();
+            let n = v.entry(caso.clone()).or_default();
+            *n += 1;
+            *n
+        };
+        async move {
+            match caso.as_str() {
+                "permanente" => Err(Box::new(FluxError::permanent("no")) as flux::HandlerError),
+                "desconocido" => Err(Box::new(std::fmt::Error) as flux::HandlerError),
+                "reintento" if n == 1 => Err(Box::new(
+                    FluxError::retryable("ocupado").with_retry_after(Duration::from_millis(500)),
+                ) as flux::HandlerError),
+                _ => Ok(()),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    bus.state()
+        .watch(CONTRATO, |_: StateEntry, _: Delivery| async {
+            Err(Box::new(FluxError::permanent("no")) as flux::HandlerError)
+        })
+        .await
+        .unwrap();
+    for caso in ["bien", "permanente", "desconocido", "reintento"] {
+        bus.publish(SUBJECT, &json!({ "caso": caso }))
+            .await
+            .expect("una métrica rota no hace fallar a publish");
+    }
+    js.publish(SUBJECT, "esto no es un evento".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    espera_mensajes(&js, "DLQ_PEDIDOS", 3).await;
+    espera_mensajes(&js, "DLQ_CLIENTES", 1).await;
+    espera(
+        || veces.lock().unwrap().values().sum::<u32>() == 5,
+        10,
+        "el reintento no llegó a los 500 ms",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pendientes_sin_ack(&js, "EVT_PEDIDOS", DURABLE).await, 0);
+    assert_eq!(
+        *veces.lock().unwrap(),
+        [
+            ("bien", 1),
+            ("desconocido", 1),
+            ("permanente", 1),
+            ("reintento", 2)
+        ]
+        .map(|(k, n)| (k.to_string(), n))
+        .into()
+    );
+    assert!(lineas
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("on_poison entró en pánico")));
+}
+
 /// Antes: la DLQ de estado que solo capturaba eventos pasaba la comprobación.
 #[tokio::test]
 async fn una_dlq_sin_el_subject_de_estado_se_dice_al_abrir_el_watch() {
