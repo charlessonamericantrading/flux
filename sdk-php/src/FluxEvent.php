@@ -164,6 +164,12 @@ final readonly class FluxEvent
         ]);
     }
 
+    /** @param array<string,mixed> $data */
+    public function withData(array $data): self
+    {
+        return $this->copy(['data' => $data]);
+    }
+
     /**
      * Quita las extensiones `dlq*`. El `id` original se conserva — 04-errors.md §4.1.
      *

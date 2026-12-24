@@ -43,6 +43,8 @@ final class InMemoryTransport implements NatsTransport
      */
     public array $failPublishOn = [];
 
+    public int $failedPublishes = 0;
+
     /**
      * Config que devolverá `createDurableConsumer` en lugar de la solicitada. Reproduce la
      * trampa de 03-delivery.md §2.1: el servidor sobrescribe `ack_wait` con `backoff[0]`
@@ -154,6 +156,7 @@ final class InMemoryTransport implements NatsTransport
     public function publish(string $subject, string $payload, array $headers = []): void
     {
         if (in_array($subject, $this->failPublishOn, true)) {
+            $this->failedPublishes++;
             throw new \RuntimeException("publicación rechazada en {$subject} (simulado)");
         }
 

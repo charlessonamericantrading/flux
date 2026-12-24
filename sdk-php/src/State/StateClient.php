@@ -7,6 +7,7 @@ namespace Flux\State;
 use Flux\Classifier;
 use Flux\ConnectOptions;
 use Flux\ConsumerConfigMismatchException;
+use Flux\DlqStore;
 use Flux\Envelope;
 use Flux\ErrorClass;
 use Flux\EventContext;
@@ -77,6 +78,7 @@ final class StateClient
         private readonly ?Validator $validator,
         private readonly ?Signer $signer,
         private readonly ?Verifier $verifier,
+        private readonly ?\Closure $stopping = null,
     ) {
         $this->pending = new PendingSum();
     }
@@ -630,19 +632,21 @@ final class StateClient
                 dlqtime: $dlqtime,
                 dataschema: $this->schemaForSafe($w->contract),
             );
-        try {
-            $this->t()->publish(
+        $payload = Envelope::serialize($dlqEvent);
+        $stored = DlqStore::store(
+            fn () => $this->t()->publish(
                 StateEnvelope::dlqSubject($w->contract),
-                Envelope::serialize($dlqEvent),
-                [Protocol::MSG_ID_HEADER => "dlq-{$dlqEvent->id}-{$w->durable}"],
-            );
-        } catch (\Throwable $dlqError) {
-            // NO se hace term(): terminar aquí borraría la entrada sin haberla guardado en ningún sitio.
-            $this->options->logger?->error(
-                "[flux] no se pudo publicar en la DLQ de estado para {$w->subjectLabel} (clave {$key}): {$dlqError->getMessage()}. "
-                . 'El mensaje NO se termina; se reentregará.'
-            );
-
+                $payload,
+                [Protocol::MSG_ID_HEADER => DlqStore::msgId($dlqEvent->id, $w->durable, $revision)],
+            ),
+            fn () => $this->respond($m, Ack::WIP),
+            fn (): bool => !$w->active || ($this->stopping !== null && ($this->stopping)() === true),
+            $attempt,
+            "de estado de {$w->subjectLabel} (clave {$key})",
+            $this->options->logger,
+        );
+        // Sin guardarla no hay `term()`: borraría la entrada sin dejar rastro.
+        if (!$stored) {
             return;
         }
 

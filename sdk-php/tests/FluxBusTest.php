@@ -485,7 +485,8 @@ final class FluxBusTest extends TestCase
         });
 
         $this->deliver(ProtocolFixture::event());
-        $bus->run(stopWhenIdle: true);
+        // La parada corta la insistencia: sin guardarlo, ni ack ni term.
+        $bus->run(stopWhenIdle: true, shouldStop: fn (): bool => $this->transport->failedPublishes > 0);
 
         self::assertSame([], $this->transport->ackTokens(), 'ni ack ni term: se reentregará');
     }
@@ -500,7 +501,8 @@ final class FluxBusTest extends TestCase
         $bus->subscribe(self::SUBJECT, static fn () => null);
 
         $this->transport->deliver(self::SUBJECT, '{no soy json');
-        $bus->run(stopWhenIdle: true);
+        // La parada corta la insistencia: sin guardarlo, ni ack ni term.
+        $bus->run(stopWhenIdle: true, shouldStop: fn (): bool => $this->transport->failedPublishes > 0);
 
         self::assertSame([], $this->transport->ackTokens());
     }

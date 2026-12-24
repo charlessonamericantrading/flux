@@ -70,6 +70,10 @@ final class FluxBus
     /** @var list<Subscription> */
     private array $subscriptions = [];
 
+    /** La señal de parada del `run()` en curso, y si ya se pidió cerrar. */
+    private ?\Closure $shouldStop = null;
+    private bool $closing = false;
+
     /** @var array<string,true> Streams ya comprobados en esta conexión. */
     private array $ensured = [];
 
@@ -115,6 +119,7 @@ final class FluxBus
             $this->validator,
             $this->signer,
             $this->verifier,
+            $this->stopping(...),
         );
         $this->rpc = new Rpc\RpcClient(
             $transport instanceof Transport\SocketTransport ? $transport : null,
@@ -627,6 +632,7 @@ final class FluxBus
         int $idleTimeoutMs = 5000,
         bool $stopWhenIdle = false,
     ): int {
+        $this->shouldStop = $shouldStop === null ? null : \Closure::fromCallable($shouldStop);
         $processed = 0;
         $deadline = $maxSeconds !== null ? microtime(true) + $maxSeconds : null;
 
@@ -806,6 +812,11 @@ final class FluxBus
         }
     }
 
+    private function stopping(): bool
+    {
+        return $this->closing || ($this->shouldStop !== null && ($this->shouldStop)() === true);
+    }
+
     private function dispatch(Subscription $subscription, RawMessage $message): void
     {
         $subject = $subscription->subject;
@@ -836,7 +847,7 @@ final class FluxBus
 
             // `term()` SOLO si quedó constancia: un term sin registro en la DLQ borraría la
             // única prueba de que un productor está publicando basura.
-            if ($this->sendRawToDlq($subject, $message->payload, $subscription->durable, $poison)) {
+            if ($this->sendRawToDlq($subscription, $message, $poison, $attempt)) {
                 $this->acknowledge($message, Ack::TERM);
             }
 
@@ -974,28 +985,8 @@ final class FluxBus
         // registrarlo como `retryable` es correcto: dice qué se intentó, no qué se decidió.
         $reason = $classification->errorClass;
 
-        try {
-            $this->sendToDlq(
-                $subscription->subject,
-                $event,
-                $subscription->durable,
-                $attempt,
-                $reason,
-                "{$classification->code}: {$detail}",
-            );
-        } catch (\Throwable $dlqError) {
-            // ⚠️ Si la DLQ no admite el evento, **NO se hace term**. Un term sin registro
-            // en la DLQ borra el evento sin dejar rastro. Sin ack ni term, JetStream lo
-            // reentrega y el fallo sigue siendo visible. (Bug real corregido en el SDK de
-            // Node, replicado aquí a propósito.)
-            $this->log('error', sprintf(
-                '[flux] no se pudo escribir en la DLQ de %s (%s); el evento %s se reentregará: %s',
-                $subscription->subject,
-                $reason->value,
-                $event->id,
-                $dlqError->getMessage(),
-            ));
-
+        // Sin registro en la DLQ NO hay `term`: borraría el evento sin dejar rastro.
+        if (!$this->sendToDlq($subscription, $message, $event, $attempt, $reason, "{$classification->code}: {$detail}")) {
             return;
         }
 
@@ -1075,23 +1066,55 @@ final class FluxBus
     // ─── DLQ ──────────────────────────────────────────────────────────────────
 
     private function sendToDlq(
-        string $subject,
+        Subscription $subscription,
+        RawMessage $message,
         FluxEvent $event,
-        string $consumer,
         int $attempts,
         ErrorClass $reason,
         string $error,
-    ): void {
-        $dead = Envelope::toDlqEvent($event, $reason, $attempts, $consumer, $error);
+    ): bool {
+        $subject = $subscription->subject;
+        $sequence = Ack::streamSequence($message->replyTo) ?? 0;
+        $dead = DlqStore::fit(
+            Envelope::toDlqEvent($event, $reason, $attempts, $subscription->durable, $error),
+            $subscription->stream,
+            $sequence,
+        );
 
-        $this->send(
-            Protocol::dlqSubject($subject),
-            Envelope::serialize($dead),
-            // El id lleva el consumidor: dos consumidores distintos del mismo evento tienen
-            // derecho a un registro cada uno en la DLQ.
-            [Protocol::MSG_ID_HEADER => "dlq-{$event->id}-{$consumer}"],
+        return $this->storeInDlq(
+            $subject,
+            $message,
+            Envelope::encode($dead),
+            // El id lleva el consumidor: dos consumidores del mismo evento tienen derecho a un registro cada uno.
+            DlqStore::msgId($event->id, $subscription->durable, $sequence),
             $event->dataclassification,
-            Protocol::dlqStreamName(Protocol::parseSubject($subject)->domain),
+            $attempts,
+            "el evento {$event->id} de {$subject} ({$reason->value})",
+        );
+    }
+
+    private function storeInDlq(
+        string $subject,
+        RawMessage $message,
+        string $payload,
+        string $msgId,
+        string $classification,
+        int $attempt,
+        string $que,
+    ): bool {
+        return DlqStore::store(
+            fn () => $this->send(
+                Protocol::dlqSubject($subject),
+                $payload,
+                [Protocol::MSG_ID_HEADER => $msgId],
+                $classification,
+                Protocol::dlqStreamName(Protocol::parseSubject($subject)->domain),
+            ),
+            fn () => $this->acknowledge($message, Ack::WIP),
+            $this->stopping(...),
+            $attempt,
+            $que,
+            $this->options->logger,
         );
     }
 
@@ -1103,8 +1126,11 @@ final class FluxBus
      *
      * @return bool ¿Quedó constancia? Solo entonces procede el `term()`.
      */
-    private function sendRawToDlq(string $subject, string $raw, string $consumer, PoisonError $error): bool
+    private function sendRawToDlq(Subscription $subscription, RawMessage $message, PoisonError $error, int $attempt): bool
     {
+        $subject = $subscription->subject;
+        $raw = $message->payload;
+        $consumer = $subscription->durable;
         $id = Protocol::uuid7();
         $now = Envelope::now();
         $classification = self::declaredClassification($raw) ?? 'confidential';
@@ -1138,22 +1164,17 @@ final class FluxBus
             ],
         ];
 
-        try {
-            $this->send(
-                Protocol::dlqSubject($subject),
-                Json::encode($envelope),
-                [Protocol::MSG_ID_HEADER => "poison-{$id}"],
-                $classification,
-                Protocol::dlqStreamName(Protocol::parseSubject($subject)->domain),
-            );
+        $sequence = Ack::streamSequence($message->replyTo) ?? 0;
 
-            return true;
-        } catch (\Throwable $e) {
-            $this->log('error', "[flux] no se pudo escribir el POISON de {$subject} en la DLQ: "
-                . $e->getMessage());
-
-            return false;
-        }
+        return $this->storeInDlq(
+            $subject,
+            $message,
+            Json::encode($envelope),
+            "poison-{$subscription->stream}-{$consumer}-{$sequence}",
+            $classification,
+            $attempt,
+            "el POISON de {$subject} (seq {$sequence})",
+        );
     }
 
     /** La clasificación que declara un cuerpo que no es un evento válido, si se puede leer y es una de las cuatro. */

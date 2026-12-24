@@ -65,6 +65,10 @@ final class CorreccionesFirmaTest extends CorreccionesTestCase
             self::assertStringNotContainsString('outcome="poison"', $texto);
             self::assertSame($modo === VerificationMode::Warn ? 1 : 0, $vistos);
             if ($modo === VerificationMode::Require) {
+                $muerto = $this->guardado('DLQ_CLIENTES', 1);
+                // La entrada de estado lleva la revisión en su `Nats-Msg-Id`.
+                self::assertMatchesRegularExpression('/Nats-Msg-Id: dlq-\S+-tienda-1__state_clientes_cliente_v1__acme-2\b/', $muerto['headers']);
+                self::assertStringNotContainsString('Nats-TTL', $muerto['headers']);
                 self::assertStringContainsString('code="SIGNING_KEY_MISMATCH"', $texto);
             }
         }
