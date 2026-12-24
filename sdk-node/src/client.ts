@@ -1025,11 +1025,14 @@ export class FluxBus {
     error: string,
   ): Promise<void> {
     const { domain } = parseSubject(subject);
-    const dlqEvent = fitDlqEvent(toDlqEvent(event, { reason, attempts, consumer, error }), {
-      stream: streamName(domain),
-      seq,
-    });
-    await this.#publishDlq(subject, dlqEvent, dlqMsgId(event.id, consumer, seq));
+    const msgID = dlqMsgId(event.id, consumer, seq);
+    const dlqEvent = fitDlqEvent(
+      toDlqEvent(event, { reason, attempts, consumer, error }),
+      { stream: streamName(domain), seq },
+      msgID,
+      this.#nc.info?.max_payload,
+    );
+    await this.#publishDlq(subject, dlqEvent, msgID);
   }
 
   /** Un POISON no tiene CloudEvent que preservar; se guarda el cuerpo crudo. */

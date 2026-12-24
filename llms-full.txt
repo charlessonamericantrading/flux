@@ -1729,6 +1729,8 @@ Un SDK **DEBE**:
   que de repente se vuelve lento con un lote ya pedido.
 - **Reabrir el consumo si el durable desaparece** (`409 Consumer Deleted`, `404`, `503`), con espera creciente y **avisando en el log**. Un
   consumidor que deja de recibir sin decirlo es indistinguible de uno sano.
+- **Notar en 15 s o menos que una petición se ha perdido** y volver a pedir, con `idle_heartbeat` o con un `expires` corto. Una que llega
+  mientras se borra el durable no recibe **ninguna** respuesta: con `expires` de 30 s, son 30 s sin consumir y sin saberlo (A-285).
 
 ### 2.4 Desde dónde empieza un consumidor nuevo
 
@@ -2160,7 +2162,8 @@ queda ninguna: el evento desaparecía de la cola sin estar en la DLQ, y el log d
   el servicio se pare. Mientras tanto ese consumo no avanza, y es a propósito: parar es mejor que perder.
 - **Decir la verdad en el log**: si quedan entregas, «se reentregará»; si no, «última entrega: se reintenta la DLQ».
 - **Que quepa.** Las extensiones `dlq*` ocupan sitio, y un evento de 1 MiB con ellas ya no entra en el broker. `publish()` **DEBE** rechazar
-  un evento de más de **1 040 384 bytes** (1 MiB menos 8 KiB). Un evento de otro productor que aun así no quepa se guarda sin su `data`:
+  un evento de más de **1 040 384 bytes** (1 MiB menos 8 KiB). Un evento de otro productor que aun así no quepa —el broker cuenta también
+  las cabeceras (A-278)— se guarda sin su `data`:
   `{ "omitido": "data", "stream": "EVT_…", "seq": n, "bytes": n }`, y el original sigue en su stream.
 
 **`Nats-Msg-Id` del mensaje de DLQ:** `dlq-<id>-<dlqconsumer>-<secuencia en el stream>`. La secuencia distingue el evento reproducido del

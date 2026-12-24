@@ -105,10 +105,12 @@ export function entradaDeRescate(aviso, { subject, data: bytes }) {
 
   const { data, ...sobre } = sinExtensiones(original);
   const event = { ...sobre, ...dlq, data };
-  const cabe = enc.encode(JSON.stringify(event)).byteLength <= canon().maxMensaje;
+  const msgID = `dlq-${original.id}-${consumidor}-${seq}`;
+  // El broker cuenta también las cabeceras: el `Nats-Msg-Id`, y 128 bytes para lo demás.
+  const cabe = enc.encode(JSON.stringify(event)).byteLength + enc.encode(msgID).byteLength + 128 <= canon().maxMensaje;
   return {
     subject: `dlq.${subject}`,
-    msgID: `dlq-${original.id}-${consumidor}-${seq}`,
+    msgID,
     event: cabe ? event : { ...event, data: { omitido: "data", stream, seq, bytes: enc.encode(JSON.stringify(data)).byteLength } },
   };
 }

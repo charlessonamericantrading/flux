@@ -85,8 +85,8 @@ const PULL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PUBLISH_CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// Lo que insiste con un acuse perdido: la mitad de `duplicate_window` — `lostAckRepeatMaxMs`.
 const PUBLISH_REPEAT_MAX: Duration = Duration::from_secs(60);
-/// Margen para las cabeceras al medir si un evento de DLQ cabe en el broker.
-const DLQ_HEADER_ROOM: usize = 256;
+/// Lo que ocupan las cabeceras de un mensaje de DLQ además del `Nats-Msg-Id`, que se mide aparte.
+const DLQ_HEADER_ROOM: usize = 128;
 /// Espera entre intentos de publicar en la DLQ: de 0,25 s a 5 s — `errors.dlqDelivery`.
 const DLQ_RETRY_FIRST: Duration = Duration::from_millis(250);
 const DLQ_RETRY_MAX: Duration = Duration::from_secs(5);
@@ -2334,6 +2334,10 @@ impl Bus {
             Utc::now(),
         );
         let (sequence, delivered) = position(msg);
+        // El msgID incluye el consumidor —dos consumidores del mismo evento son dos hechos— y la
+        // secuencia: un evento reproducido que vuelve a fallar es otro hecho, y sin ella el
+        // broker lo descartaría por duplicado.
+        let msg_id = format!("dlq-{}-{consumer}-{sequence}", dlq_event.id);
         let fits = |e: &Event| {
             serialize(e).ok().filter(|p| {
                 let limit = self
@@ -2342,7 +2346,7 @@ impl Bus {
                     .try_server_info()
                     .map_or(MAX_MESSAGE_BYTES, |i| i.max_payload.min(MAX_MESSAGE_BYTES));
                 // Las cabeceras también cuentan para el broker.
-                p.len() + DLQ_HEADER_ROOM <= limit
+                p.len() + msg_id.len() + DLQ_HEADER_ROOM <= limit
             })
         };
         let payload = if let Some(p) = fits(&dlq_event) {
@@ -2370,10 +2374,6 @@ impl Bus {
                 }
             }
         };
-        // El msgID incluye el consumidor —dos consumidores del mismo evento son dos hechos— y la
-        // secuencia: un evento reproducido que vuelve a fallar es otro hecho, y sin ella el
-        // broker lo descartaría por duplicado.
-        let msg_id = format!("dlq-{}-{consumer}-{sequence}", dlq_event.id);
         let saved = self
             .publish_dlq_insisting(
                 &dlq_subject(subject),
