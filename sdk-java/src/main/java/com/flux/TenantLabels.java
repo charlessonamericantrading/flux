@@ -75,6 +75,26 @@ final class TenantLabels implements MetricsSink {
     }
 
     @Override
+    public void stateWrite(String contract, StateWriteOutcome outcome) {
+        sink.stateWrite(contract, outcome);
+    }
+
+    @Override
+    public void rpcClientRequest(String operation, RpcClientOutcome outcome) {
+        sink.rpcClientRequest(operation, outcome);
+    }
+
+    @Override
+    public void rpcServerRequest(String operation, RpcServerOutcome outcome) {
+        sink.rpcServerRequest(operation, outcome);
+    }
+
+    @Override
+    public void rpcDuration(String operation, String role, double seconds) {
+        sink.rpcDuration(operation, role, seconds);
+    }
+
+    @Override
     public void connectionState(ConnectionState state) {
         sink.connectionState(state);
     }

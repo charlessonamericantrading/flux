@@ -36,6 +36,7 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -303,6 +304,11 @@ public final class Signing {
      *                             es Ed25519.
      */
     public static Verifier createVerifier(SigningOptions options) {
+        return createVerifier(options, UnaryOperator.identity());
+    }
+
+    /** El bus aisla con {@code isolate} el aviso del usuario (A-288). */
+    static Verifier createVerifier(SigningOptions options, UnaryOperator<Consumer<String>> isolate) {
         VerificationMode mode = options != null ? options.verify : VerificationMode.OFF;
         if (mode == null || mode == VerificationMode.OFF) {
             return null;
@@ -321,7 +327,7 @@ public final class Signing {
         }
 
         Consumer<String> warn = options.onWarn != null
-                ? options.onWarn
+                ? isolate.apply(options.onWarn)
                 : message -> System.getLogger("flux.signing").log(System.Logger.Level.WARNING, message);
 
         return new Verifier() {

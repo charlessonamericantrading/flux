@@ -168,7 +168,7 @@ protocolo a v2.
 | [Node / TypeScript](sdk-node/) | **L3** | 105 | ✅ | `signing` `security` `state` `rpc` |
 | [Python](sdk-python/) | **L3** | 205 | ✅ | `signing` |
 | [Go](sdk-go/) | **L3** | 206 | ✅ (también con `-race`; incl. los de integración contra NATS real) | `signing` `security` `state` `rpc` |
-| [Java](sdk-java/) | **L3** | 144 | ✅ (Maven en el runner) | `signing` |
+| [Java](sdk-java/) | **L3** | 319 | ✅ (Maven en el runner; incl. integración contra NATS real) | `signing` `security` `state` `rpc` |
 | [.NET](sdk-dotnet/) | **L3** | 189 | ✅ | `signing` |
 | [Rust](sdk-rust/) | L2 | 175 | ✅ (incl. 14 contra NATS real) | `signing` `security` `state` `rpc` |
 | [PHP](sdk-php/) | **L3** | 839 | ✅ incl. 171 contra un NATS real (las de seguridad, con TLS, nkeys y las ACLs generadas) | `signing` `security` `state` `rpc` |
