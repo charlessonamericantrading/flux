@@ -317,6 +317,7 @@ métricas. Para enchufar Micrometer u OpenTelemetry, implementa `MetricsSink`.
 | `flux_events_retried_total` | Counter | `subject`, `consumer`, `attempt` |
 | `flux_consumer_pending` | Gauge | `subject`, `consumer` |
 | `flux_connection_state` | Gauge | — |
+| Métricas, `onPoison`, `onDlq`, aviso de firma o regla del clasificador que lanzan | Podían perder el evento o repetir el handler | Se dice en el log (la primera vez y una de cada mil) y el evento sigue su curso; una regla que lanza cede a la siguiente (A-288) |
 
 - **`MetricsSink` tiene un método por métrica con parámetros nombrados, no un
   `Map<String,String>` genérico.** Es deliberado: un mapa de etiquetas es justo por donde
