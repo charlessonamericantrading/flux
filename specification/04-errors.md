@@ -251,7 +251,8 @@ nats stream get DLQ_PEDIDOS --last-for 'dlq.pedidos.pedido.v1.creado' --json \
 **El `Nats-Msg-Id` de un replay es `replay-<secuencia en la DLQ>-<id>`, no el `id`.** El `id` **del sobre** no cambia —es lo que hace idempotente el
 replay—, pero con el `id` también en la cabecera el broker descarta por duplicado todo lo reproducido a menos de 2 minutos de
 publicarse, que es cuando se reproduce un PERMANENT recién arreglado. La herramienta decía «1 republicado» y no había republicado
-nada (A-269). Quien reproduce **DEBE** además mirar el campo `duplicate` del acuse y no contar como hecho lo que el broker descartó.
+nada (A-269). Quien reproduce **DEBE** además mirar el campo `duplicate` del acuse y no contar como hecho lo que el broker descartó, y si la entrada
+se guardó sin su `data` porque no cabía ([§3.1](#31-la-última-entrega-no-se-puede-perder)), publicar el original de su stream, no la referencia.
 
 ### 4.2 Lo que murió sin llegar a la DLQ
 
@@ -262,6 +263,8 @@ la secuencia del mensaje (A-270).
 - `SYS_ADVISORIES` ([02-naming.md §3.4](02-naming.md)) **DEBE** existir en producción.
 - Alguien **DEBE** ejecutar **`flux dlq rescue`**, con credenciales de operación, de forma periódica o con `--watch`. Por cada aviso lee el
   evento original y lo copia a la DLQ con `dlqreason: "retryable"`, `dlqattempts` = las entregas agotadas y `dlqerror: "MAX_DELIVERIES: …"`.
+  El aviso resuelto se borra, así que el stream contiene siempre **lo pendiente**; el que no se pudo copiar se conserva. De un estado
+  se guarda la clave y la revisión ([10-state.md §6](10-state.md)), y si otro valor ya lo sustituyó no hay nada que rescatar.
 - `flux doctor` **DEBE** fallar si el stream no existe o si hay avisos sin rescatar.
 
 ## 5. Errores de la capacidad `security`
@@ -313,6 +316,10 @@ Un error accionable es el que no obliga a abrir el log del broker para saber qu�
 |---|---|---|
 | **DEBE nombrar** | El **recurso** que falta: el stream, o el consumidor **y** su stream. Y el **subject denegado** (el de la creación), tal como lo comunicó el broker | Lo que el SDK intentaba (publicar o suscribirse y, en términos de flux, a qué: «abrir el stream `EVT_PEDIDOS`») y el **subject denegado**, completo y sin normalizar |
 | **DEBE apuntar a** | **`flux provision`**, que se ejecuta con credenciales de **operación**, no con las del servicio ([06-security.md §3.6](06-security.md)) | La ACL del servicio, que es donde se arregla: [06-security.md §3](06-security.md) |
+
+Y si lo que falta o se deniega es el durable **de un tenant** ([02-naming.md §4](02-naming.md)), el mensaje de los dos **DEBE**
+decir qué tenant es y que se declara en `consumes[].tenants` ([06-security.md §3.0](06-security.md)): es lo que verá quien
+actualice un servicio que ya filtraba por tenant.
 
 Además, los dos de esta tabla (los de `connect()` tienen la suya en [§5.3](#53-errores-de-connect-la-conexión-inicial)):
 

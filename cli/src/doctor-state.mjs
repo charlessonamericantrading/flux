@@ -179,9 +179,9 @@ export function auditarDlqDeEstado(cfgEstado, dlq) {
   return [];
 }
 
-/** El contrato y el tenant que el NOMBRE de un durable de estado dice que lleva, o `null`. */
+/** El contrato y el tenant que el NOMBRE de un durable de estado dice que lleva, o `null`. El `__R<n>` de una copia no cuenta. */
 function leerNombreDurable(nombre) {
-  const partes = nombre.split("__");
+  const partes = nombre.replace(/__R\d+$/, "").split("__");
   if (partes.length < 2 || partes.length > 3 || !partes[1].startsWith("state_")) return null;
   return { servicio: partes[0], contrato: partes[1].slice("state_".length), tenant: partes[2] };
 }
@@ -215,7 +215,7 @@ export function auditarDurableEstado(cfg) {
   const nom = leerNombreDurable(nombre);
   const mf = filtro && /^state\.([a-z0-9-]+)\.([a-z0-9-]+)\.(v[1-9][0-9]*)\.([a-z0-9-]+|\*)\.\*$/.exec(filtro);
   if (!k.reDurable.test(nombre)) {
-    hallazgo("warn", null, `el durable no sigue <servicio>__state_<dom>_<agr>_v<M>[__<tenant>]`, `Sin el patrón no se sabe qué servicio lo tiene ni de qué tenant es — ${REF} §5.2`);
+    hallazgo("warn", null, `el durable no sigue <servicio>__state_<dom>_<agr>_v<M>[__<tenant>][__R<n>]`, `Sin el patrón no se sabe qué servicio lo tiene ni de qué tenant es — ${REF} §5.2`);
   }
   if (!mf) {
     hallazgo(

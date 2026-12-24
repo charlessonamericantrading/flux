@@ -97,6 +97,8 @@ const SERVICIOS: Record<string, ServicioAcl> = {
   // Consumidor sin permiso para crear su durable.
   "fx-sincons": { service: "fx-sincons", consumes: [SUBJECT], crearConsumidor: false },
   "fx-prov": { service: "fx-prov", consumes: [SUBJECT], crearConsumidor: false },
+  // Su manifiesto declara el tenant, pero nadie ha ejecutado `flux provision`.
+  "fx-tensin": { service: "fx-tensin", consumes: [SUBJECT], tenant: "acme", crearConsumidor: false },
 };
 
 /**
@@ -500,6 +502,36 @@ describeBroker("SDK Node bajo ACL exacta, con inbox privado", () => {
     await productor.publish(SUBJECT, { marca: "c2", tipo: "ok" });
     assert.ok(await esperarHasta(() => recibidos.length === 1, 3000), "el consumidor aprovisionado no recibió");
     assert.deepEqual(registro.filter((m) => /denegó/.test(m)), [], "intentó crear un consumidor que ya existía");
+  });
+
+  test("(c2b) filtrar por tenant sin declararlo en el manifiesto falla al arrancar y dice qué falta (A-261)", { timeout: 15_000 }, async () => {
+    // Quien actualiza un servicio que ya filtraba por tenant y no ha tocado su manifiesto: el durable sin sufijo ya no es el suyo.
+    const arreglo = (e: Error) => {
+      assert.match(e.message, /filtra por el tenant "acme"/);
+      assert.match(e.message, /"consumes": \[\{ "subject": "pedidos\.pedido\.v1\.creado", "tenants": \["acme"\] \}\]/);
+      assert.match(e.message, /flux provision/);
+    };
+    const { logger } = logs();
+    const sinDeclarar = await abrir("fx-tenb", { logger, tenantId: "acme" });
+    await assert.rejects(sinDeclarar.subscribe(SUBJECT, async () => {}), (e: unknown) => {
+      assert.ok(e instanceof PermissionDeniedError, `lanzó ${nombre(e)}: ${(e as Error).message}`);
+      assert.equal(e.subject, "$JS.API.CONSUMER.INFO.EVT_PEDIDOS.fx-tenb__pedidos_pedido_v1_creado__acme");
+      arreglo(e);
+      return true;
+    });
+    const sinProvisionar = await abrir("fx-tensin", { logger, tenantId: "acme" });
+    await assert.rejects(sinProvisionar.subscribe(SUBJECT, async () => {}), (e: unknown) => {
+      assert.ok(e instanceof NotProvisionedError, `lanzó ${nombre(e)}: ${(e as Error).message}`);
+      assert.equal(e.resource.name, "fx-tensin__pedidos_pedido_v1_creado__acme");
+      arreglo(e);
+      return true;
+    });
+    // Sin filtro de tenant, el mensaje no habla de tenants: no es ese el problema.
+    const sinTenant = await abrir("fx-sincons", { logger });
+    await assert.rejects(sinTenant.subscribe(SUBJECT, async () => {}), (e: unknown) => {
+      assert.doesNotMatch((e as Error).message, /tenant/);
+      return true;
+    });
   });
 
   test("(c3) un handler que provoca NotProvisionedError o PermissionDeniedError va a la DLQ a la primera y NO atasca la cola", { timeout: 30_000 }, async () => {

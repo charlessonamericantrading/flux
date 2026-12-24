@@ -185,7 +185,7 @@ await bus.publish("pedidos.pedido.v1.creado", {
 Reglas:
 - Solo el **servicio dueño del agregado** publica en su dominio. El broker lo aplica
   por ACL: publicar en un dominio ajeno es rechazado en el servidor, no en tu código.
-- Payload > **1 MiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
+- Evento > **1 MiB menos 8 KiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
 - Un hecho que llega de un **sistema externo** (un webhook de un tercero) se publica con `{ externalKey, time }`: el `id` es entonces
   **determinista** y el mismo aviso reenviado no se duplica ([01-envelope.md §2.6.1](specification/01-envelope.md)). Lo hace el gateway de borde.
 - `data` **DEBE** ser un objeto JSON en la raíz. Ni array ni escalar.
@@ -1226,6 +1226,8 @@ Un objeto JSON con las mismas claves en otro orden es equivalente como dato y
 ## 7. Límite de tamaño
 
 - El mensaje serializado **NO DEBE** superar **1 MiB**.
+- Un **evento**, al publicarse, **NO DEBE** superar **1 040 384 bytes**: 1 MiB menos 8 KiB, el sitio de las extensiones `dlq*`. Uno de
+  1 MiB exacto se publicaría y, si muriera, no cabría en la DLQ ([04-errors.md §3.1](04-errors.md)).
 - Un SDK L2 **DEBE** fallar en `publish()` al superarlo, con un error accionable.
 - Para payloads mayores, aplicar **claim-check**: subir el contenido a
   almacenamiento de objetos y publicar la referencia.
@@ -2187,7 +2189,8 @@ nats stream get DLQ_PEDIDOS --last-for 'dlq.pedidos.pedido.v1.creado' --json \
 **El `Nats-Msg-Id` de un replay es `replay-<secuencia en la DLQ>-<id>`, no el `id`.** El `id` **del sobre** no cambia —es lo que hace idempotente el
 replay—, pero con el `id` también en la cabecera el broker descarta por duplicado todo lo reproducido a menos de 2 minutos de
 publicarse, que es cuando se reproduce un PERMANENT recién arreglado. La herramienta decía «1 republicado» y no había republicado
-nada (A-269). Quien reproduce **DEBE** además mirar el campo `duplicate` del acuse y no contar como hecho lo que el broker descartó.
+nada (A-269). Quien reproduce **DEBE** además mirar el campo `duplicate` del acuse y no contar como hecho lo que el broker descartó, y si la entrada
+se guardó sin su `data` porque no cabía ([§3.1](#31-la-última-entrega-no-se-puede-perder)), publicar el original de su stream, no la referencia.
 
 ### 4.2 Lo que murió sin llegar a la DLQ
 
@@ -2198,6 +2201,8 @@ la secuencia del mensaje (A-270).
 - `SYS_ADVISORIES` ([02-naming.md §3.4](02-naming.md)) **DEBE** existir en producción.
 - Alguien **DEBE** ejecutar **`flux dlq rescue`**, con credenciales de operación, de forma periódica o con `--watch`. Por cada aviso lee el
   evento original y lo copia a la DLQ con `dlqreason: "retryable"`, `dlqattempts` = las entregas agotadas y `dlqerror: "MAX_DELIVERIES: …"`.
+  El aviso resuelto se borra, así que el stream contiene siempre **lo pendiente**; el que no se pudo copiar se conserva. De un estado
+  se guarda la clave y la revisión ([10-state.md §6](10-state.md)), y si otro valor ya lo sustituyó no hay nada que rescatar.
 - `flux doctor` **DEBE** fallar si el stream no existe o si hay avisos sin rescatar.
 
 ## 5. Errores de la capacidad `security`
@@ -2249,6 +2254,10 @@ Un error accionable es el que no obliga a abrir el log del broker para saber qu�
 |---|---|---|
 | **DEBE nombrar** | El **recurso** que falta: el stream, o el consumidor **y** su stream. Y el **subject denegado** (el de la creación), tal como lo comunicó el broker | Lo que el SDK intentaba (publicar o suscribirse y, en términos de flux, a qué: «abrir el stream `EVT_PEDIDOS`») y el **subject denegado**, completo y sin normalizar |
 | **DEBE apuntar a** | **`flux provision`**, que se ejecuta con credenciales de **operación**, no con las del servicio ([06-security.md §3.6](06-security.md)) | La ACL del servicio, que es donde se arregla: [06-security.md §3](06-security.md) |
+
+Y si lo que falta o se deniega es el durable **de un tenant** ([02-naming.md §4](02-naming.md)), el mensaje de los dos **DEBE**
+decir qué tenant es y que se declara en `consumes[].tenants` ([06-security.md §3.0](06-security.md)): es lo que verá quien
+actualice un servicio que ya filtraba por tenant.
 
 Además, los dos de esta tabla (los de `connect()` tienen la suya en [§5.3](#53-errores-de-connect-la-conexión-inicial)):
 
@@ -2965,9 +2974,11 @@ de **operación**, que no son las de ningún servicio. `flux provision <services
 mismo manifiesto que el generador de ACL y crea, de forma idempotente, lo que esas ACLs
 presuponen: `EVT_<DOM>` y `DLQ_<DOM>` por dominio y un durable por subject consumido; y, para
 los dominios con estado, `STATE_<DOM>`, la DLQ de estado y los durables de cada `watches`
-([§3.8](#38-estado-replicado-watches-y-sus-permisos)). Si algo
-existe con otra configuración, informa de la diferencia y **no lo sobrescribe**; no borra
-nunca.
+([§3.8](#38-estado-replicado-watches-y-sus-permisos)); y `SYS_ADVISORIES`
+([02-naming.md §3.4](02-naming.md)). Si algo existe con otra configuración, informa de la
+diferencia y **no lo sobrescribe**; no borra nunca. Dos cambios sí hace en lo que ya existe,
+porque no pierden un mensaje y sin ellos algo se rompe: ampliar `DLQ_<DOM>` con la DLQ de estado
+(A-44) y activar `allow_msg_ttl` (A-260).
 
 Un SDK que intente crear un stream o un consumidor y reciba una denegación **DEBE** fallar
 con un error accionable, **`NOT_PROVISIONED`**, que nombre el recurso que falta y diga que
@@ -4805,7 +4816,7 @@ PERMANENT, o agota sus reintentos, manda la entrada a la **DLQ de estado**.
   tomados del subject**, `partitionkey` = **la clave**, `dataclassification: "internal"`, las `dlq*`
   (`dlqreason: "poison"`) y `data: { key, revision }`. Lo único que **no** es reproducible byte a
   byte entre dos consumos es lo que depende del reloj y del azar: `id`, `correlationid` y `time`.
-- **`Nats-Msg-Id` de la DLQ de estado:** `dlq-<id>-<dlqconsumer>`, como en los eventos.
+- **`Nats-Msg-Id` de la DLQ de estado:** `dlq-<id>-<dlqconsumer>-<revisión>`, como en los eventos ([04-errors.md §3.1](04-errors.md)).
 
 **El estado no se reproduce desde la DLQ.** Republicar un valor viejo pisaría uno más nuevo —la
 DLQ guarda el *fallo*, no el estado—, y ahora ni siquiera tiene el dato. `flux dlq replay`
@@ -6308,8 +6319,8 @@ Y los que **solo existen en el borde** (no son códigos del protocolo ni de ning
 - **Cuerpo: 1 MiB** ([01-envelope.md §7](01-envelope.md)). Se comprueba **antes de leer**: un `Content-Length` mayor es `413` sin
   leer el cuerpo, **con `Connection: close` y cerrando el socket**. Medido (A-152): sin cerrarlo, Node **lee y descarta los
   52 428 800 bytes declarados** aunque ya haya respondido `413`; cerrando, lee 65 481. Sin `Content-Length` (*chunked*), se corta al
-  pasar el límite (A-152: a 9 090 bytes del límite). El **evento** también tiene 1 MiB y el sobre ocupa unos 425 bytes: un cuerpo de
-  1 047 673 bytes cabe y uno de 1 048 473, no (A-152), y es `413` igualmente.
+  pasar el límite (A-152: a 9 090 bytes del límite). El **evento** tiene su propio límite, 1 040 384 bytes ([01-envelope.md §7](01-envelope.md)), y
+  el sobre ocupa unos 425: un cuerpo de 1 039 800 bytes cabe y uno de 1 040 400, no, y es `413` igualmente.
 - **Peticiones por token**: un cubo de tokens por token (`requests` por `perSeconds`, con ráfaga), en memoria: con **N
   instancias**, N veces el límite. Al agotarse, `429` con `Retry-After`. Los webhooks, que no llevan token, tienen **su cubo por
   nombre de hook**.

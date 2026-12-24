@@ -165,7 +165,7 @@ await bus.publish("pedidos.pedido.v1.creado", {
 Reglas:
 - Solo el **servicio dueño del agregado** publica en su dominio. El broker lo aplica
   por ACL: publicar en un dominio ajeno es rechazado en el servidor, no en tu código.
-- Payload > **1 MiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
+- Evento > **1 MiB menos 8 KiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
 - Un hecho que llega de un **sistema externo** (un webhook de un tercero) se publica con `{ externalKey, time }`: el `id` es entonces
   **determinista** y el mismo aviso reenviado no se duplica ([01-envelope.md §2.6.1](specification/01-envelope.md)). Lo hace el gateway de borde.
 - `data` **DEBE** ser un objeto JSON en la raíz. Ni array ni escalar.

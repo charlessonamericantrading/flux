@@ -28,6 +28,10 @@ export const STATE_CONTRACT_RE =
 /** El tenant de un ESTADO (no el de un evento, que es cualquier cadena): 10-state.md §2.4. */
 export const STATE_TENANT_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export const STATE_TENANT_MAX = 64;
+/** Copias con réplica propia de un `watches`: durables `…__R0` a `…__R999` — 10-state.md §5.2. */
+export const REPLICAS_MAX = 1000;
+/** Desde dónde empieza un durable de evento que se crea — 03-delivery.md §2.4. */
+export const FROM_VALUES = Object.freeze(["all", "new"]);
 /**
  * Dominios que no pueden ser de nadie — 02-naming.md §1.3. Cada uno es un espacio de nombres del
  * protocolo, y en la ACL el motivo es concreto: un servicio que «fuese dueño» de `state` recibiría
@@ -80,7 +84,14 @@ export const dlqStreamName = (domain) => `DLQ_${domain.replace(/-/g, "_").toUppe
  * (02-naming.md §4 solo menciona los puntos; los SDKs de Node y Rust sustituyen también los
  * guiones, y el nombre que importa es el que el SDK pide al broker.)
  */
-export const durableName = (service, subject) => `${service}__${subject.replace(/[.-]/g, "_")}`;
+export const durableName = (service, subject, tenant) =>
+  `${service}__${subject.replace(/[.-]/g, "_")}${sufijoTenant(tenant)}`;
+
+/**
+ * `__acme_corp`, o nada. El tenant va en el nombre porque un durable compartido REPARTE los mensajes entre quienes lo usan
+ * (A-47): dos copias de un servicio, una por tenant, confirmarían y descartarían cada una lo que era de la otra (A-261).
+ */
+const sufijoTenant = (tenant) => (tenant ? `__${tenant.replace(/-/g, "_")}` : "");
 
 /**
  * Durable con el que el dueño de un dominio lee su propia DLQ: `pedidos-api__dlq_pedidos`.
@@ -102,10 +113,11 @@ export const stateStreamName = (domain) => `STATE_${domain.replace(/-/g, "_").to
  * Durable de un `watch`: `tienda-web__state_clientes_cliente_v1` y, si confina a un tenant,
  * `…__acme` (los guiones del tenant pasan a `_`) — 10-state.md §5.2. El tenant va en el nombre
  * porque un durable compartido REPARTE los mensajes entre quienes lo usan (A-47): dos instancias de
- * un servicio, una por tenant, con un durable sin sufijo se quitarían la mitad de la foto.
+ * un servicio, una por tenant, con un durable sin sufijo se quitarían la mitad de la foto. Con `replica`, termina en `__R<n>`:
+ * un durable por COPIA, para el servicio cuyas copias guardan cada una la suya (A-263).
  */
-export const stateDurableName = (service, contract, tenant) =>
-  `${service}__state_${contract.replace(/[.-]/g, "_")}${tenant ? `__${tenant.replace(/-/g, "_")}` : ""}`;
+export const stateDurableName = (service, contract, tenant, replica) =>
+  `${service}__state_${contract.replace(/[.-]/g, "_")}${sufijoTenant(tenant)}${replica === undefined || replica === null ? "" : `__R${replica}`}`;
 
 /** Durable con el que el DUEÑO lee la DLQ de estado de su dominio — 10-state.md §6. */
 export const dlqStateDurableName = (service, domain) =>
@@ -226,13 +238,80 @@ function normalizarBundle(b) {
 }
 
 /**
- * Normaliza `watches` de un servicio a `{ contract, domain, tenants }`, o `{ error, hint }`.
+ * La lista `tenants` de una entrada de `consumes` o de `watches`: `{ tenants }` ordenada, o `{ error, hint }`. Nunca puede ser una
+ * lista vacía: se leería como «ninguno» y significaría «todos», la misma trampa de `allow: []` (A-25).
+ */
+function normalizarTenants(que, t) {
+  if (!Array.isArray(t) || t.length === 0) {
+    return {
+      error: `${que}: \`tenants\` debe ser una lista NO vacía`,
+      hint: `Para todos los tenants, pon "${que}" a secas: una lista vacía sería «ninguno» escrito como «todos»`,
+    };
+  }
+  for (const x of t) {
+    if (typeof x !== "string" || !STATE_TENANT_RE.test(x) || x.length > STATE_TENANT_MAX) {
+      return {
+        error: `${que}: tenant inválido ${JSON.stringify(x)}`,
+        hint: `kebab-case en minúsculas y como mucho ${STATE_TENANT_MAX} caracteres, sin comodines: forma parte del nombre del durable — 10-state.md §2.4, 02-naming.md §4`,
+      };
+    }
+  }
+  if (new Set(t).size !== t.length) {
+    return { error: `${que}: tenants repetidos en ${JSON.stringify(t)}`, hint: "Un durable por tenant: dos entradas darían el mismo" };
+  }
+  return { tenants: [...t].sort() };
+}
+
+/**
+ * Normaliza una entrada de `consumes` a `{ subject, tenants, from }`, o `{ error, hint }` — 06-security.md §3.0.
+ *
+ * Es un subject (o un patrón acabado en `>`) a secas, o `{ subject, tenants, from }`. Ninguna errata puede degradarse a «todos
+ * los tenants» ni a «toda la historia»: una clave o un valor que no se conoce es un error.
+ */
+export function normalizarConsume(entrada) {
+  if (typeof entrada === "string") return { subject: entrada, tenants: null, from: "all" };
+  if (entrada === null || typeof entrada !== "object" || Array.isArray(entrada)) {
+    return {
+      error: `entrada inválida ${JSON.stringify(entrada)}`,
+      hint: 'Un subject ("pedidos.pedido.v1.creado"), un patrón acabado en `>`, o { "subject": "…", "tenants": ["acme"], "from": "new" }',
+    };
+  }
+  const raro = Object.keys(entrada).find((k) => !["subject", "tenants", "from"].includes(k) && !k.startsWith("$"));
+  if (raro !== undefined) {
+    return {
+      error: `campo desconocido «${raro}» en ${JSON.stringify(entrada)}`,
+      hint:
+        raro === "tenant"
+          ? "¿Querías `tenants`, una lista? Una errata aquí NO puede degradarse a «todos los tenants»"
+          : "Un `consumes` solo admite `subject`, `tenants` y `from`",
+    };
+  }
+  if (typeof entrada.subject !== "string" || entrada.subject === "") {
+    return { error: `falta \`subject\` en ${JSON.stringify(entrada)}`, hint: "Un subject exacto o un patrón acabado en `>`" };
+  }
+  const from = entrada.from ?? "all";
+  if (!FROM_VALUES.includes(from)) {
+    return {
+      error: `${entrada.subject}: \`from\` vale ${JSON.stringify(from)}`,
+      hint: `${FROM_VALUES.map((v) => JSON.stringify(v)).join(" o ")}: desde dónde empieza un durable que se crea — 03-delivery.md §2.4`,
+    };
+  }
+  if (!("tenants" in entrada)) return { subject: entrada.subject, tenants: null, from };
+  const t = normalizarTenants(entrada.subject, entrada.tenants);
+  return t.error ? t : { subject: entrada.subject, tenants: t.tenants, from };
+}
+
+/** Una entrada de `consumes` normalizada, en una línea: para los comentarios de la config y los mensajes. */
+export const describirConsume = ({ subject, tenants, from }) =>
+  subject + (tenants ? ` (tenant ${tenants.join(", ")})` : "") + (from === "new" ? " (desde ahora)" : "");
+
+/**
+ * Normaliza `watches` de un servicio a `{ contract, domain, tenants, replicas }`, o `{ error, hint }`.
  *
  * Una entrada es el contrato a secas, `"clientes.cliente.v1"` (TODOS los tenants), o un objeto
  * `{ "contract": "clientes.cliente.v1", "tenants": ["acme"] }` que confina el servicio a esos tenants:
  * el filtro de su durable y su `DIRECT.GET` llevan el tenant, y es el BROKER quien impide el resto
- * (A-14, A-38). `tenants` nunca puede ser una lista vacía: se leería como «ninguno» y significaría
- * «todos», la misma trampa de `allow: []` (A-25).
+ * (A-14, A-38). `replicas: n` da un durable por COPIA del servicio, para el que guarda en cada una su propia réplica.
  */
 function normalizarWatch(entrada) {
   if (typeof entrada !== "string" && (entrada === null || typeof entrada !== "object" || Array.isArray(entrada))) {
@@ -243,14 +322,14 @@ function normalizarWatch(entrada) {
   }
   const contract = typeof entrada === "string" ? entrada : entrada.contract;
   if (typeof entrada === "object") {
-    const raros = Object.keys(entrada).filter((k) => k !== "contract" && k !== "tenants" && !k.startsWith("$"));
+    const raros = Object.keys(entrada).filter((k) => !["contract", "tenants", "replicas"].includes(k) && !k.startsWith("$"));
     if (raros.length) {
       return {
         error: `campo desconocido «${raros[0]}» en ${JSON.stringify(entrada)}`,
         hint:
           raros[0] === "tenant"
             ? "¿Querías `tenants`, una lista? Una errata aquí NO puede degradarse a «todos los tenants»"
-            : "Un `watches` solo admite `contract` y `tenants`",
+            : "Un `watches` solo admite `contract`, `tenants` y `replicas`",
       };
     }
   }
@@ -266,27 +345,18 @@ function normalizarWatch(entrada) {
   const domain = domainOf(contract);
   let tenants = null;
   if (typeof entrada === "object" && "tenants" in entrada) {
-    const t = entrada.tenants;
-    if (!Array.isArray(t) || t.length === 0) {
-      return {
-        error: `${contract}: \`tenants\` debe ser una lista NO vacía`,
-        hint: 'Para todos los tenants, pon el contrato a secas ("clientes.cliente.v1"): una lista vacía sería «ninguno» escrito como «todos»',
-      };
-    }
-    for (const x of t) {
-      if (typeof x !== "string" || !STATE_TENANT_RE.test(x) || x.length > STATE_TENANT_MAX) {
-        return {
-          error: `${contract}: tenant inválido ${JSON.stringify(x)}`,
-          hint: `kebab-case en minúsculas y como mucho ${STATE_TENANT_MAX} caracteres, sin comodines — 10-state.md §2.4. El de un estado es más estricto que el de un evento`,
-        };
-      }
-    }
-    if (new Set(t).size !== t.length) {
-      return { error: `${contract}: tenants repetidos en ${JSON.stringify(t)}`, hint: "Un durable por tenant: dos entradas darían el mismo" };
-    }
-    tenants = [...t].sort();
+    const t = normalizarTenants(contract, entrada.tenants);
+    if (t.error) return t;
+    tenants = t.tenants;
   }
-  return { contract, domain, tenants };
+  const replicas = typeof entrada === "object" && "replicas" in entrada ? entrada.replicas : null;
+  if (replicas !== null && !(Number.isInteger(replicas) && replicas >= 1 && replicas <= REPLICAS_MAX)) {
+    return {
+      error: `${contract}: \`replicas\` debe ser un entero de 1 a ${REPLICAS_MAX}, no ${JSON.stringify(replicas)}`,
+      hint: "Cuántas copias del servicio guardan CADA UNA su propia réplica. Si todas escriben en la misma base de datos, no lo pongas: se reparten las claves — 10-state.md §5.2",
+    };
+  }
+  return { contract, domain, tenants, replicas };
 }
 
 /**
@@ -352,6 +422,12 @@ export function analizarManifiesto(manifiesto, bundle) {
   const problemas = [];
   const err = (m, hint) => problemas.push({ m, hint });
   const lista = manifiesto?.services;
+
+  // Es el nombre de la account en la config generada, que es TEXTO: con llaves dentro, un `environment` colaba un usuario
+  // sin permisos definidos —en NATS, sin restricción— y `--check` lo daba por válido (A-273).
+  if (manifiesto?.environment !== undefined && !SERVICE_RE.test(manifiesto.environment)) {
+    err(`\`environment\` inválido: ${JSON.stringify(manifiesto.environment)}`, "kebab-case en minúsculas, como «produccion» — da nombre a la account");
+  }
 
   if (!Array.isArray(lista) || lista.length === 0) {
     err("el manifiesto no declara ningún servicio", "Falta `services`, o está vacío");
@@ -491,11 +567,18 @@ export function analizarManifiesto(manifiesto, bundle) {
   const servicios = [];
 
   for (const svc of lista) {
-    const consumidos = new Set();
-    const escritos = Array.isArray(svc?.consumes) ? svc.consumes : [];
+    const consumidos = new Map(); // subject → { subject, tenants, from }
+    const escritos = [];
 
-    for (const c of escritos) {
-      const dominio = typeof c === "string" ? domainOf(c) : "";
+    for (const entrada of Array.isArray(svc?.consumes) ? svc.consumes : []) {
+      const n = normalizarConsume(entrada);
+      if (n.error) {
+        err(`${svc.name}: consumes: ${n.error}`, n.hint);
+        continue;
+      }
+      escritos.push(describirConsume(n));
+      const c = n.subject;
+      const dominio = domainOf(c);
       if (dominio.includes("*") || dominio.includes(">")) {
         err(
           `${svc.name} consume "${c}" con comodín en el dominio`,
@@ -533,14 +616,24 @@ export function analizarManifiesto(manifiesto, bundle) {
           "Un servicio que consume sus propios eventos suele ser una señal de que el flujo debería ser una llamada interna, no un evento",
         );
       }
-      for (const s of r.subjects) consumidos.add(s);
+      for (const s of r.subjects) {
+        const nueva = { subject: s, tenants: n.tenants, from: n.from };
+        const previa = consumidos.get(s);
+        if (previa && describirConsume(previa) !== describirConsume(nueva)) {
+          err(
+            `${svc.name} consume "${s}" con dos configuraciones: ${describirConsume(previa)} y ${describirConsume(nueva)}`,
+            "Un subject, una entrada: con dos no se sabe qué durables tiene ni desde dónde empiezan. ¿Lo captura también un patrón acabado en `>`?",
+          );
+        }
+        consumidos.set(s, nueva);
+      }
     }
 
     // Dos subjects distintos pueden dar el mismo nombre de durable (`a-b.c…` y `a.b-c…`
     // → `a_b_c…`): el segundo `consumers.add` reutilizaría el durable del primero con otro
     // filtro y el servicio recibiría los eventos equivocados sin ningún error.
     const porDurable = new Map();
-    for (const s of consumidos) {
+    for (const s of consumidos.keys()) {
       const d = durableName(svc.name, s);
       if (porDurable.has(d)) {
         err(
@@ -643,8 +736,10 @@ export function analizarManifiesto(manifiesto, bundle) {
       name: svc.name,
       via: svc.via === "gateway" ? "gateway" : null,
       owns,
-      consumes: [...escritos],
-      subjects: [...consumidos].sort(),
+      consumes: escritos,
+      subjects: [...consumidos.keys()].sort(),
+      // Lo mismo con sus opciones: de aquí salen los durables (uno por tenant) y desde dónde empiezan.
+      subscriptions: [...consumidos.values()].sort((a, b) => (a.subject < b.subject ? -1 : 1)),
       // Dominios que posee y que tienen estado: los que reciben `state.<dom>.>` y su DLQ de estado.
       stateOwns: owns.filter((d) => dominiosConEstado.has(d) && !RESERVED_DOMAINS.includes(d)).sort(),
       watches: observados.sort((a, b) => (a.contract < b.contract ? -1 : 1)),
@@ -689,8 +784,8 @@ export function analizarManifiesto(manifiesto, bundle) {
  *   allowResponses  `{ max, expires }` si el servicio atiende alguna operación (el dueño responde con él, sin ningún
  *              permiso de publicación sobre inboxes); `null` si no
  *   durables   [{ stream, durable, filter, kind }] — lo que `flux provision` tiene que crear.
- *              `kind` ∈ `events | dlq | state | dlq-state`; los de `state` llevan además
- *              `contract` y `tenant` (`null` si observan todos)
+ *              `kind` ∈ `events | dlq | state | dlq-state`; los de `events` llevan además `tenant` y `from`, y los de `state`,
+ *              `contract`, `tenant` (`null` si observan todos) y `replica` (`null` si las copias se lo reparten)
  *
  * Nunca se emite, y por eso queda denegado por omisión: `CONSUMER.DURABLE.CREATE.*` (el
  * filtro va en el cuerpo y ninguna ACL lo ve), `STREAM.MSG.GET.*`, y todo lo que cree,
@@ -730,17 +825,22 @@ export function permisosDe(servicio, { dev = false } = {}) {
     ]);
   }
 
-  for (const s of servicio.subjects) {
+  // Con `tenants`, un durable por cada uno y NUNCA el que no lleva sufijo: una copia que olvide su tenant falla al arrancar
+  // (NOT_PROVISIONED) en vez de llevarse, y descartar, los eventos de otra.
+  const suscripciones = servicio.subscriptions ?? servicio.subjects.map((subject) => ({ subject, tenants: null, from: "all" }));
+  for (const { subject: s, tenants, from } of suscripciones) {
     const stream = streamName(domainOf(s));
-    const durable = durableName(servicio.name, s);
-    durables.push({ stream, durable, filter: s, kind: "events" });
-    grupo(`Consume ${s}  (durable ${durable})`, [
-      ...(dev ? [`$JS.API.CONSUMER.CREATE.${stream}.${durable}.${s}`] : []),
-      `$JS.API.CONSUMER.INFO.${stream}.${durable}`,
-      `$JS.API.CONSUMER.MSG.NEXT.${stream}.${durable}`,
-      `$JS.ACK.${stream}.${durable}.>`,
-      `dlq.${s}`,
-    ]);
+    for (const tenant of tenants ?? [null]) {
+      const durable = durableName(servicio.name, s, tenant);
+      durables.push({ stream, durable, filter: s, kind: "events", tenant, from });
+      grupo(`Consume ${s}${tenant ? ` (tenant ${tenant})` : ""}  (durable ${durable})`, [
+        ...(dev ? [`$JS.API.CONSUMER.CREATE.${stream}.${durable}.${s}`] : []),
+        `$JS.API.CONSUMER.INFO.${stream}.${durable}`,
+        `$JS.API.CONSUMER.MSG.NEXT.${stream}.${durable}`,
+        `$JS.ACK.${stream}.${durable}.>`,
+        `dlq.${s}`,
+      ]);
+    }
   }
 
   // El dueño lee su propia DLQ con un pull consumer sobre DLQ_<DOM>, no con una
@@ -796,10 +896,11 @@ export function permisosDe(servicio, { dev = false } = {}) {
   // DIRECT.GET por cada uno. Sin `tenants`, `*` en lugar del tenant: observa todos.
   for (const w of observados) {
     const stream = stateStreamName(w.domain);
-    for (const tenant of w.tenants ?? [null]) {
-      const durable = stateDurableName(servicio.name, w.contract, tenant);
+    const copias = w.replicas ? Array.from({ length: w.replicas }, (_, n) => n) : [null];
+    for (const [tenant, replica] of (w.tenants ?? [null]).flatMap((t) => copias.map((r) => [t, r]))) {
+      const durable = stateDurableName(servicio.name, w.contract, tenant, replica);
       const filter = `state.${w.contract}.${tenant ?? "*"}.*`;
-      durables.push({ stream, durable, filter, kind: "state", contract: w.contract, tenant });
+      durables.push({ stream, durable, filter, kind: "state", contract: w.contract, tenant, replica });
       grupo(`Observa el estado de ${w.contract}${tenant ? ` (tenant ${tenant})` : " (todos los tenants)"}  (durable ${durable})`, [
         ...(dev ? [`$JS.API.CONSUMER.CREATE.${stream}.${durable}.${filter}`] : []),
         `$JS.API.CONSUMER.INFO.${stream}.${durable}`,

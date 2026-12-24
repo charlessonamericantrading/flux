@@ -737,7 +737,7 @@ PERMANENT, o agota sus reintentos, manda la entrada a la **DLQ de estado**.
   tomados del subject**, `partitionkey` = **la clave**, `dataclassification: "internal"`, las `dlq*`
   (`dlqreason: "poison"`) y `data: { key, revision }`. Lo único que **no** es reproducible byte a
   byte entre dos consumos es lo que depende del reloj y del azar: `id`, `correlationid` y `time`.
-- **`Nats-Msg-Id` de la DLQ de estado:** `dlq-<id>-<dlqconsumer>`, como en los eventos.
+- **`Nats-Msg-Id` de la DLQ de estado:** `dlq-<id>-<dlqconsumer>-<revisión>`, como en los eventos ([04-errors.md §3.1](04-errors.md)).
 
 **El estado no se reproduce desde la DLQ.** Republicar un valor viejo pisaría uno más nuevo —la
 DLQ guarda el *fallo*, no el estado—, y ahora ni siquiera tiene el dato. `flux dlq replay`

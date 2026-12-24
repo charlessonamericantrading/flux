@@ -377,6 +377,7 @@ const SERVICIOS_DE_ESTADO = [
   { name: "crm-api", owns: ["clientes"], subjects: [], stateOwns: ["clientes"], watches: [] },
   { name: "tienda-web", owns: [], subjects: [], stateOwns: [], watches: [{ contract: "clientes.cliente.v1", domain: "clientes", tenants: ["acme"] }] },
   { name: "informes-api", owns: [], subjects: [], stateOwns: [], watches: [{ contract: "clientes.cliente.v1", domain: "clientes", tenants: null }] },
+  { name: "copias-web", owns: [], subjects: [], stateOwns: [], watches: [{ contract: "clientes.cliente.v1", domain: "clientes", tenants: ["acme", "globex"], replicas: 2 }] },
   {
     name: "mixto-api",
     owns: ["pedidos"],
@@ -517,15 +518,17 @@ function fallosDeAclDeEstado(doc, emitir = permisosDe) {
 
       // Los durables de estado: uno por (contrato, tenant), con el nombre y el filtro de 10-state.md.
       const deEstado = e.durables.filter((d) => d.kind === "state");
-      const esperadosDur = svc.watches.flatMap((w) => (w.tenants ?? [null]).map((t) => ({ contract: w.contract, tenant: t, filter: `state.${w.contract}.${t ?? "*"}.*` })));
+      const copias = (w) => (w.replicas ? [...Array(w.replicas).keys()] : [null]);
+      const esperadosDur = svc.watches.flatMap((w) => (w.tenants ?? [null]).flatMap((t) => copias(w).map((r) => ({ contract: w.contract, tenant: t, replica: r, filter: `state.${w.contract}.${t ?? "*"}.*` }))));
+      if (new Set(deEstado.map((d) => d.durable)).size !== deEstado.length) f.push(`${donde}: dos durables de estado con el mismo nombre: se repartirían las claves`);
       if (deEstado.length !== esperadosDur.length) f.push(`${donde} declara ${deEstado.length} durable(s) de estado y debería declarar ${esperadosDur.length}`);
       for (const d of deEstado) {
         if (!durableEstado.test(d.durable)) f.push(`${donde}: el durable de estado «${d.durable}» no cumple state.watch.durable.pattern`);
         if (d.stream !== `STATE_${d.contract.split(".")[0].replace(/-/g, "_").toUpperCase()}`) f.push(`${donde}: el durable «${d.durable}» va sobre ${d.stream}`);
-        if (!esperadosDur.some((x) => x.contract === d.contract && x.tenant === d.tenant && x.filter === d.filter)) f.push(`${donde}: el durable «${d.durable}» tiene un filtro (${d.filter}) que no es el del contrato y su tenant`);
+        if (!esperadosDur.some((x) => x.contract === d.contract && x.tenant === d.tenant && x.replica === d.replica && x.filter === d.filter)) f.push(`${donde}: el durable «${d.durable}» tiene un filtro (${d.filter}) que no es el del contrato y su tenant`);
         // El nombre, derivado AQUÍ y no con manifest.mjs: un durable compartido reparte los mensajes
         // entre quienes lo usan (A-47), así que el tenant tiene que ir en el nombre y solo si confina.
-        const nombre = `${svc.name}__state_${d.contract.replace(/[.-]/g, "_")}${d.tenant ? `__${d.tenant.replace(/-/g, "_")}` : ""}`;
+        const nombre = `${svc.name}__state_${d.contract.replace(/[.-]/g, "_")}${d.tenant ? `__${d.tenant.replace(/-/g, "_")}` : ""}${d.replica === null ? "" : `__R${d.replica}`}`;
         if (d.durable !== nombre) f.push(`${donde}: el durable «${d.durable}» debería llamarse «${nombre}» (el tenant va en el nombre si confina, y solo entonces: A-47)`);
       }
       for (const d of e.durables.filter((x) => x.kind === "dlq-state")) {
@@ -837,7 +840,7 @@ const CODIGOS_RPC = {
  * «Que no se pierda en silencio»: las reglas de entrega que salieron de la revisión del 24-12-2026 (03-delivery.md §2.3 a §2.5, 04-errors.md
  * §3.1, §4.1 y §4.2, 05-compatibility.md §2, 06-security.md §5, 02-naming.md §4). Cada número se comprueba contra el que lo obliga.
  */
-function fallosDeEntrega(doc) {
+function fallosDeEntrega(doc, emitir = permisosDe) {
   const f = [];
   const SEG = { d: 86400, h: 3600 };
   const seg = (t) => Number.parseInt(t, 10) * (SEG[String(t).slice(-1)] ?? NaN);
@@ -867,6 +870,14 @@ function fallosDeEntrega(doc) {
   if (!re.test(doc.naming?.durableConsumer?.tenantSuffix?.example ?? "")) f.push("naming.durableConsumer.tenantSuffix.example no cumple naming.durableConsumer.pattern");
   if (!new RegExp(doc.security?.manifest?.environmentPattern ?? "").test("produccion") || new RegExp(doc.security?.manifest?.environmentPattern ?? "").test("prod: { users: [] }, x")) f.push("security.manifest.environmentPattern: kebab-case; sin él, `environment` inyecta configuración");
   if (doc.security?.manifest?.consumes?.withTenantsUnsuffixedDurable !== "never") f.push("security.manifest.consumes: con `tenants`, el durable sin sufijo no se concede");
+  // …y el generador lo cumple: un durable por tenant, ninguno sin sufijo, y ningún permiso sobre él.
+  const conTenants = emitir({ name: "a-api", owns: [], subjects: ["pedidos.pedido.v1.creado"], subscriptions: [{ subject: "pedidos.pedido.v1.creado", tenants: ["acme-corp", "globex"], from: "new" }] });
+  const nombres = conTenants.durables.map((d) => d.durable);
+  if (JSON.stringify(nombres) !== '["a-api__pedidos_pedido_v1_creado__acme_corp","a-api__pedidos_pedido_v1_creado__globex"]' || !nombres.every((n) => re.test(n))) f.push(`el generador da a una suscripción con dos tenants los durables ${JSON.stringify(nombres)}: uno por tenant, con su sufijo`);
+  if (conTenants.publish.some((x) => /a-api__pedidos_pedido_v1_creado(\.|$)/.test(x))) f.push("el generador concede el durable sin sufijo de una suscripción con tenants");
+  if (!conTenants.durables.every((d) => d.from === "new")) f.push("el generador no pasa `from` a los durables: empezarían por toda la historia");
+  const pv = doc.security?.provisioning ?? {};
+  if (JSON.stringify(pv.onlyChangesToAnExistingResource) !== '["dlq-subjects-widened-when-the-domain-gains-state","allow-msg-ttl-enabled"]' || pv.createsAdvisoriesStream !== "naming.stream.advisories" || pv.reportsHistoryOfNewDurables !== true) f.push("security.provisioning: provision solo amplía la DLQ y activa allow_msg_ttl, crea SYS_ADVISORIES y dice cuánta historia recibe un durable nuevo");
   // Leer un MINOR que no se conoce.
   const rm = doc.compatibility?.readerMode ?? {};
   if (rm.unknownProperties !== "accepted" || rm.everythingElse !== "enforced" || !rm.appliesTo?.includes("consume") || rm.appliesTo?.includes("publish")) f.push("compatibility.readerMode: al leer se aceptan propiedades desconocidas y nada más; al publicar, no");
@@ -1871,6 +1882,7 @@ let mutacionesAcl = 0;
       return opts?.dev ? e : { ...e, publish: [...e.publish, ...e.durables.filter((d) => d.kind === "state").map((d) => `$JS.API.CONSUMER.CREATE.${d.stream}.${d.durable}.${d.filter}`)] };
     },
     "un durable por tenant sin el tenant en el nombre": sobre((r) => { for (const d of r.durables) if (d.kind === "state" && d.tenant) d.durable = d.durable.replace(/__[a-z0-9_]+$/, ""); }),
+    "dos copias con réplica propia y el mismo durable": sobre((r) => { for (const d of r.durables) if (d.kind === "state") d.durable = d.durable.replace(/__R\d+$/, ""); }),
     "un durable que observa todos con sufijo de tenant": sobre((r) => { for (const d of r.durables) if (d.kind === "state" && !d.tenant) d.durable += "__acme"; }),
     "un dlq.state.<contrato> por tenant": sobre((r, s) => { if (s.name === "mixto-api") r.publish.push("dlq.state.clientes.cliente.v1.globex"); }),
     "el observador sin STREAM.INFO.DLQ_<DOM>": sobre((r, s) => { r.publish = r.publish.filter((x) => !(s.name === "tienda-web" && x === "$JS.API.STREAM.INFO.DLQ_CLIENTES")); }),
@@ -2341,6 +2353,8 @@ let mutacionesEntrega = 0;
     "rescatar de otro stream": (d) => { d.errors.dlqDelivery.rescue.from = "DLQ_X"; },
     "environment libre": (d) => { d.security.manifest.environmentPattern = ".*"; },
     "conceder también el durable sin sufijo": (d) => { d.security.manifest.consumes.withTenantsUnsuffixedDurable = "also"; },
+    "provision que cambia más cosas": (d) => { d.security.provisioning.onlyChangesToAnExistingResource.push("max-age"); },
+    "provision sin SYS_ADVISORIES": (d) => { delete d.security.provisioning.createsAdvisoriesStream; },
     "modo lector al publicar": (d) => { d.compatibility.readerMode.appliesTo.push("publish"); },
     "modo lector que no exige nada": (d) => { d.compatibility.readerMode.everythingElse = "ignored"; },
     "métrica de conexión fija": (d) => { d.observability.connectionStateFollowsConnection = false; },
@@ -2351,6 +2365,15 @@ let mutacionesEntrega = 0;
     if (!fallosDeEntrega(copia).length) fallos.push(`autocomprobación: la mutación «${nombre}» NO la detecta fallosDeEntrega`);
   }
   mutacionesEntrega = Object.keys(muta).length;
+  const conEmisor = {
+    "un durable compartido entre tenants": (r) => { r.durables = [{ ...r.durables[0], durable: "a-api__pedidos_pedido_v1_creado" }]; },
+    "conceder además el durable sin sufijo": (r) => { r.publish.push("$JS.API.CONSUMER.INFO.EVT_PEDIDOS.a-api__pedidos_pedido_v1_creado"); },
+    "perder el `from`": (r) => { for (const d of r.durables) d.from = "all"; },
+  };
+  for (const [nombre, estropea] of Object.entries(conEmisor)) {
+    const emisor = (svc, opts) => { const e = structuredClone(permisosDe(svc, opts)); estropea(e); return e; };
+    if (!fallosDeEntrega(p, emisor).length) fallos.push(`autocomprobación: el generador estropeado «${nombre}» NO lo detecta fallosDeEntrega`);
+  }
 }
 
 if (fallos.length) {

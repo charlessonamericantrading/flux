@@ -324,9 +324,11 @@ de **operación**, que no son las de ningún servicio. `flux provision <services
 mismo manifiesto que el generador de ACL y crea, de forma idempotente, lo que esas ACLs
 presuponen: `EVT_<DOM>` y `DLQ_<DOM>` por dominio y un durable por subject consumido; y, para
 los dominios con estado, `STATE_<DOM>`, la DLQ de estado y los durables de cada `watches`
-([§3.8](#38-estado-replicado-watches-y-sus-permisos)). Si algo
-existe con otra configuración, informa de la diferencia y **no lo sobrescribe**; no borra
-nunca.
+([§3.8](#38-estado-replicado-watches-y-sus-permisos)); y `SYS_ADVISORIES`
+([02-naming.md §3.4](02-naming.md)). Si algo existe con otra configuración, informa de la
+diferencia y **no lo sobrescribe**; no borra nunca. Dos cambios sí hace en lo que ya existe,
+porque no pierden un mensaje y sin ellos algo se rompe: ampliar `DLQ_<DOM>` con la DLQ de estado
+(A-44) y activar `allow_msg_ttl` (A-260).
 
 Un SDK que intente crear un stream o un consumidor y reciba una denegación **DEBE** fallar
 con un error accionable, **`NOT_PROVISIONED`**, que nombre el recurso que falta y diga que

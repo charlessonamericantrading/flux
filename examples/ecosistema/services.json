@@ -13,7 +13,7 @@
     {
       "name": "tienda-web",
       "owns": ["pedidos"],
-      "consumes": ["facturacion.factura.v1.emitida"],
+      "consumes": [{ "subject": "facturacion.factura.v1.emitida", "tenants": ["acme"] }],
       "watches": [
         { "contract": "clientes.cliente.v1", "tenants": ["acme"] }
       ]
@@ -22,9 +22,9 @@
       "name": "facturacion",
       "owns": ["facturacion"],
       "consumes": [
-        "pedidos.pedido.v1.creado",
-        "pagos.cobro.v1.recibido",
-        "clientes.cliente.v1.registrado"
+        { "subject": "pedidos.pedido.v1.creado", "tenants": ["acme"] },
+        { "subject": "pagos.cobro.v1.recibido", "tenants": ["acme"] },
+        { "subject": "clientes.cliente.v1.registrado", "tenants": ["acme"] }
       ],
       "calls": [
         "clientes.cliente.v1.calcular-descuento",
@@ -35,7 +35,7 @@
       "name": "web-php",
       "via": "gateway",
       "owns": ["pagos"],
-      "consumes": ["facturacion.factura.v1.emitida"],
+      "consumes": [{ "subject": "facturacion.factura.v1.emitida", "tenants": ["acme"] }],
       "watches": [
         { "contract": "clientes.cliente.v1", "tenants": ["acme"] }
       ],

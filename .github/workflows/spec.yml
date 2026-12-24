@@ -419,7 +419,7 @@ jobs:
       - name: Sin nats-server, las pruebas con broker FALLAN (no se saltan)
         working-directory: gateway
         run: |
-          if NATS_SERVER=/no/existe/nats-server FLUX_REQUIRE_BROKER=1 node --test --test-force-exit test/e2e-entrada.test.mjs > /dev/null 2>&1; then
+          if NATS_SERVER=/no/existe/nats-server FLUX_REQUIRE_BROKER=1 node --test test/e2e-entrada.test.mjs > /dev/null 2>&1; then
             echo "✗ las pruebas del gateway pasaron SIN nats-server con FLUX_REQUIRE_BROKER=1: la comprobación no vigila nada"
             exit 1
           fi
@@ -521,7 +521,7 @@ jobs:
       - name: Sin nats-server, la prueba FALLA (no se salta)
         working-directory: examples/ecosistema
         run: |
-          if NATS_SERVER=/no/existe/nats-server FLUX_REQUIRE_BROKER=1 FLUX_REQUIRE_PHP=1 node --test --test-force-exit test/ecosistema.test.mjs > /dev/null 2>&1; then
+          if NATS_SERVER=/no/existe/nats-server FLUX_REQUIRE_BROKER=1 FLUX_REQUIRE_PHP=1 node --test test/ecosistema.test.mjs > /dev/null 2>&1; then
             echo "✗ la prueba del ecosistema pasó SIN nats-server con FLUX_REQUIRE_BROKER=1: la comprobación no vigila nada"
             exit 1
           fi
@@ -906,9 +906,11 @@ jobs:
             const nc = await connect({servers:'nats://127.0.0.1:4222'});
             const jsm = await jetstreamManager(nc); const S=1e9;
             await jsm.streams.add({name:'EVT_CITEST',subjects:['citest.>'],storage:'file',
-              retention:'limits',discard:'old',max_age:30*86400*S,duplicate_window:120*S});
+              retention:'limits',discard:'old',max_age:30*86400*S,duplicate_window:120*S,allow_msg_ttl:true});
             await jsm.streams.add({name:'DLQ_CITEST',subjects:['dlq.citest.>'],storage:'file',
-              retention:'limits',discard:'old',max_age:90*86400*S});
+              retention:'limits',discard:'old',max_age:90*86400*S,allow_msg_ttl:true});
+            await jsm.streams.add({name:'SYS_ADVISORIES',subjects:['\$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>'],
+              storage:'file',max_age:90*86400*S});
             await jsm.consumers.add('EVT_CITEST',{durable_name:'ok-api__citest_p_v1_creado',
               filter_subject:'citest.p.v1.creado',ack_policy:'explicit',ack_wait:30*S,
               max_deliver:6,backoff:[30*S,60*S,300*S,900*S,1800*S],max_ack_pending:256});

@@ -534,7 +534,8 @@
         ],
         "messageMustPointTo": [
           "flux provision"
-        ]
+        ],
+        "tenantDurableMessageMustSay": "security.manifest.consumes.tenants"
       },
       "PERMISSION_DENIED": {
         "class": "permanent",
@@ -547,7 +548,8 @@
         ],
         "messageMustPointTo": [
           "specification/06-security.md §3"
-        ]
+        ],
+        "tenantDurableMessageMustSay": "security.manifest.consumes.tenants"
       },
       "CONNECTION_REJECTED": {
         "class": "permanent",
@@ -873,7 +875,9 @@
         "command": "flux dlq rescue",
         "from": "SYS_ADVISORIES",
         "dlqreason": "retryable",
-        "dlqerrorCode": "MAX_DELIVERIES"
+        "dlqerrorCode": "MAX_DELIVERIES",
+        "rescuedAdvisory": "deleted",
+        "stateValueAlreadyReplaced": "nothing-to-rescue"
       },
       "spec": "specification/04-errors.md §3.1, §4.1 y §4.2",
       "$comment": "En la ultima entrega no hay reentrega: si la DLQ falla, el evento desaparece (A-268). Si muere el proceso, solo queda el advisory (A-270)."
@@ -1091,6 +1095,12 @@
       "idempotent": true,
       "neverDeletes": true,
       "neverOverwritesDifferentConfig": true,
+      "onlyChangesToAnExistingResource": [
+        "dlq-subjects-widened-when-the-domain-gains-state",
+        "allow-msg-ttl-enabled"
+      ],
+      "createsAdvisoriesStream": "naming.stream.advisories",
+      "reportsHistoryOfNewDurables": true,
       "notProvisionedErrorCode": "NOT_PROVISIONED",
       "state": {
         "createsStateStreamPerDomainWithState": true,
@@ -1103,9 +1113,8 @@
           "dlq.state.<dominio>.>"
         ],
         "widensExistingDlqStream": true,
-        "onlyChangeToAnExistingResource": "dlq-subjects-widened-when-the-domain-gains-state",
         "replicas": "--replicas",
-        "$comment": "flux provision crea STATE_<DOM> con state.stream para cada dominio que TIENE estado (el bundle tiene un contrato suyo), el durable de cada `watches` (uno por tenant si confina) y el durable con el que el dueno lee su DLQ de estado. Un DLQ_<DOM> de la 1.0, que solo captura dlq.<dominio>.>, se AMPLIA con dlq.state.<dominio>.> cuando el dominio gana estado: es lo unico que cambia en un recurso existente, no pierde mensajes (A-44) y cualquier otra diferencia se sigue informando sin tocar. --dry-run lo muestra como `se ampliaria`."
+        "$comment": "flux provision crea STATE_<DOM> con state.stream para cada dominio que TIENE estado (el bundle tiene un contrato suyo), el durable de cada `watches` (uno por tenant si confina) y el durable con el que el dueno lee su DLQ de estado. Un DLQ_<DOM> de la 1.0, que solo captura dlq.<dominio>.>, se AMPLIA con dlq.state.<dominio>.> cuando el dominio gana estado: no pierde mensajes (A-44) y cualquier otra diferencia se sigue informando sin tocar. --dry-run lo muestra como `se ampliaria`."
       }
     },
     "sdk": {
@@ -1962,7 +1971,7 @@
       "unreadableMessageBodyNeverCopied": true,
       "dlqerrorNeverContainsDataValues": true,
       "dropsSignature": true,
-      "msgId": "dlq-<id>-<dlqconsumer>",
+      "msgId": "dlq-<id>-<dlqconsumer>-<stream sequence>",
       "replay": "forbidden",
       "recovery": "flux state resync",
       "readerDurable": {
@@ -2011,10 +2020,10 @@
       "ownerPublish": "^state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
       "ownerDirectGet": "^\\$JS\\.API\\.DIRECT\\.GET\\.STATE_[A-Z0-9_]+\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
       "observerDirectGet": "^\\$JS\\.API\\.DIRECT\\.GET\\.STATE_[A-Z0-9_]+\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
-      "consumerInfo": "^\\$JS\\.API\\.CONSUMER\\.INFO\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?$",
-      "consumerNext": "^\\$JS\\.API\\.CONSUMER\\.MSG\\.NEXT\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?$",
-      "ack": "^\\$JS\\.ACK\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?\\.>$",
-      "consumerCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
+      "consumerInfo": "^\\$JS\\.API\\.CONSUMER\\.INFO\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
+      "consumerNext": "^\\$JS\\.API\\.CONSUMER\\.MSG\\.NEXT\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
+      "ack": "^\\$JS\\.ACK\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?\\.>$",
+      "consumerCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
       "dlqPublish": "^dlq\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}$",
       "dlqReaderCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.DLQ_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__dlq_state_[a-z0-9]+(_[a-z0-9]+)*\\.dlq\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
       "devOnlyPatterns": [

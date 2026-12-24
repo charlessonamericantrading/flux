@@ -384,8 +384,8 @@ Y los que **solo existen en el borde** (no son códigos del protocolo ni de ning
 - **Cuerpo: 1 MiB** ([01-envelope.md §7](01-envelope.md)). Se comprueba **antes de leer**: un `Content-Length` mayor es `413` sin
   leer el cuerpo, **con `Connection: close` y cerrando el socket**. Medido (A-152): sin cerrarlo, Node **lee y descarta los
   52 428 800 bytes declarados** aunque ya haya respondido `413`; cerrando, lee 65 481. Sin `Content-Length` (*chunked*), se corta al
-  pasar el límite (A-152: a 9 090 bytes del límite). El **evento** también tiene 1 MiB y el sobre ocupa unos 425 bytes: un cuerpo de
-  1 047 673 bytes cabe y uno de 1 048 473, no (A-152), y es `413` igualmente.
+  pasar el límite (A-152: a 9 090 bytes del límite). El **evento** tiene su propio límite, 1 040 384 bytes ([01-envelope.md §7](01-envelope.md)), y
+  el sobre ocupa unos 425: un cuerpo de 1 039 800 bytes cabe y uno de 1 040 400, no, y es `413` igualmente.
 - **Peticiones por token**: un cubo de tokens por token (`requests` por `perSeconds`, con ráfaga), en memoria: con **N
   instancias**, N veces el límite. Al agotarse, `429` con `Retry-After`. Los webhooks, que no llevan token, tienen **su cubo por
   nombre de hook**.

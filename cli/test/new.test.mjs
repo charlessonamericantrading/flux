@@ -334,7 +334,7 @@ if (!hay.ok) {
     const p = await flux(broker.url, ["provision", manifiesto, "--bundle", bundle]);
     assert.equal(p.code, 0, `${p.out}${p.err}`);
     const streams = (await conn.jsm.streams.list().next()).map((s) => s.config.name).sort();
-    assert.deepEqual(streams, ["DLQ_CLIENTES", "EVT_CLIENTES", "STATE_CLIENTES"], "eventos y estado tienen su stream; la operación NO (core NATS)");
+    assert.deepEqual(streams, ["DLQ_CLIENTES", "EVT_CLIENTES", "STATE_CLIENTES", "SYS_ADVISORIES"], "eventos y estado tienen su stream, y los avisos del broker el suyo; la operación NO (core NATS)");
     for (const s of await conn.jsm.streams.list().next()) {
       assert.ok(!s.config.subjects.some((x) => x.startsWith("rpc") || x === ">"), `ningún stream captura rpc.>: ${s.config.name}`);
     }

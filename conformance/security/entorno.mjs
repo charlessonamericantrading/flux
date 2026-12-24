@@ -147,8 +147,8 @@ export async function crearEntorno({ banco, suite, aclFichero }) {
   const l = await levantar(banco, "principal", { acl, identidades, ops, pki, manifiesto });
 
   const durables = prod.reduce((n, s) => n + s.durables.length, 0);
-  // EVT_ y DLQ_ por dominio, y STATE_ por cada dominio con estado.
-  const streams = 2 * new Set(prod.flatMap((s) => s.owns)).size + new Set(prod.flatMap((s) => s.stateOwns)).size;
+  // EVT_ y DLQ_ por dominio, STATE_ por cada dominio con estado, y SYS_ADVISORIES.
+  const streams = 2 * new Set(prod.flatMap((s) => s.owns)).size + new Set(prod.flatMap((s) => s.stateOwns)).size + 1;
   const creados = /(\d+) creado/.exec(l.provision.salida)?.[1];
   const provisionOk = l.provision.codigo === 0 && Number(creados) === streams + durables;
 

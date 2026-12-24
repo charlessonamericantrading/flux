@@ -714,7 +714,14 @@ export class FluxBus {
       replay_policy: ReplayPolicy.Instant,
     };
 
-    const effective = await this.#ensureConsumer(stream, durable, requested);
+    // El durable de un tenant existe solo si el manifiesto lo declara: quien actualiza y no lo ha hecho tiene que leerlo aquí.
+    const hint =
+      tenantFilter && !options.durable
+        ? `Esta suscripción filtra por el tenant "${tenantFilter}" y tiene su propio durable: el manifiesto tiene que declararlo ` +
+          `—"consumes": [{ "subject": "${subject}", "tenants": ["${tenantFilter}"] }]— y hay que regenerar la ACL y ejecutar ` +
+          `\`flux provision\` (06-security.md §3.0). Si el servicio atiende a todos los tenants, no debe conectar con uno.`
+        : undefined;
+    const effective = await this.#ensureConsumer(stream, durable, requested, hint);
 
     const verify = (config: ConsumerConfig) =>
       assertConfigHonored(durable, requested, config, { deliverPolicy: options.from !== undefined });
@@ -815,12 +822,13 @@ export class FluxBus {
     stream: string,
     durable: string,
     requested: Partial<ConsumerConfig>,
+    hint?: string,
   ): Promise<ConsumerConfig> {
     try {
       return (await this.#jsm.consumers.info(stream, durable)).config;
     } catch (infoError) {
       if (!isNotFound(infoError, "consumer")) {
-        throw this.#asPermissionDenied(infoError) ?? infoError;
+        throw this.#asPermissionDenied(infoError, hint) ?? infoError;
       }
     }
     try {
@@ -832,7 +840,7 @@ export class FluxBus {
           { kind: "consumer", name: durable, stream },
           this.#opts.service,
           denied.subject,
-          { cause: addError },
+          { cause: addError, ...(hint && { hint }) },
         );
       }
       // Otra instancia del servicio pudo crearlo entre la pregunta y la creación.
@@ -845,10 +853,10 @@ export class FluxBus {
   }
 
   /** Convierte una denegación de la librería en el error accionable del SDK. */
-  #asPermissionDenied(e: unknown): PermissionDeniedError | undefined {
+  #asPermissionDenied(e: unknown, hint?: string): PermissionDeniedError | undefined {
     const v = permissionViolation(e);
     return v
-      ? new PermissionDeniedError(this.#opts.service, v.operation, v.subject, { cause: e })
+      ? new PermissionDeniedError(this.#opts.service, v.operation, v.subject, { cause: e, ...(hint && { hint }) })
       : undefined;
   }
 
