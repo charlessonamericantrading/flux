@@ -413,7 +413,7 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
     const muertos: string[] = [];
     const consumidor = await abrir("facturacion-api", { onDlq: (d) => void muertos.push(d.event.id) });
     await consumidor.subscribe(SUBJECT, async (e) => {
-      if (e.id === crudo.id) throw new PermanentError("no", { code: "NO" });
+      if (e.id !== pequeno.id) throw new PermanentError("no", { code: "NO" });
     });
     assert.ok(await esperarHasta(() => muertos.length === 1, 10_000));
     const [enDlq] = await mensajesDe(jsm, "DLQ_PEDIDOS");
@@ -421,6 +421,15 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
     assert.equal(enDlq.dlqreason, "permanent");
     assert.deepEqual([enDlq.data.omitido, enDlq.data.stream, enDlq.data.seq], ["data", "EVT_PEDIDOS", 2]);
     assert.equal(Object.keys(enDlq).at(-1), "data", "`data` sigue siendo el último atributo");
+
+    // Y si la copia mide 1 MiB justo, tampoco cabe: el broker cuenta también las cabeceras.
+    const mide = (e: object) => Buffer.byteLength(JSON.stringify(e));
+    const dlq = mide({ ...enDlq, data: 0 }) - mide({ ...crudo, data: 0 });
+    const justo = { ...crudo, id: "019f0000-0000-7000-8000-000000000002", data: { relleno: "" } };
+    justo.data.relleno = "x".repeat(1_048_576 - dlq - mide(justo));
+    await jetstream(nc).publish(SUBJECT, JSON.stringify(justo));
+    assert.ok(await esperarHasta(() => muertos.length === 2, 10_000), "la copia que roza el límite no llega a la DLQ");
+    assert.equal((await mensajesDe(jsm, "DLQ_PEDIDOS"))[1].data.omitido, "data");
   });
 
   test("un evento reproducido que vuelve a morir deja su segunda entrada en la DLQ", { timeout: 30_000 }, async () => {

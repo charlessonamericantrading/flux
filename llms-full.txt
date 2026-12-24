@@ -2160,7 +2160,8 @@ queda ninguna: el evento desaparecía de la cola sin estar en la DLQ, y el log d
   el servicio se pare. Mientras tanto ese consumo no avanza, y es a propósito: parar es mejor que perder.
 - **Decir la verdad en el log**: si quedan entregas, «se reentregará»; si no, «última entrega: se reintenta la DLQ».
 - **Que quepa.** Las extensiones `dlq*` ocupan sitio, y un evento de 1 MiB con ellas ya no entra en el broker. `publish()` **DEBE** rechazar
-  un evento de más de **1 040 384 bytes** (1 MiB menos 8 KiB). Un evento de otro productor que aun así no quepa se guarda sin su `data`:
+  un evento de más de **1 040 384 bytes** (1 MiB menos 8 KiB). Un evento de otro productor que aun así no quepa —el broker cuenta también
+  las cabeceras (A-278)— se guarda sin su `data`:
   `{ "omitido": "data", "stream": "EVT_…", "seq": n, "bytes": n }`, y el original sigue en su stream.
 
 **`Nats-Msg-Id` del mensaje de DLQ:** `dlq-<id>-<dlqconsumer>-<secuencia en el stream>`. La secuencia distingue el evento reproducido del
