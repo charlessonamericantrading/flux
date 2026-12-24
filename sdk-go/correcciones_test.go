@@ -602,6 +602,31 @@ func TestD_UnDurableBorradoSeVuelveAAbrirYSeAvisa(t *testing.T) {
 	}
 }
 
+// Uno recreado con otro filtro entregaría a este handler lo que no pidió: no se reabre, y se dice por qué.
+func TestD_UnDurableRecreadoConOtroFiltroNoSeReabre(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	bus, log := conecta(t, b.URL, "facturacion-api", nil)
+	var n atomic.Int32
+	suscribe(t, bus, cuenta(&n))
+	cfg := info(t, js, "EVT_PEDIDOS", durablePedidos).Config
+	if err := js.DeleteConsumer(context.Background(), "EVT_PEDIDOS", durablePedidos); err != nil {
+		t.Fatal(err)
+	}
+	esperaHasta(t, 10*time.Second, "el aviso", func() bool { return log.Contains("se borró") })
+	cfg.FilterSubject = "pedidos.pedido.v1.cancelado"
+	if _, err := js.CreateConsumer(context.Background(), "EVT_PEDIDOS", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bus.Publish(context.Background(), cfg.FilterSubject, pedido(1)); err != nil {
+		t.Fatal(err)
+	}
+	esperaHasta(t, 10*time.Second, "la causa en el log", func() bool { return log.Contains("filter_subject") })
+	if n.Load() != 0 || log.Contains("reabierto") {
+		t.Errorf("se reabrió un durable de otro subject: %d eventos ajenos", n.Load())
+	}
+}
+
 // ─── E. Publicar dice la verdad ──────────────────────────────────────────────
 
 func codigoReintentable(err error) string {
@@ -618,6 +643,10 @@ func TestE_SinConexionEsNotConnectedYNoSePublicaDespues(t *testing.T) {
 	publica(t, bus, 1)
 	b.Stop()
 	esperaHasta(t, 10*time.Second, "la caída", func() bool { return !bus.Connected() })
+	// Lo que se envía sin mirar la conexión (un ack, un WIP, una petición) tampoco se guarda para después.
+	if err := bus.nc.Publish(subjPedido, []byte("{}")); !errors.Is(err, nats.ErrReconnectBufExceeded) {
+		t.Errorf("err = %v: la conexión guarda lo que se envía mientras reconecta", err)
+	}
 	start := time.Now()
 	_, err := bus.Publish(context.Background(), subjPedido, pedido(2))
 	if codigoReintentable(err) != CodeNotConnected {
