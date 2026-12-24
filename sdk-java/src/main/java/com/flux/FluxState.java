@@ -22,9 +22,6 @@ import com.flux.StateErrors.StateConflictException;
 import com.flux.StateErrors.StateSubjectMismatchException;
 import io.nats.client.JetStreamApiException;
 import io.nats.client.Message;
-import io.nats.client.JetStreamStatusException;
-import io.nats.client.JetStreamSubscription;
-import io.nats.client.PullSubscribeOptions;
 import io.nats.client.api.AckPolicy;
 import io.nats.client.api.ConsumerConfiguration;
 import io.nats.client.api.ConsumerInfo;
@@ -40,7 +37,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -256,8 +252,6 @@ public final class FluxState {
     private static final long DIRECT_GET_TIMEOUT_MILLIS = 5_000;
 
     /** Cuantos mensajes pide cada lote del consumo y cuanto vive un lote que no se llena (el silencio normal de un contrato quieto). */
-    private static final int PULL_BATCH = 100;
-    private static final java.time.Duration PULL_EXPIRES = java.time.Duration.ofSeconds(10);
     private static final int JS_STREAM_NOT_FOUND = 10059;
     private static final int JS_CONSUMER_NOT_FOUND = 10014;
 
@@ -649,10 +643,8 @@ public final class FluxState {
             if (found.getNumPending() == 0 && found.getNumAckPending() == 0) {
                 w.sync.immediate();
             }
-            // Una suscripcion de PULL ligada al durable (`fastBind`): ni crea ni consulta nada. El consumo simplificado de la libreria
-            // (`getConsumerContext`) pide `STREAM.INFO.STATE_<DOM>` para construirse, que lista todas las claves y todos los tenants y
-            // NINGUN observador tiene concedido (A-39): bajo los permisos de produccion el watch no arrancaria (A-206).
-            w.sub = bus.jetStream.subscribe(null, PullSubscribeOptions.fastBind(stream, durable));
+            // El bucle propio solo publica en `CONSUMER.MSG.NEXT` y consulta `CONSUMER.INFO`: nunca `STREAM.INFO.STATE_<DOM>`, que
+            // lista todas las claves y todos los tenants y ningun observador tiene concedido (A-39, A-206).
             w.start();
             long poll = options().pendingPollMillis;
             ScheduledExecutorService scheduler = bus.pendingScheduler;
@@ -859,8 +851,7 @@ public final class FluxState {
         final String domain;
         final SyncTracker sync;
         volatile ConsumerConfiguration requested;
-        volatile JetStreamSubscription sub;
-        volatile Thread loop;
+        volatile PullLoop loop;
         volatile ScheduledFuture<?> poll;
         volatile boolean stopped;
 
@@ -877,35 +868,34 @@ public final class FluxState {
             this.sync = new SyncTracker(() -> fireSynced(onSynced));
         }
 
+        /** Al reabrir se COMPRUEBA como al abrir: un durable recreado con otro filtro entregaria las claves de otro tenant. */
         void start() {
-            Thread t = new Thread(this::run, "flux-state-watch-" + durable);
-            t.setDaemon(true);
-            loop = t;
-            t.start();
+            PullLoop l = new PullLoop(bus.connection, stream, durable, "el watch de " + subjectLabel, this::dispatch, () -> {
+                ConsumerInfo info = bus.api(List.of("$JS.API.CONSUMER.INFO." + stream + "." + durable), null,
+                        () -> bus.jsm.getConsumerInfo(stream, durable));
+                assertStateConfigHonored(durable, requested, info.getConsumerConfiguration());
+            }, bus.wipScheduler, bus::log);
+            loop = l;
+            l.start();
         }
 
-        void stop() {
+        /** Deja de pedir y devuelve lo no empezado; el handler en curso lo espera {@link #await}. */
+        void beginStop() {
             stopped = true;
             ScheduledFuture<?> p = poll;
             if (p != null) {
                 p.cancel(false);
             }
-            JetStreamSubscription s = sub;
-            if (s != null) {
-                try {
-                    s.unsubscribe();
-                } catch (RuntimeException ignored) {
-                    // la conexion ya esta cerrada
-                }
+            PullLoop l = loop;
+            if (l != null) {
+                l.beginStop();
             }
-            Thread t = loop;
-            if (t != null && t != Thread.currentThread()) {
-                t.interrupt();
-                try {
-                    t.join(1_000);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+        }
+
+        void await(long deadlineNanos) {
+            PullLoop l = loop;
+            if (l != null) {
+                l.await(deadlineNanos);
             }
             Long sum = pending.drop(subjectLabel + "|" + consumerLabel, durable);
             if (sum != null) {
@@ -913,75 +903,9 @@ public final class FluxState {
             }
         }
 
-        /**
-         * El bucle del consumo: pide un lote y entrega lo que llega, en orden y de uno en uno. Un lote que expira sin mensajes
-         * (silencio normal) se vuelve a pedir; si el DURABLE se borro (`flux state resync`: borrar y recrear), la libreria lo dice con
-         * una excepcion en ESE momento —`409 Consumer Deleted` a los ~25 ms, y `503 No Responders` mientras no exista— y se reabre.
-         */
-        private void run() {
-            while (!stopped) {
-                try {
-                    Iterator<Message> batch = sub.iterate(PULL_BATCH, PULL_EXPIRES);
-                    while (!stopped && batch.hasNext()) {
-                        dispatch(batch.next());
-                    }
-                } catch (JetStreamStatusException status) {
-                    if (stopped) {
-                        return;
-                    }
-                    reopen(status);
-                } catch (RuntimeException e) {
-                    if (stopped) {
-                        return;
-                    }
-                    // Una excepcion inesperada NO debe dejar al watch muerto con la conexion viva.
-                    log(System.Logger.Level.ERROR, "el consumo de " + subjectLabel + " fallo: " + e + ". Se reintenta.");
-                    sleep(500);
-                }
-            }
-        }
-
-        /**
-         * El durable se borro con el watch abierto. Se vuelve a consultar por su nombre —{@code CONSUMER.INFO}; NO hace falta
-         * {@code CONSUMER.CREATE}— con backoff (100 ms … 5 s) hasta que exista, se COMPRUEBA su configuracion como al abrir (un durable
-         * recreado con otro filtro entregaria las claves de otro tenant sin ningun error, y ese no se consume) y se vuelve a ligar.
-         * {@code onSynced} no se invoca de nuevo.
-         */
-        private void reopen(JetStreamStatusException cause) {
-            log(System.Logger.Level.WARNING, "el durable " + durable + " se borro con el watch de " + subjectLabel + " abierto "
-                    + "(¿`flux state resync`?; el broker contesto " + cause.getStatus().getCode() + " " + cause.getStatus().getMessage()
-                    + "): se vuelve a abrir el consumo cuando exista de nuevo.");
-            String last = "";
-            for (int attempt = 1; !stopped; attempt++) {
-                try {
-                    ConsumerInfo info = bus.api(List.of("$JS.API.CONSUMER.INFO." + stream + "." + durable), null,
-                            () -> bus.jsm.getConsumerInfo(stream, durable));
-                    assertStateConfigHonored(durable, requested, info.getConsumerConfiguration());
-                    JetStreamSubscription old = sub;
-                    sub = bus.jetStream.subscribe(null, PullSubscribeOptions.fastBind(stream, durable));
-                    if (old != null) {
-                        try {
-                            old.unsubscribe();
-                        } catch (RuntimeException ignored) {
-                            // ya cerrada
-                        }
-                    }
-                    log(System.Logger.Level.WARNING, "consumo de " + durable + " reabierto (intento " + attempt
-                            + "): se entregara la foto otra vez.");
-                    return;
-                } catch (Exception e) {
-                    // `consumer not found` (10014): el resync esta entre el borrado y la creacion. Se espera. Se avisa la primera vez,
-                    // cada 10 intentos y SIEMPRE que la causa cambia (un durable recreado con otra config no es «aun no existe»).
-                    String reason = e.getMessage() == null ? e.toString() : e.getMessage();
-                    if (attempt == 1 || attempt % 10 == 0 || !reason.equals(last)) {
-                        log(System.Logger.Level.WARNING, "no se pudo reabrir el consumo de " + durable + " (intento " + attempt + "): "
-                                + reason + ". Se reintenta.");
-                        last = reason;
-                    }
-                    sleep(Math.min(5_000, 100L << Math.min(attempt - 1, 6)));
-                }
-            }
-            log(System.Logger.Level.WARNING, "el watch de " + subjectLabel + " se detuvo sin haber podido reabrir el consumo de " + durable);
+        void stop() {
+            beginStop();
+            await(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PullLoop.SHUTDOWN_WAIT_MILLIS));
         }
 
         void dispatch(Message msg) {
@@ -1023,16 +947,6 @@ public final class FluxState {
             // Lo que se llego a saber de la entrada, aunque la comprobacion falle: el sobre original y el aviso de firma.
             Decoded decoded = new Decoded();
 
-            // WIP mientras el handler vive: evita que la misma entrada se ejecute en concurrencia consigo misma.
-            long wipPeriod = Protocol.DEFAULT_ACK_WAIT.toMillis() / 2;
-            ScheduledFuture<?> wip = bus.wipScheduler.scheduleAtFixedRate(() -> {
-                try {
-                    msg.inProgress();
-                } catch (RuntimeException ignored) {
-                    // el mensaje ya esta resuelto
-                }
-            }, wipPeriod, wipPeriod, TimeUnit.MILLISECONDS);
-
             try {
                 try {
                     decode(msg.getData(), contract, msgTenant, key, revision, msg.getSubject(), decoded);
@@ -1049,8 +963,6 @@ public final class FluxState {
                 bus.metrics.handlerDuration(subjectLabel, consumerLabel, (System.nanoTime() - start) / 1e9);
             } catch (Throwable e) {
                 fail(msg, e, attempt, maxAttempts, msgTenant, key, revision, start, decoded, o);
-            } finally {
-                wip.cancel(false);
             }
         }
 
@@ -1137,9 +1049,16 @@ public final class FluxState {
     }
 
     /** Para todos los {@code watch}: lo que hace {@code bus.close()} ANTES de cerrar la conexion. */
-    void stopAll() {
+    /** Deja de pedir en todos los watch, sin esperar: la espera la hace {@link #awaitAll} con el plazo comun. */
+    void beginStopAll() {
         for (Watch w : new ArrayList<>(watches)) {
-            w.stop();
+            w.beginStop();
+        }
+    }
+
+    void awaitAll(long deadlineNanos) {
+        for (Watch w : new ArrayList<>(watches)) {
+            w.await(deadlineNanos);
         }
         watches.clear();
     }

@@ -16,11 +16,9 @@ import com.flux.SecurityErrors.NotProvisionedException;
 import com.flux.SecurityErrors.PermissionDeniedException;
 import com.flux.SecurityErrors.ResourceKind;
 import io.nats.client.Connection;
-import io.nats.client.ConsumerContext;
 import io.nats.client.JetStream;
 import io.nats.client.JetStreamApiException;
 import io.nats.client.JetStreamManagement;
-import io.nats.client.MessageConsumer;
 import io.nats.client.Nats;
 import io.nats.client.Options;
 import io.nats.client.StreamContext;
@@ -556,12 +554,12 @@ public final class FluxBus implements AutoCloseable {
     public final class Subscription implements AutoCloseable {
         private final String subject;
         private final String durable;
-        private final MessageConsumer consumer;
+        private final PullLoop consumer;
         /** {@code null} si el sondeo esta desactivado. Ver {@link #startPendingPoll}. */
         private final ScheduledFuture<?> pendingPoll;
         private final AtomicBoolean stopped;
 
-        private Subscription(String subject, String durable, MessageConsumer consumer,
+        private Subscription(String subject, String durable, PullLoop consumer,
                              ScheduledFuture<?> pendingPoll, AtomicBoolean stopped) {
             this.stopped = stopped;
             this.subject = subject;
@@ -579,17 +577,21 @@ public final class FluxBus implements AutoCloseable {
         }
 
         /**
-         * Detiene la entrega. Los mensajes ya en el bufer se descartan y se reentregaran:
-         * eso es correcto, y es exactamente el caso que cubre la idempotencia.
+         * Deja de pedir, devuelve lo que se habia pedido y no se ha empezado y espera (25 s) al handler en curso.
          */
         public void unsubscribe() {
+            beginStop();
+            consumer.await(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PullLoop.SHUTDOWN_WAIT_MILLIS));
+        }
+
+        private void beginStop() {
             if (!stopped.compareAndSet(false, true)) {
                 return;
             }
             if (pendingPoll != null) {
                 pendingPoll.cancel(false);
             }
-            consumer.stop();
+            consumer.beginStop();
             subscriptions.remove(this);
             labels.forget(durable);
         }
@@ -914,11 +916,14 @@ public final class FluxBus implements AutoCloseable {
         // Primero los que RESPONDEN: dejar de escuchar, esperar a lo que esta en vuelo y SOLO entonces cerrar. Un `drain()` de la
         // conexion entera con un handler en vuelo pierde su respuesta (A-62, A-83): se drena cada suscripcion por su cuenta.
         rpc.stopAll();
-        for (Subscription s : new ArrayList<>(subscriptions)) {
-            s.unsubscribe();
-        }
+        // Todos dejan de pedir y devuelven lo no empezado A LA VEZ; el plazo de espera a los handlers es uno para todos.
+        List<Subscription> open = new ArrayList<>(subscriptions);
+        open.forEach(Subscription::beginStop);
+        state.beginStopAll();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PullLoop.SHUTDOWN_WAIT_MILLIS);
+        open.forEach(s -> s.consumer.await(deadline));
+        state.awaitAll(deadline);
         subscriptions.clear();
-        state.stopAll();
         wipScheduler.shutdownNow();
         if (pendingScheduler != null) {
             pendingScheduler.shutdownNow();
@@ -1184,24 +1189,15 @@ public final class FluxBus implements AutoCloseable {
             listener.denials.forget(pull);
             ensurePullAllowed(stream, durable);
 
-            ConsumerContext consumerContext = api(List.of("$JS.API.CONSUMER.INFO." + stream + "." + durable), null,
-                    () -> jetStream.getConsumerContext(stream, durable));
+            // Pedida la parada, la DLQ deja de insistir.
             AtomicBoolean stopped = new AtomicBoolean();
-            MessageConsumer consumer = consumerContext.consume(msg -> {
-                try {
-                    dispatch(msg, subject, durable, handler, tenantFilter, stopped::get);
-                } catch (Throwable t) {
-                    // Sin este catch, un fallo inesperado del despacho —por ejemplo que la
-                    // publicacion en la DLQ falle— sube a la libreria y puede detener la
-                    // entrega EN SILENCIO: sin log, y con la conexion en CONNECTED, asi que
-                    // el healthcheck sigue diciendo que todo va bien. Un consumidor muerto
-                    // que parece vivo es peor que uno que se cae.
-                    //
-                    // El mensaje NO se confirma ni se termina: se deja reentregar.
-                    log(System.Logger.Level.ERROR, "fallo inesperado despachando " + subject + ": "
-                            + t + ". El mensaje no se confirma y sera reentregado.");
-                }
-            });
+            PullLoop consumer = new PullLoop(connection, stream, durable, "la suscripcion a " + subject,
+                    msg -> dispatch(msg, subject, durable, handler, tenantFilter, stopped::get),
+                    () -> assertConfigHonored(durable, requested, sameFilter(durable, subject, api(
+                            List.of("$JS.API.CONSUMER.INFO." + stream + "." + durable), null,
+                            () -> jsm.getConsumerInfo(stream, durable))).getConsumerConfiguration()),
+                    wipScheduler, this::log);
+            consumer.start();
 
             Subscription subscription =
                     new Subscription(subject, durable, consumer, startPendingPoll(stream, subject, durable), stopped);
@@ -1572,102 +1568,85 @@ public final class FluxBus implements AutoCloseable {
             return;
         }
 
-        // WIP mientras el handler vive: resetea el temporizador de reentrega en el servidor
-        // y evita que el mismo evento se ejecute en concurrencia consigo mismo. Cada
-        // ack_wait/2 para que un ciclo perdido no agote el plazo — 03-delivery.md §2.1.
-        long wipPeriodMillis = Protocol.DEFAULT_ACK_WAIT.toMillis() / 2;
-        ScheduledFuture<?> wip = wipScheduler.scheduleAtFixedRate(() -> {
-            try {
-                msg.inProgress();
-            } catch (RuntimeException ignored) {
-                // El mensaje ya esta resuelto o la conexion se cayo; el siguiente ciclo
-                // tampoco hara nada y el finally cancelara la tarea.
-            }
-        }, wipPeriodMillis, wipPeriodMillis, TimeUnit.MILLISECONDS);
-
         Delivery delivery = new Delivery(attempt, Protocol.DEFAULT_MAX_DELIVER, subject, durable);
         long inicio = System.nanoTime();
 
-        try {
-            // La firma se comprueba ANTES que nada: si el evento fue manipulado, su payload
-            // puede validar perfectamente y aun asi no ser del productor que dice ser. En
-            // modo `require` esto lanza una PoisonException y cae por la rama de error de
-            // abajo, que la clasifica como POISON y la enruta a la DLQ con alerta
-            // — 07-signing.md §7.
-            // En `warn` se acepta, pero SE CUENTA — 07-signing.md §7.1.
-            SignatureCheck firma = verifierError(event);
-            Throwable handlerError = firma.error();
-            // L3 al consumir (opt-in): el evento es sintacticamente valido —ha llegado a
-            // parsearse, asi que no es POISON— pero incumple su contrato. Reintentarlo dara
-            // exactamente el mismo resultado, asi que la clasificacion correcta es PERMANENT
-            // y la da la propia SchemaValidationException — 04-errors.md §1.2.
-            //
-            // Va DESPUES de la firma: si el evento fue manipulado, su payload puede validar
-            // perfectamente y aun asi no ser del productor que dice ser.
-            if (handlerError == null && validateOnConsume) {
-                handlerError = validationError(event, subject);
-            }
-            if (handlerError == null) {
-                handlerError = invoke(handler, event, delivery);
-            }
-            if (handlerError == null) {
-                msg.ack();
-                // Una vez por evento, y el aviso de firma gana sobre el `ok`.
-                metrics.eventConsumed(subject, durable, firma.warning() != null
-                        ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE
-                        : MetricsSink.ConsumeOutcome.OK);
-                metrics.handlerDuration(subject, durable, elapsedSeconds(inicio));
-                return;
-            }
-
-            Classification classification = classifier.classify(handlerError);
-
-            // El presupuesto efectivo es el menor entre el del consumidor y el que la
-            // clasificacion imponga para ESTE error. Asi un error desconocido agota su
-            // presupuesto acotado (2 entregas) sin recortar los 6 intentos de un
-            // SocketException reconocido — 04-errors.md §2.1.
-            int budget = effectiveBudget(Protocol.DEFAULT_MAX_DELIVER, classification.maxAttempts());
-
-            if (classification.errorClass() == ErrorClass.RETRYABLE && attempt < budget) {
-                // Retraso explicito segun el backoff canonico en vez de dejar expirar
-                // ack_wait: no retiene la ranura de max_ack_pending 30 s de mas.
-                Duration delay = classification.retryAfter() != null
-                        ? classification.retryAfter()
-                        : backoffFor(attempt);
-                log(System.Logger.Level.WARNING, "RETRYABLE " + classification.code() + " en " + subject
-                        + " (intento " + attempt + "/" + budget + "), reintento en " + delay);
-                metrics.eventRetried(subject, durable, attempt);
-                msg.nakWithDelay(delay);
-                return;
-            }
-
-            FluxEvent.DlqReason reason = classification.errorClass() == ErrorClass.RETRYABLE
-                    ? FluxEvent.DlqReason.RETRYABLE // agoto los reintentos
-                    : classification.errorClass().toDlqReason();
-
-            // Sin guardarlo no hay term(): terminar borraria el evento sin que este en ningun sitio — 04-errors.md §3.1.
-            long seq = sequence;
-            int attempts = attempt;
-            String error = classification.code() + ": " + messageOf(handlerError);
-            if (!Dlq.store(() -> sendToDlq(subject, event, durable, seq, attempts, reason, error),
-                    "para " + subject + " (evento " + event.id() + ")", attempt, stopped, this::log)) {
-                return;
-            }
-
+        // La firma se comprueba ANTES que nada: si el evento fue manipulado, su payload
+        // puede validar perfectamente y aun asi no ser del productor que dice ser. En
+        // modo `require` esto lanza una PoisonException y cae por la rama de error de
+        // abajo, que la clasifica como POISON y la enruta a la DLQ con alerta
+        // — 07-signing.md §7.
+        // En `warn` se acepta, pero SE CUENTA — 07-signing.md §7.1.
+        SignatureCheck firma = verifierError(event);
+        Throwable handlerError = firma.error();
+        // L3 al consumir (opt-in): el evento es sintacticamente valido —ha llegado a
+        // parsearse, asi que no es POISON— pero incumple su contrato. Reintentarlo dara
+        // exactamente el mismo resultado, asi que la clasificacion correcta es PERMANENT
+        // y la da la propia SchemaValidationException — 04-errors.md §1.2.
+        //
+        // Va DESPUES de la firma: si el evento fue manipulado, su payload puede validar
+        // perfectamente y aun asi no ser del productor que dice ser.
+        if (handlerError == null && validateOnConsume) {
+            handlerError = validationError(event, subject);
+        }
+        if (handlerError == null) {
+            handlerError = invoke(handler, event, delivery);
+        }
+        if (handlerError == null) {
+            msg.ack();
+            // Una vez por evento, y el aviso de firma gana sobre el `ok`.
             metrics.eventConsumed(subject, durable, firma.warning() != null
                     ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE
-                    : consumeOutcome(reason, classification.code()));
-            metrics.eventDlq(subject, durable, reason, classification.code());
+                    : MetricsSink.ConsumeOutcome.OK);
             metrics.handlerDuration(subject, durable, elapsedSeconds(inicio));
-            if (options.onDlq != null) {
-                options.onDlq.onDlq(new DlqEventInfo(subject, event, classification));
-            }
-            log(System.Logger.Level.ERROR, "DLQ (" + reason.wire() + ") " + classification.code()
-                    + " en " + subject + " tras " + attempt + " intento(s): " + messageOf(handlerError));
-            msg.term();
-        } finally {
-            wip.cancel(false);
+            return;
         }
+
+        Classification classification = classifier.classify(handlerError);
+
+        // El presupuesto efectivo es el menor entre el del consumidor y el que la
+        // clasificacion imponga para ESTE error. Asi un error desconocido agota su
+        // presupuesto acotado (2 entregas) sin recortar los 6 intentos de un
+        // SocketException reconocido — 04-errors.md §2.1.
+        int budget = effectiveBudget(Protocol.DEFAULT_MAX_DELIVER, classification.maxAttempts());
+
+        if (classification.errorClass() == ErrorClass.RETRYABLE && attempt < budget) {
+            // Retraso explicito segun el backoff canonico en vez de dejar expirar
+            // ack_wait: no retiene la ranura de max_ack_pending 30 s de mas.
+            Duration delay = classification.retryAfter() != null
+                    ? classification.retryAfter()
+                    : backoffFor(attempt);
+            log(System.Logger.Level.WARNING, "RETRYABLE " + classification.code() + " en " + subject
+                    + " (intento " + attempt + "/" + budget + "), reintento en " + delay);
+            metrics.eventRetried(subject, durable, attempt);
+            msg.nakWithDelay(delay);
+            return;
+        }
+
+        FluxEvent.DlqReason reason = classification.errorClass() == ErrorClass.RETRYABLE
+                ? FluxEvent.DlqReason.RETRYABLE // agoto los reintentos
+                : classification.errorClass().toDlqReason();
+
+        // Sin guardarlo no hay term(): terminar borraria el evento sin que este en ningun sitio — 04-errors.md §3.1.
+        long seq = sequence;
+        int attempts = attempt;
+        String error = classification.code() + ": " + messageOf(handlerError);
+        if (!Dlq.store(() -> sendToDlq(subject, event, durable, seq, attempts, reason, error),
+                "para " + subject + " (evento " + event.id() + ")", attempt, stopped, this::log)) {
+            return;
+        }
+
+        metrics.eventConsumed(subject, durable, firma.warning() != null
+                ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE
+                : consumeOutcome(reason, classification.code()));
+        metrics.eventDlq(subject, durable, reason, classification.code());
+        metrics.handlerDuration(subject, durable, elapsedSeconds(inicio));
+        if (options.onDlq != null) {
+            options.onDlq.onDlq(new DlqEventInfo(subject, event, classification));
+        }
+        log(System.Logger.Level.ERROR, "DLQ (" + reason.wire() + ") " + classification.code()
+                + " en " + subject + " tras " + attempt + " intento(s): " + messageOf(handlerError));
+        msg.term();
     }
 
     /**
