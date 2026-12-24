@@ -48,6 +48,17 @@ public final class Protocol {
      */
     public static final int MAX_MESSAGE_BYTES = 1_048_576;
 
+    /** La cabecera con la que el broker borra un mensaje antes que el resto del stream — 06-security.md §5. */
+    public static final String TTL_HEADER = "Nats-TTL";
+
+    /** Segundos de {@code Nats-TTL} por clasificacion; {@code 0} = dura lo que el stream. */
+    public static long ttlSeconds(FluxEvent.DataClassification classification) {
+        if (classification == FluxEvent.DataClassification.CONFIDENTIAL) {
+            return 604_800;
+        }
+        return classification == FluxEvent.DataClassification.RESTRICTED ? 86_400 : 0;
+    }
+
     // ─── Configuracion canonica de consumidor — 03-delivery.md §2 ────────────
 
     /**

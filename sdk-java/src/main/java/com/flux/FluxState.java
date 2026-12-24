@@ -741,7 +741,7 @@ public final class FluxState {
                         .storageType(StorageType.File).retentionPolicy(RetentionPolicy.Limits)
                         .discardPolicy(DiscardPolicy.Old).replicas(options().streamReplicas)
                         .maxAge(Protocol.DLQ_STREAM_MAX_AGE).build();
-                bus.api(List.of("$JS.API.STREAM.CREATE." + name), null, () -> bus.jsm.addStream(config));
+                bus.addStreamWithTtl(config);
             } catch (PermissionDeniedException denied) {
                 throw new NotProvisionedException(ResourceKind.STREAM, name, null, options().service, denied.subject(), null, denied);
             }

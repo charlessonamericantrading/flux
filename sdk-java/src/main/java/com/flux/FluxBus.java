@@ -33,6 +33,7 @@ import io.nats.client.api.ReplayPolicy;
 import io.nats.client.api.RetentionPolicy;
 import io.nats.client.api.StorageType;
 import io.nats.client.api.StreamConfiguration;
+import io.nats.client.impl.Headers;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
@@ -1055,7 +1056,8 @@ public final class FluxBus implements AutoCloseable {
             // PERMANENT: como un 403, no debe reintentarse.
             final byte[] body = payload;
             final String messageId = event.id();
-            listener.denials.race(options.service, subject, null, () -> jetStream.publishAsync(subject, body,
+            Headers ttl = ttlHeaders(event.dataclassification());
+            listener.denials.race(options.service, subject, null, () -> jetStream.publishAsync(subject, ttl, body,
                     io.nats.client.PublishOptions.builder().messageId(messageId).build()), PUBLISH_ACK_TIMEOUT_MILLIS);
         } catch (PermissionDeniedException denied) {
             metrics.eventPublished(subject, MetricsSink.PublishOutcome.ERROR);
@@ -1066,6 +1068,9 @@ public final class FluxBus implements AutoCloseable {
             throw new FluxBusException("flux: publicacion interrumpida en \"" + subject + "\"", e);
         } catch (Exception e) {
             metrics.eventPublished(subject, MetricsSink.PublishOutcome.ERROR);
+            if (isTtlDisabled(e)) {
+                throw ttlNotProvisioned(Protocol.streamName(parsed.domain()), event.dataclassification(), e);
+            }
             throw new FluxBusException("flux: fallo al publicar en \"" + subject + "\"", unwrap(e));
         }
         metrics.eventPublished(subject, MetricsSink.PublishOutcome.OK);
@@ -1844,10 +1849,63 @@ public final class FluxBus implements AutoCloseable {
                 new Envelope.DlqInfo(reason, attempts, consumer, errorText));
         // El msgID incluye el consumidor: dos consumidores distintos del mismo evento
         // producen dos entradas de DLQ, y son dos hechos distintos.
-        jetStream.publish(Protocol.dlqSubject(subject), Envelope.serialize(dlqEvent),
-                io.nats.client.PublishOptions.builder()
-                        .messageId("dlq-" + event.id() + "-" + consumer)
-                        .build());
+        publishDlq(subject, dlqEvent.dataclassification(), Envelope.serialize(dlqEvent),
+                "dlq-" + event.id() + "-" + consumer);
+    }
+
+    /** La copia de la DLQ caduca como el evento: 90 dias de un dato que se prometio borrar a los 7 es la misma fuga. */
+    private void publishDlq(String subject, FluxEvent.DataClassification classification, byte[] body, String msgId)
+            throws IOException, JetStreamApiException {
+        try {
+            jetStream.publish(Protocol.dlqSubject(subject), ttlHeaders(classification), body,
+                    io.nats.client.PublishOptions.builder().messageId(msgId).build());
+        } catch (JetStreamApiException e) {
+            if (isTtlDisabled(e)) {
+                throw ttlNotProvisioned(Protocol.dlqStreamName(Protocol.parseSubject(subject).domain()), classification, e);
+            }
+            throw e;
+        }
+    }
+
+    private static Headers ttlHeaders(FluxEvent.DataClassification classification) {
+        long seconds = Protocol.ttlSeconds(classification);
+        return seconds == 0 ? null : new Headers().put(Protocol.TTL_HEADER, Long.toString(seconds));
+    }
+
+    /** 10166: el stream no tiene {@code allow_msg_ttl} y el broker rechaza el mensaje (A-260). */
+    private static boolean isTtlDisabled(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            if (t instanceof JetStreamApiException api && api.getApiErrorCode() == 10166) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** No se publica sin la cabecera: seria guardar 30 dias lo que se prometio guardar 7. */
+    private NotProvisionedException ttlNotProvisioned(String stream, FluxEvent.DataClassification classification,
+                                                      Throwable cause) {
+        return new NotProvisionedException(ResourceKind.STREAM, stream, null, options.service,
+                "$JS.API.STREAM.UPDATE." + stream,
+                "el stream \"" + stream + "\" no admite caducidad por mensaje (`allow_msg_ttl`), y un evento `"
+                        + classification.wire() + "` debe borrarse a las " + Protocol.ttlSeconds(classification) / 3600
+                        + " h (06-security.md §5). No se ha publicado. Actualizalo con `flux provision <services.json>`, "
+                        + "con credenciales de operacion; no toca los mensajes que ya tiene.", cause);
+    }
+
+    /** La clasificacion que un cuerpo ilegible diga de si mismo; si no se lee, puede ser cualquier cosa, tambien PII. */
+    static FluxEvent.DataClassification declaredClassification(byte[] raw) {
+        try {
+            String declared = Envelope.mapper().readTree(raw).path("dataclassification").textValue();
+            for (FluxEvent.DataClassification c : FluxEvent.DataClassification.values()) {
+                if (c.wire().equals(declared)) {
+                    return c;
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // ilegible
+        }
+        return FluxEvent.DataClassification.CONFIDENTIAL;
     }
 
     /**
@@ -1883,13 +1941,13 @@ public final class FluxBus implements AutoCloseable {
                 .dataSchema("https://schemas.internal/system/poison/capturado/1.0.0.json")
                 .correlationId(id)
                 .tenantId("system")
-                .dataClassification(FluxEvent.DataClassification.INTERNAL)
+                // Lleva el cuerpo entero: hereda lo que diga de si mismo.
+                .dataClassification(declaredClassification(raw))
                 .build()
                 .withDlq(FluxEvent.DlqReason.POISON, 1, consumer,
                         Envelope.truncate(errorText, 1024), now);
 
-        jetStream.publish(Protocol.dlqSubject(subject), Envelope.serialize(envelope),
-                io.nats.client.PublishOptions.builder().messageId("poison-" + id).build());
+        publishDlq(subject, envelope.dataclassification(), Envelope.serialize(envelope), "poison-" + id);
     }
 
     // ─── provision de streams ────────────────────────────────────────────────
@@ -1957,21 +2015,45 @@ public final class FluxBus implements AutoCloseable {
         ensuredStreams.add(name);
     }
 
+    /**
+     * {@code STREAM.CREATE} con {@code allow_msg_ttl}: sin el, el broker rechaza un evento {@code confidential}
+     * (06-security.md §5). jnats 2.20 no tiene ese campo, asi que se anade al JSON que ella genera.
+     */
+    void addStreamWithTtl(StreamConfiguration config) throws IOException, JetStreamApiException {
+        String subject = "$JS.API.STREAM.CREATE." + config.getName();
+        String json = config.toJson();
+        byte[] body = (json.substring(0, json.length() - 1) + ",\"allow_msg_ttl\":true}")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        io.nats.client.Message reply = api(List.of(subject), null, () -> {
+            try {
+                return connection.request(subject, body, Duration.ofSeconds(5));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("flux: creacion del stream interrumpida", e);
+            }
+        });
+        if (reply == null || reply.isStatusMessage()) {
+            throw new IOException("flux: el broker no contesto a " + subject);
+        }
+        com.fasterxml.jackson.databind.JsonNode error = Envelope.mapper().readTree(reply.getData()).get("error");
+        if (error != null) {
+            if (error.path("err_code").asInt() == JS_STREAM_NAME_IN_USE) {
+                log(System.Logger.Level.WARNING, "el stream " + config.getName() + " ya existia al crearlo");
+                return;
+            }
+            throw new IOException("flux: el broker rechazo crear el stream: " + error.path("description").asText());
+        }
+    }
+
     private void createStream(String name, StreamConfiguration config) {
         try {
-            api(List.of("$JS.API.STREAM.CREATE." + name), null, () -> jsm.addStream(config));
+            addStreamWithTtl(config);
         } catch (PermissionDeniedException denied) {
             // «Falta y no puedo crearlo»: el stream no existe (STREAM.INFO dijo 10059) y el broker deniega crearlo.
             // En produccion se aprovisiona FUERA del SDK, y sin este error lo que se veria es un timeout.
             throw new NotProvisionedException(ResourceKind.STREAM, name, null, options.service, denied.subject(), null,
                     denied);
-        } catch (JetStreamApiException e) {
-            if (e.getApiErrorCode() != JS_STREAM_NAME_IN_USE) {
-                throw new FluxBusException("flux: no se pudo crear el stream \"" + name + "\"", e);
-            }
-            // Otro proceso lo creo entre el getStreamInfo y el addStream. No es un error.
-            log(System.Logger.Level.WARNING, "el stream " + name + " ya existia al crearlo");
-        } catch (IOException e) {
+        } catch (JetStreamApiException | IOException e) {
             throw new FluxBusException("flux: no se pudo crear el stream \"" + name + "\"", e);
         }
     }
