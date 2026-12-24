@@ -96,6 +96,30 @@ await using var suscripcion = await bus.SubscribeAsync(
 - Un `PublishAsync` desde dentro del handler **hereda solo** `correlationid`,
   `causationid`, `tenantid` y `traceparent`. No hay nada que pasar: ver §"Contexto".
 
+## Entrega, parada y publicación: lo que hace y lo que cambia si ya usabas el SDK
+
+**Lo que hace** ([03-delivery.md](../specification/03-delivery.md), [04-errors.md §3](../specification/04-errors.md)):
+
+- Pide por lotes que quepan en ~1 s de handler (1 al empezar, 100 como máximo), envía `WIP` por **todo** lo que tiene en la mano y reabre el consumo, avisando, si el durable desaparece.
+- `DisposeAsync`/`UnsubscribeAsync` dejan de pedir, esperan al handler en curso y a su `ack` (25 s como máximo) y devuelven con `nak` lo pedido y no empezado. Terminan también con el broker caído.
+- Si la DLQ no contesta, insiste; en la última entrega, hasta guardarlo o hasta que se pare el servicio. La copia que no cabe va sin `data`, con `{omitido, stream, seq, bytes}`.
+- `PublishAsync` sin conexión espera 5 s y falla con `NOT_CONNECTED`; con el acuse perdido repite los mismos bytes hasta 60 s y, si no llega a saberlo, falla con `PUBLISH_UNKNOWN` (puede haberse publicado).
+- Con L3 al leer, un MINOR que no está en el bundle se valida con el más alto del mismo mayor, en modo lector ([05-compatibility.md §2](../specification/05-compatibility.md)).
+
+**Lo que cambia para quien ya lo usaba:**
+
+- Cada tenant tiene su durable (`…__<tenant>`): **hay que declararlo** en `consumes[].tenants` / `watches[].tenants` y volver a aprovisionar. La etiqueta `consumer` de las métricas sigue sin el tenant.
+- Un durable existente con otro `filter_subject` es `ConsumerConfigMismatchException`; no se toca.
+- El `signkeyid` tiene que ser `<servicio>-<n>` del servicio de `source`; con una clave ajena, `ConnectAsync` falla y al consumir es POISON `SIGNING_KEY_MISMATCH`.
+- `confidential` y `restricted` se publican con `Nats-TTL`: los streams necesitan `allow_msg_ttl` (`flux provision`) o la publicación es `NOT_PROVISIONED`.
+- `PublishAsync` rechaza un evento de más de 1 040 384 bytes.
+- El token del handler ya no se cancela al cerrar: solo si sigue en marcha pasados los 25 s.
+- `watch` acepta `Replica` (0–999): úsalo si cada copia guarda su propia réplica.
+- Si implementas `IEventValidator` a mano, `CheckRead` valida como `Check` mientras no lo redefinas.
+
+**Lo que no hace o no está probado:** con latencia de red real solo está probada la parada con 400 ms de retardo en un intermediario; no hay pruebas con un cluster. Un broker que tarde más de 2 s
+en contestar a una petición de pull hace que se vuelva a pedir antes de tiempo.
+
 ## Errores
 
 ```csharp
@@ -1120,7 +1144,8 @@ devuelve error, y aplica otra cosa.** Ninguna se detecta leyendo código; solo m
 | `SchemaBundle.cs` | El `bundle.json` leído: subject → URI y URI → esquema. Solo `System.Text.Json` |
 | `Metrics.cs` | `IMetricsSink`, `NoMetrics`, `InMemoryMetrics` y los enums de etiquetas |
 | `TenantIsolation.cs` | `TenantIsolation`, `TenantFilterPolicy`, `TenantIsolationException` |
-| `FluxBus.cs` | `ConnectAsync`, `PublishAsync`, `SubscribeAsync`, `DisposeAsync`. **Único fichero que conoce NATS** |
+| `FluxBus.cs` | `ConnectAsync`, `PublishAsync`, `SubscribeAsync`, `DisposeAsync`. La conexión, publicar y el despacho |
+| `PullLoop.cs`, `DlqStore.cs`, `Publisher.cs` | El consumo (lotes, `WIP`, parada), la insistencia en la DLQ y la publicación hasta saber qué pasó |
 
 Y en el paquete aparte `Flux.Signing`:
 
@@ -1189,11 +1214,10 @@ La conformidad contra un NATS real se verifica además con [`conformance/`](../c
 Dos bugs reales encontrados en el SDK de Node y corregidos aquí desde el primer día:
 
 1. **Si la publicación en la DLQ falla, NO se hace `Term()`.** Terminar el mensaje borraría
-   el evento sin haberlo guardado en ningún sitio. Se deja sin resolver para que JetStream
-   lo reentregue: reprocesar un evento es preferible a perderlo sin rastro, y la causa suele
-   ser un problema del broker, no del evento.
+   el evento sin haberlo guardado en ningún sitio. Se insiste (con `WIP`) y, si no es la última
+   entrega, a los 15 s se deja sin resolver para que JetStream lo reentregue.
 2. **Un fallo inesperado del despacho no mata el bucle.** Sin el `catch` que envuelve cada
-   iteración, una excepción rompería el `await foreach` y el consumidor dejaría de consumir
+   mensaje, una excepción rompería el bucle y el consumidor dejaría de consumir
    **en silencio**: sin log, y con `Connected == true`, así que el healthcheck seguiría
    diciendo que todo va bien. Un consumidor muerto que parece vivo es peor que uno que se
-   cae. Si el bucle entero muere de todas formas, se registra en alto y con mayúsculas.
+   cae.

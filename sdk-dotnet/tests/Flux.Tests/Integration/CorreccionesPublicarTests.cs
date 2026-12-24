@@ -150,4 +150,17 @@ public partial class CorreccionesTests
         await bus.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
         Assert.InRange(t.ElapsedMilliseconds, 0, 8000);
     }
+
+    [BrokerFact]
+    public async Task F_ConUnResponderDeRpcCerrarTambienTerminaSinBroker()
+    {
+        var dir = Directory.CreateTempSubdirectory("flux-disco-").FullName;
+        var broker = await BrokerConDisco(null, dir);
+        var bus = await FluxBus.ConnectAsync(Opciones(broker, "crm-api", "acme"));
+        await bus.Rpc.RespondAsync("clientes.cliente.v1.obtener", (_, _, _) => Task.FromResult<object?>(new { }));
+        await broker.StopAsync();
+        Assert.True(await EsperarAsync(() => !bus.Connected));
+        await bus.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
 }

@@ -707,7 +707,13 @@ public sealed class RpcClient
             try
             {
                 await Sub.UnsubscribeAsync().ConfigureAwait(false);
-                await _client._bus.Connection.PingAsync().ConfigureAwait(false);
+
+                // Sin conexión no hay nada en camino, y el PING esperaría a que volviera: cerrar DEBE terminar (03-delivery.md §2.5).
+                if (_client._bus.Connected)
+                {
+                    using var plazo = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await _client._bus.Connection.PingAsync(plazo.Token).ConfigureAwait(false);
+                }
             }
             catch (Exception)
             {
