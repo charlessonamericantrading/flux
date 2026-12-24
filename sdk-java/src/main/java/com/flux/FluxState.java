@@ -182,6 +182,7 @@ public final class FluxState {
     public static final class WatchOptions {
         private String tenantId;
         private Runnable onSynced;
+        private Integer replica;
 
         /**
          * Filtra por este tenant (y el durable lleva su sufijo). Si no, el de {@code connect()} —que SIEMPRE filtra, tambien si
@@ -202,6 +203,16 @@ public final class FluxState {
          */
         public WatchOptions onSynced(Runnable v) {
             this.onSynced = v;
+            return this;
+        }
+
+        /**
+         * El numero de ESTA copia del servicio (0 a 999, el ordinal del orquestador). Las copias que guardan cada una su
+         * propia replica —en memoria, en disco local— lo DEBEN poner: con un durable compartido se reparten las claves. Las
+         * que escriben en una base de datos comun no lo ponen (10-state.md §5.2).
+         */
+        public WatchOptions replica(int n) {
+            this.replica = n;
             return this;
         }
     }
@@ -278,6 +289,14 @@ public final class FluxState {
     // ─── Estado ──────────────────────────────────────────────────────────────
 
     private final FluxBus bus;
+    /** Cada cuanto se pregunta si lo pendiente al abrir ya lo termino otra copia. */
+    private static final long SYNC_POLL_MILLIS = 2_000;
+    /** Hilo aparte del de los WIP: preguntar al broker bloquea. */
+    private final ScheduledExecutorService syncScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "flux-state-sync");
+        t.setDaemon(true);
+        return t;
+    });
     private final PendingSum pending = new PendingSum();
     private final Set<String> dlqChecked = ConcurrentHashMap.newKeySet();
     private final Set<Watch> watches = ConcurrentHashMap.newKeySet();
@@ -606,7 +625,7 @@ public final class FluxState {
             throw new TenantIsolationException("state." + c.contract(), null, o.tenantId);
         }
         String stream = StateEnvelope.streamName(c.domain());
-        String durable = StateEnvelope.durableName(o.service, c.contract(), tenant);
+        String durable = StateEnvelope.durableName(o.service, c.contract(), tenant, wo.replica);
         Watch w = new Watch(c.contract(), tenant, stream, durable, StateEnvelope.durableName(o.service, c.contract(), null),
                 "state." + c.contract(), handler, wo.onSynced, c.domain());
         try {
@@ -628,8 +647,7 @@ public final class FluxState {
             w.requested = requested;
 
             ConsumerInfo found = bus.ensureConsumer(stream, durable, StateEnvelope.filterSubject(c.contract(), tenant), requested,
-                    tenant == null ? null : FluxBus.tenantHint("El watch", tenant,
-                            "\"watches\": [{ \"contract\": \"" + c.contract() + "\", \"tenants\": [\"" + tenant + "\"] }]"));
+                    provisionHint(c.contract(), tenant, wo.replica));
             assertStateConfigHonored(durable, requested, found.getConsumerConfiguration());
 
             String pull = "$JS.API.CONSUMER.MSG.NEXT." + stream + "." + durable;
@@ -646,6 +664,12 @@ public final class FluxState {
             // El bucle propio solo publica en `CONSUMER.MSG.NEXT` y consulta `CONSUMER.INFO`: nunca `STREAM.INFO.STATE_<DOM>`, que
             // lista todas las claves y todos los tenants y ningun observador tiene concedido (A-39, A-206).
             w.start();
+            // Si lo pendiente al abrir lo termina otra copia, a esta no le llegara ninguna entrega con `pending == 0`: se
+            // vuelve a preguntar hasta estar al dia (10-state.md §5.5, punto 4).
+            if (wo.onSynced != null) {
+                w.syncPoll = syncScheduler.scheduleWithFixedDelay(() -> pollSynced(w), SYNC_POLL_MILLIS, SYNC_POLL_MILLIS,
+                        TimeUnit.MILLISECONDS);
+            }
             long poll = options().pendingPollMillis;
             ScheduledExecutorService scheduler = bus.pendingScheduler;
             if (scheduler != null && poll > 0) {
@@ -670,6 +694,34 @@ public final class FluxState {
         }
         watches.add(w);
         return new Subscription(w);
+    }
+
+    private static String provisionHint(String contract, String tenant, Integer replica) {
+        if (tenant == null && replica == null) {
+            return null;
+        }
+        String entry = "\"watches\": [{ \"contract\": \"" + contract + "\""
+                + (tenant == null ? "" : ", \"tenants\": [\"" + tenant + "\"]")
+                + (replica == null ? "" : ", \"replicas\": " + (replica + 1)) + " }]";
+        return replica == null ? FluxBus.tenantHint("El watch", tenant, entry)
+                : "El watch de la copia " + replica + " tiene su propio durable: el manifiesto tiene que declararlo —" + entry
+                        + "— y hay que regenerar la ACL y ejecutar `flux provision` (06-security.md §3.0).";
+    }
+
+    /** Ni nada por entregar ni nada entregado sin confirmar —tampoco a otra copia—, y sin un handler propio en marcha. */
+    private void pollSynced(Watch w) {
+        if (w.sync.done() || w.stopped) {
+            w.cancelSyncPoll();
+            return;
+        }
+        try {
+            ConsumerInfo info = bus.jsm.getConsumerInfo(w.stream, w.durable);
+            if (info.getNumPending() == 0 && info.getNumAckPending() == 0) {
+                w.sync.nothingPending();
+            }
+        } catch (Exception e) {
+            // se vuelve a preguntar
+        }
     }
 
     /**
@@ -772,6 +824,21 @@ public final class FluxState {
             this.fire = fire;
         }
 
+        synchronized boolean done() {
+            return done;
+        }
+
+        /** El broker dice que no queda nada. No cuenta mientras haya una entrega propia en marcha. */
+        void nothingPending() {
+            synchronized (this) {
+                if (done || inflight > 0) {
+                    return;
+                }
+                done = true;
+            }
+            fire.run();
+        }
+
         /** Al abrir: nada pendiente. */
         void immediate() {
             boolean fireNow;
@@ -853,6 +920,7 @@ public final class FluxState {
         volatile ConsumerConfiguration requested;
         volatile PullLoop loop;
         volatile ScheduledFuture<?> poll;
+        volatile ScheduledFuture<?> syncPoll;
         volatile boolean stopped;
 
         Watch(String contract, String tenant, String stream, String durable, String consumerLabel, String subjectLabel,
@@ -869,6 +937,13 @@ public final class FluxState {
         }
 
         /** Al reabrir se COMPRUEBA como al abrir: un durable recreado con otro filtro entregaria las claves de otro tenant. */
+        void cancelSyncPoll() {
+            ScheduledFuture<?> p = syncPoll;
+            if (p != null) {
+                p.cancel(false);
+            }
+        }
+
         void start() {
             PullLoop l = new PullLoop(bus.connection, stream, durable, "el watch de " + subjectLabel, this::dispatch, () -> {
                 ConsumerInfo info = bus.api(List.of("$JS.API.CONSUMER.INFO." + stream + "." + durable), null,
@@ -882,6 +957,7 @@ public final class FluxState {
         /** Deja de pedir y devuelve lo no empezado; el handler en curso lo espera {@link #await}. */
         void beginStop() {
             stopped = true;
+            cancelSyncPoll();
             ScheduledFuture<?> p = poll;
             if (p != null) {
                 p.cancel(false);
@@ -1061,6 +1137,7 @@ public final class FluxState {
             w.await(deadlineNanos);
         }
         watches.clear();
+        syncScheduler.shutdownNow();
     }
 
     // ─── lo que comprueba el SDK al consumir ─────────────────────────────────

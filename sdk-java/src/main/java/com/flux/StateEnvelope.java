@@ -213,16 +213,30 @@ public final class StateEnvelope {
      * tenant, con un durable sin sufijo, se quitarian la mitad de la foto cada una.
      */
     public static String durableName(String service, String contract, String tenantId) {
+        return durableName(service, contract, tenantId, null);
+    }
+
+    /**
+     * Con {@code replica}, el sufijo {@code __R<n>}: las copias que guardan cada una su propia replica necesitan un durable
+     * cada una, o se repartirian las claves (02-naming.md §4.1).
+     */
+    public static String durableName(String service, String contract, String tenantId, Integer replica) {
+        if (replica != null && (replica < 0 || replica > 999)) {
+            throw new IllegalArgumentException("flux: `replica` debe ser un entero de 0 a 999 y es " + replica
+                    + ": es el numero de ESTA copia del servicio, distinto en cada una, y va en el nombre de su durable "
+                    + "(10-state.md §5.2).");
+        }
+        String copy = replica == null ? "" : "__R" + replica;
         Protocol.validateService(service);
         ParsedContract c = parseContract(contract);
         // El servicio conserva sus guiones (`tienda-web__…`); lo que viene despues, no.
         String base = service + "__state_" + c.domain().replace('-', '_') + "_" + c.aggregate().replace('-', '_')
                 + "_v" + c.major();
         if (tenantId == null) {
-            return base;
+            return base + copy;
         }
         assertTenant(tenantId);
-        return base + "__" + tenantId.replace('-', '_');
+        return base + "__" + tenantId.replace('-', '_') + copy;
     }
 
     /** {@code state.<dom>.<agr>.v<M>.<tenant>.*}, o {@code ….*.*} sin tenant. */
