@@ -993,7 +993,18 @@ fn format_mismatch(durable: &str, diffs: &[ConfigDifference]) -> String {
     s
 }
 
+/// Marca de [`FluxError::NotProvisioned`] para un stream sin `allow_msg_ttl` (err_code 10166).
+pub(crate) const TTL_DISABLED: &str = "err_code 10166 (per-message TTL is disabled)";
+
 fn format_not_provisioned(kind: ResourceKind, name: &str, denied: &str) -> String {
+    if denied == TTL_DISABLED {
+        return format!(
+            "el {kind} `{name}` no admite `Nats-TTL` (le falta `allow_msg_ttl: true`, {denied}) y \
+             este evento es `confidential` o `restricted`: sin esa cabecera se guardaría más de lo \
+             prometido, así que NO se publica. Actualiza el stream con `flux provision` \
+             (06-security.md §5)."
+        );
+    }
     // Sin denegación: el recurso falta y el SDK **no intentó** crearlo. Es el caso del estado
     // replicado, que ni consulta ni crea su stream (10-state.md §2.1): su señal es que nadie
     // contesta (`no responders`) o que `CONSUMER.INFO` dice «stream not found» (A-32, A-48).
