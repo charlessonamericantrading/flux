@@ -53,6 +53,25 @@ public partial class CorreccionesTests
     }
 
     [BrokerFact]
+    public async Task D_UnWatchRecreadoConOtroFiltroNoSeReabreYSeDicePorQue()
+    {
+        await using var broker = await BrokerAsync();
+        var log = new CapturingLogger();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker, tenant: "acme") with { Logger = log });
+        await CrearStreamDeEstadoAsync(broker);
+        await using var watch = await bus.State.WatchAsync(Clientes, (_, _, _) => Task.CompletedTask);
+        await using var ops = Abrir(broker);
+        var config = (await ops.Js.GetConsumerAsync("STATE_CLIENTES", watch.Durable)).Info.Config;
+        await ops.Js.DeleteConsumerAsync("STATE_CLIENTES", watch.Durable);
+        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("se borró", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+
+        config.FilterSubject = "state.clientes.cliente.v1.globex.*";
+        await ops.Js.CreateConsumerAsync("STATE_CLIENTES", config);
+        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("filter_subject", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+        Assert.DoesNotContain(log.Lines, l => l.Contains("reabierto", StringComparison.Ordinal));
+    }
+
+    [BrokerFact]
     public async Task G_OnSyncedLlegaAunqueLoPendienteLoTermineOtraCopia()
     {
         await using var broker = await BrokerAsync();

@@ -129,6 +129,31 @@ public partial class CorreccionesTests
     }
 
     [BrokerFact]
+    public async Task D_UnDurableRecreadoConOtroFiltroNoSeReabreYSeDicePorQue()
+    {
+        await using var broker = await BrokerAsync();
+        var log = new CapturingLogger();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker) with { Logger = log });
+        var recibidos = 0;
+        await using var sub = await bus.SubscribeAsync(Subject, (_, _, _) =>
+        {
+            Interlocked.Increment(ref recibidos);
+            return Task.CompletedTask;
+        });
+        await using var ops = Abrir(broker);
+        var config = (await ops.InfoAsync()).Config;
+        await ops.Js.DeleteConsumerAsync(Stream, Durable);
+        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("se borró", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+
+        config.FilterSubject = "pedidos.pedido.v1.cancelado";
+        await ops.Js.CreateConsumerAsync(Stream, config);
+        await bus.PublishAsync("pedidos.pedido.v1.cancelado", Pedido());
+        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("filter_subject", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+        Assert.DoesNotContain(log.Lines, l => l.Contains("reabierto", StringComparison.Ordinal));
+        Assert.Equal(0, recibidos);
+    }
+
+    [BrokerFact]
     public async Task D_UnaPeticionPerdidaSeNotaEnMenosDe15SegundosYSeVuelveAPedir()
     {
         await using var broker = await BrokerAsync();
@@ -153,6 +178,30 @@ public partial class CorreccionesTests
         // La petición caduca sola en el broker, y al doble de eso el SDK la da por perdida (A-285).
         using var doc = System.Text.Json.JsonDocument.Parse(peticiones.First());
         Assert.InRange(TimeSpan.FromTicks(doc.RootElement.GetProperty("expires").GetInt64() / 100).TotalSeconds, 0.1, 10);
+    }
+
+    // Al reiniciarse, el broker olvida la petición en curso y no la contesta nunca: o se da por perdida, o no se consume más.
+    [BrokerFact]
+    public async Task D_TrasReiniciarseElBrokerSeSigueConsumiendo()
+    {
+        var dir = Directory.CreateTempSubdirectory("flux-disco-").FullName;
+        var broker = await BrokerConDisco(null, dir);
+        var recibidos = 0;
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        await using var sub = await bus.SubscribeAsync(Subject, (_, _, _) =>
+        {
+            Interlocked.Increment(ref recibidos);
+            return Task.CompletedTask;
+        });
+        await bus.PublishAsync(Subject, Pedido(1));
+        Assert.True(await EsperarAsync(() => recibidos == 1));
+        await Task.Delay(300); // con otra petición ya en curso, sin nada que entregar
+
+        await broker.StopAsync();
+        await using var vuelto = await BrokerConDisco(broker.Port, dir);
+        Assert.True(await EsperarAsync(() => bus.Connected));
+        await bus.PublishAsync(Subject, Pedido(2));
+        Assert.True(await EsperarAsync(() => recibidos == 2, 15), "conectado y sin consumir");
     }
 
     // ─── C: la DLQ no pierde nada ────────────────────────────────────────────

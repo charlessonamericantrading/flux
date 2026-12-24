@@ -139,7 +139,10 @@ internal sealed class JsonSchemaEventValidator : IEventValidator
     /// <inheritdoc />
     public void CheckRead(FluxEvent evento, string subject) => Evaluate(evento, subject, reading: true);
 
-    private void Evaluate(FluxEvent evento, string subject, bool reading)
+    /// <inheritdoc />
+    public bool Complies(FluxEvent evento, string subject, bool reading) => Evaluate(evento, subject, reading);
+
+    private bool Evaluate(FluxEvent evento, string subject, bool reading)
     {
         ArgumentNullException.ThrowIfNull(evento);
 
@@ -152,16 +155,17 @@ internal sealed class JsonSchemaEventValidator : IEventValidator
         if (schema is null)
         {
             Fail(new SchemaNotFoundException(subject, evento.DataSchema));
-            return;
+            return false;
         }
 
         var results = schema.Evaluate(evento.Data, Evaluation);
         if (results.IsValid)
         {
-            return;
+            return true;
         }
 
         Fail(new SchemaValidationException(subject, evento.DataSchema, Format(results)));
+        return false;
     }
 
     /// <summary>Lanza en <c>Strict</c>, registra en <c>Warn</c>.</summary>

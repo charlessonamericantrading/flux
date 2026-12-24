@@ -878,6 +878,33 @@ public class RpcIntegrationTests
         Assert.StartsWith("la respuesta no cumple", resp.Message, StringComparison.Ordinal);
     }
 
+    // 08-observability.md §2.5: en `warn` la llamada sigue, y `invalid_schema` ocupa el sitio del `ok`: una cuenta, no dos.
+    // En estricto, la respuesta que no cumple también cuenta una sola vez.
+    [BrokerFact(node: true)]
+    public async Task Un_incumplimiento_del_esquema_se_cuenta_una_vez_por_llamada_y_por_peticion()
+    {
+        await using var env = await Entorno.CrearAsync();
+        InMemoryMetrics server = new(), client = new(), estricto = new();
+        static long Cuenta(InMemoryMetrics m, string outcome) => m.Counters()
+            .Where(c => c.Key.StartsWith("flux_rpc_", StringComparison.Ordinal) && c.Key.Contains($"outcome=\"{outcome}\"", StringComparison.Ordinal))
+            .Sum(c => c.Value);
+        await using var duenio = await FluxBus.ConnectAsync(ConL3(env, "crm-api", ValidationMode.Warn) with { Metrics = server });
+        await duenio.Rpc.RespondAsync(Op, (_, _, _) => Task.FromResult<object?>(new { descuentoCents = "mucho" }));
+        await using var cli = await FluxBus.ConnectAsync(ConL3(env, "facturacion-api", ValidationMode.Warn) with { Metrics = client });
+        await cli.Rpc.RequestAsync(Op, new { clienteId = "cli-1" });
+        for (var i = 0; i < 100 && Cuenta(server, "invalid_schema") == 0; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Equal((1, 0), (Cuenta(client, "invalid_schema"), Cuenta(client, "ok")));
+        Assert.Equal((1, 0), (Cuenta(server, "invalid_schema"), Cuenta(server, "ok")));
+
+        await using var cliEstricto = await FluxBus.ConnectAsync(ConL3(env, "facturacion-api", ValidationMode.Strict) with { Metrics = estricto });
+        await Assert.ThrowsAsync<SchemaValidationException>(() => cliEstricto.Rpc.RequestAsync(Op, Peticion));
+        Assert.Equal(1, Cuenta(estricto, "invalid_schema"));
+    }
+
     // ═════════════════════════════════════════════════════════════════════════
     //  Antes de tocar la red, y las métricas
     // ═════════════════════════════════════════════════════════════════════════

@@ -545,7 +545,8 @@ public sealed class FluxBus : IAsyncDisposable
             // Esto solo rige UNA VEZ conectado; la primera conexión es de ConnectWhenAvailableAsync.
             MaxReconnectRetry = -1,
             ReconnectWaitMin = TimeSpan.FromSeconds(1),
-            ReconnectWaitMax = TimeSpan.FromSeconds(30),
+            // Lo que tarda en volver a llegar el dato tras una caída larga: con 30 s eran 19 medidos.
+            ReconnectWaitMax = TimeSpan.FromSeconds(5),
             ReconnectJitter = TimeSpan.FromSeconds(1),
             AuthOpts = auth,
             TlsOpts = tls ?? NatsTlsOpts.Default,

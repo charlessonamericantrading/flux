@@ -67,6 +67,26 @@ public interface IEventValidator
     /// En <see cref="ValidationMode.Strict"/>, si el bundle no trae su esquema.
     /// </exception>
     void Check(FluxEvent evento, string subject);
+
+    /// <summary>
+    /// Como <see cref="Check"/> (o <see cref="CheckRead"/> si <paramref name="reading"/>), y además dice si cumple: en
+    /// <see cref="ValidationMode.Warn"/> un incumplimiento no lanza, y una petición lo cuenta como <c>invalid_schema</c>
+    /// — 08-observability.md §2.5. Quien implementa la interfaz a mano y no lo redefine no lo cuenta.
+    /// </summary>
+    /// <returns><see langword="false"/> si incumple y el modo no lanza.</returns>
+    bool Complies(FluxEvent evento, string subject, bool reading)
+    {
+        if (reading)
+        {
+            CheckRead(evento, subject);
+        }
+        else
+        {
+            Check(evento, subject);
+        }
+
+        return true;
+    }
 }
 
 /// <summary>Configuración de la validación L3.</summary>

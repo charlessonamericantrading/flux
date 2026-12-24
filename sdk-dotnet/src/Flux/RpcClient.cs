@@ -162,7 +162,7 @@ public sealed class RpcClient
             try
             {
                 var respuesta = await AttemptAsync(prep, cancellationToken).ConfigureAwait(false);
-                _bus.Metrics.RpcClientRequest(prep.Operation, RpcClientOutcome.Ok);
+                _bus.Metrics.RpcClientRequest(prep.Operation, prep.SchemaWarned ? RpcClientOutcome.InvalidSchema : RpcClientOutcome.Ok);
                 _bus.Metrics.RpcDuration(prep.Operation, "client", Stopwatch.GetElapsedTime(inicio).TotalSeconds);
                 return respuesta;
             }
@@ -208,7 +208,11 @@ public sealed class RpcClient
         FluxEvent Event,
         string ReplyUri,
         int TimeoutMs,
-        int Retries);
+        int Retries)
+    {
+        /// <summary>En <c>warn</c>, la petición o su respuesta incumplen su esquema: cuenta <c>invalid_schema</c> en vez de <c>ok</c>.</summary>
+        internal bool SchemaWarned { get; set; }
+    }
 
     /// <summary>Paso 0 de §4.1: validar y construir SIN red.</summary>
     private Prepared Prepare(string operation, object data, RpcRequestOptions options)
@@ -260,9 +264,10 @@ public sealed class RpcClient
         var replyUri = SchemaFor(p.Operation, reply: true);
 
         // L3: la petición contra su esquema, ANTES de abrir nada: reporta TODAS las rutas y ningún valor.
+        var cumple = true;
         try
         {
-            o.Validation?.Validator?.Check(evento, p.Operation);
+            cumple = o.Validation?.Validator?.Complies(evento, p.Operation, reading: false) ?? true;
         }
         catch (Exception e) when (e is SchemaValidationException or SchemaNotFoundException)
         {
@@ -282,7 +287,7 @@ public sealed class RpcClient
             throw;
         }
 
-        return new Prepared(p.Operation, "rpc." + p.Operation, bytes, evento, replyUri, timeoutMs, options.Retries);
+        return new Prepared(p.Operation, "rpc." + p.Operation, bytes, evento, replyUri, timeoutMs, options.Retries) { SchemaWarned = !cumple };
     }
 
     /// <summary>
@@ -357,16 +362,11 @@ public sealed class RpcClient
         }
 
         // 5. Una respuesta: con L3, `data` contra el esquema de la respuesta; se devuelve el `data`.
-        try
+        // La versión que dice la respuesta si es de esta operación: un MINOR que no se conoce se lee en modo lector.
+        var leido = EsDeLaFamilia(evento.DataSchema, p.ReplyUri) ? evento : evento with { DataSchema = p.ReplyUri };
+        if (o.Validation?.Validator?.Complies(leido, p.Operation, reading: true) == false)
         {
-            // La versión que dice la respuesta si es de esta operación: un MINOR que no se conoce se lee en modo lector.
-            var leido = EsDeLaFamilia(evento.DataSchema, p.ReplyUri) ? evento : evento with { DataSchema = p.ReplyUri };
-            o.Validation?.Validator?.CheckRead(leido, p.Operation);
-        }
-        catch (SchemaValidationException)
-        {
-            _bus.Metrics.RpcClientRequest(p.Operation, RpcClientOutcome.InvalidSchema);
-            throw;
+            p.SchemaWarned = true;
         }
 
         return evento.Data;
@@ -872,11 +872,12 @@ public sealed class RpcClient
 
         // 6. Con L3: `data` contra el esquema de la petición. Falla → error `permanent` INVALID_SCHEMA con TODAS las rutas.
         var validador = o.Validation?.Validator;
+        var cumple = true;
         if (validador is not null)
         {
             try
             {
-                validador.Check(evento with { DataSchema = r.RequestUri }, op);
+                cumple = validador.Complies(evento with { DataSchema = r.RequestUri }, op, reading: false);
             }
             catch (Exception e) when (e is SchemaValidationException or SchemaNotFoundException)
             {
@@ -931,7 +932,7 @@ public sealed class RpcClient
             // El validador mira `dataschema` y `data` y nada más: se le da la respuesta con el esquema de ESTA operación.
             try
             {
-                validador.Check(evento with { DataSchema = r.ReplyUri, Data = dataRespuesta }, op);
+                cumple &= validador.Complies(evento with { DataSchema = r.ReplyUri, Data = dataRespuesta }, op, reading: false);
             }
             catch (Exception e) when (e is SchemaValidationException or SchemaNotFoundException)
             {
@@ -970,7 +971,7 @@ public sealed class RpcClient
         }
 
         await PublishReplyAsync(reply, salida, op).ConfigureAwait(false);
-        return RpcServerOutcome.Ok;
+        return cumple ? RpcServerOutcome.Ok : RpcServerOutcome.InvalidSchema;
     }
 
     private static RpcProtocol.RequestRef RefOf(string operation, FluxEvent e) =>

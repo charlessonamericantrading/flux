@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using NATS.Client.Core;
 using NATS.Client.JetStream.Models;
 using Xunit;
 
@@ -76,6 +77,29 @@ public partial class CorreccionesTests
         await envio.WaitAsync(TimeSpan.FromSeconds(10));
         await using var ops = Abrir(broker);
         Assert.Equal(2, await ops.MensajesAsync(Stream));
+    }
+
+    // «Nadie contesta» en el primer intento es que ningún stream captura el subject; tras perder un acuse, el broker aún arrancando.
+    [Fact]
+    public async Task E_NadieContestaSoloSeRepiteTrasUnAcusePerdido()
+    {
+        static Task Publicar(Func<int, Exception?> fallo, int[] intentos) => Publisher.UntilKnownAsync(
+            _ => fallo(++intentos[0]) is { } e ? Task.FromException(e) : Task.CompletedTask,
+            Subject,
+            () => true,
+            () => false,
+            TimeSpan.FromSeconds(5),
+            TimeSpan.FromSeconds(1),
+            null,
+            default);
+
+        var intentos = new int[1];
+        await Publicar(n => n switch { 1 => new TimeoutException(), 2 => new NatsNoRespondersException(), _ => null }, intentos);
+        Assert.Equal(3, intentos[0]);
+
+        intentos[0] = 0;
+        await Assert.ThrowsAsync<NatsNoRespondersException>(() => Publicar(_ => new NatsNoRespondersException(), intentos));
+        Assert.Equal(1, intentos[0]);
     }
 
     [BrokerFact]
