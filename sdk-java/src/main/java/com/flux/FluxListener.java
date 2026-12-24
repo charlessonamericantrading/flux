@@ -55,6 +55,8 @@ final class FluxListener implements ErrorListener, ConnectionListener {
     private final String service;
     private final System.Logger logger;
     final Denials denials = new Denials();
+    /** A quien se le cuenta cada caida y cada vuelta. */
+    volatile java.util.function.Consumer<MetricsSink.ConnectionState> onState = s -> { };
     private final AtomicReference<Attempt> attempt = new AtomicReference<>();
     private final Map<String, Boolean> slowLogged = new ConcurrentHashMap<>();
 
@@ -151,13 +153,17 @@ final class FluxListener implements ErrorListener, ConnectionListener {
     @Override
     public void connectionEvent(Connection conn, Events type) {
         if (type == Events.CLOSED) {
+            onState.accept(MetricsSink.ConnectionState.DISCONNECTED);
             Attempt a = attempt.get();
             if (a != null) {
                 a.closed.countDown();
             }
         } else if (type == Events.DISCONNECTED) {
+            // jnats reconecta sin limite: caida y «reconectando» son el mismo estado.
+            onState.accept(MetricsSink.ConnectionState.RECONNECTING);
             log(System.Logger.Level.WARNING, "conexion con el broker perdida: se reconecta sola");
         } else if (type == Events.RECONNECTED) {
+            onState.accept(MetricsSink.ConnectionState.CONNECTED);
             log(System.Logger.Level.INFO, "reconectado al broker");
         }
     }

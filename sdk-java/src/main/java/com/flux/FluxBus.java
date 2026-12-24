@@ -694,6 +694,13 @@ public final class FluxBus implements AutoCloseable {
         this.state = new FluxState(this);
         this.rpc = new FluxRpc(this);
         this.metrics.connectionState(MetricsSink.ConnectionState.CONNECTED);
+        if (listener != null) {
+            listener.onState = state -> {
+                if (!closing) {
+                    metrics.connectionState(state);
+                }
+            };
+        }
     }
 
     // ─── connect ─────────────────────────────────────────────────────────────
@@ -914,13 +921,13 @@ public final class FluxBus implements AutoCloseable {
     @Override
     public void close() {
         closing = true;
-        // Primero los que RESPONDEN: dejar de escuchar, esperar a lo que esta en vuelo y SOLO entonces cerrar. Un `drain()` de la
-        // conexion entera con un handler en vuelo pierde su respuesta (A-62, A-83): se drena cada suscripcion por su cuenta.
-        rpc.stopAll();
         // Todos dejan de pedir y devuelven lo no empezado A LA VEZ; el plazo de espera a los handlers es uno para todos.
         List<Subscription> open = new ArrayList<>(subscriptions);
         open.forEach(Subscription::beginStop);
         state.beginStopAll();
+        // Los que RESPONDEN: dejar de escuchar, esperar a lo que esta en vuelo y SOLO entonces cerrar. Un `drain()` de la
+        // conexion entera con un handler en vuelo pierde su respuesta (A-62, A-83): se drena cada suscripcion por su cuenta.
+        rpc.stopAll();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PullLoop.SHUTDOWN_WAIT_MILLIS);
         open.forEach(s -> s.consumer.await(deadline));
         state.awaitAll(deadline);
@@ -931,13 +938,21 @@ public final class FluxBus implements AutoCloseable {
         }
         metrics.connectionState(MetricsSink.ConnectionState.DISCONNECTED);
         try {
-            // drain y no close: los acks pendientes no se pierden en silencio.
-            connection.drain(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
+            // drain y no close: los acks pendientes no se pierden en silencio. Sin broker no hay nada que drenar.
+            if (isConnected()) {
+                connection.drain(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             log(System.Logger.Level.WARNING, "fallo al drenar la conexion: " + e.getMessage());
         } finally {
+            try {
+                // Tambien deja de reconectar.
+                connection.close();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             listener.denials.close();
         }
     }
