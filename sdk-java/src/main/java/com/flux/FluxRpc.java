@@ -239,7 +239,8 @@ public final class FluxRpc {
             attempt++;
             try {
                 JsonNode out = attemptOnce(prep);
-                m.rpcClientRequest(prep.operation, MetricsSink.RpcClientOutcome.OK);
+                m.rpcClientRequest(prep.operation, prep.schemaWarned
+                        ? MetricsSink.RpcClientOutcome.INVALID_SCHEMA : MetricsSink.RpcClientOutcome.OK);
                 m.rpcDuration(prep.operation, "client", seconds(start));
                 return out;
             } catch (RuntimeException e) {
@@ -291,6 +292,8 @@ public final class FluxRpc {
         final String replyUri;
         final int timeoutMs;
         final int retries;
+        /** En {@code warn}, la peticion o su respuesta incumplen su esquema: cuenta {@code invalid_schema} en vez de {@code ok}. */
+        boolean schemaWarned;
 
         Prepared(String operation, String subject, byte[] bytes, FluxEvent event, String replyUri, int timeoutMs, int retries) {
             this.operation = operation;
@@ -361,14 +364,16 @@ public final class FluxRpc {
 
         // L3: la peticion contra su esquema, ANTES de abrir nada: reporta TODAS las rutas y ningun valor.
         Validation.Validator v = bus.validator;
+        boolean schemaWarned = false;
         if (v != null) {
             RuntimeException failure = v.failure(event, p.operation());
             if (failure != null) {
-                bus.metrics.rpcClientRequest(p.operation(), MetricsSink.RpcClientOutcome.INVALID_SCHEMA);
                 if (v.mode() == Validation.Mode.STRICT) {
+                    bus.metrics.rpcClientRequest(p.operation(), MetricsSink.RpcClientOutcome.INVALID_SCHEMA);
                     throw asRpcSchemaError(failure, "peticion", p.operation());
                 }
                 v.check(event, p.operation()); // warn: lo registra la propia validacion, y se sigue
+                schemaWarned = true;
             }
         }
 
@@ -450,7 +455,7 @@ public final class FluxRpc {
                     throw asRpcSchemaError(failure, "respuesta", p.operation);
                 }
                 v.read(candidate, p.operation);
-                bus.metrics.rpcClientRequest(p.operation, MetricsSink.RpcClientOutcome.INVALID_SCHEMA);
+                p.schemaWarned = true;
             }
         }
         return event.data();
@@ -901,6 +906,7 @@ public final class FluxRpc {
 
         // 6. Con L3: `data` contra el esquema de la peticion. Falla → error `permanent` INVALID_SCHEMA con TODAS las rutas.
         Validation.Validator v = bus.validator;
+        boolean schemaWarned = false;
         if (v != null) {
             FluxEvent candidate = event.withSchemaAndData(r.requestUri, event.data());
             RuntimeException failure = v.failure(candidate, op);
@@ -914,7 +920,7 @@ public final class FluxRpc {
                 }
                 // `warn`: queda en el log y en la metrica, y el handler SE EJECUTA.
                 v.check(candidate, op);
-                bus.metrics.rpcServerRequest(op, MetricsSink.RpcServerOutcome.INVALID_SCHEMA);
+                schemaWarned = true;
             }
         }
 
@@ -922,12 +928,11 @@ public final class FluxRpc {
         RpcContext ctx = new RpcContext(op, event, event.id(), event.correlationid(), event.tenantid(), event.aggregateId(), event.time());
         Object result;
         try {
-            result = r.handler.handle(event.data(), ctx);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            RpcEnvelope.ErrorData err = errorOf(op, event, e);
-            sendError(reply, r, event, null, err);
-            return err.errorClass().equals("retryable") ? MetricsSink.RpcServerOutcome.RETRYABLE : MetricsSink.RpcServerOutcome.PERMANENT;
+            try {
+                result = r.handler.handle(event.data(), ctx);
+            } finally {
+                Thread.interrupted(); // con el hilo interrumpido la respuesta podria no salir: ver FluxBus.invoke (A-294)
+            }
         } catch (Throwable e) {
             RpcEnvelope.ErrorData err = errorOf(op, event, e);
             sendError(reply, r, event, null, err);
@@ -957,7 +962,7 @@ public final class FluxRpc {
                     return MetricsSink.RpcServerOutcome.INVALID_SCHEMA;
                 }
                 v.check(candidate, op);
-                bus.metrics.rpcServerRequest(op, MetricsSink.RpcServerOutcome.INVALID_SCHEMA);
+                schemaWarned = true;
             }
         }
 
@@ -983,7 +988,7 @@ public final class FluxRpc {
             return MetricsSink.RpcServerOutcome.PERMANENT;
         }
         publish(reply, bytes, op);
-        return MetricsSink.RpcServerOutcome.OK;
+        return schemaWarned ? MetricsSink.RpcServerOutcome.INVALID_SCHEMA : MetricsSink.RpcServerOutcome.OK;
     }
 
     private static String codeOf(RuntimeException failure) {

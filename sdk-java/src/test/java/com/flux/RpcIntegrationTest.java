@@ -1039,6 +1039,22 @@ class RpcIntegrationTest {
     }
 
     @Test
+    @DisplayName("L3 en warn: la llamada sigue y cuenta `invalid_schema` en el sitio del `ok`, una vez y no dos (08-observability.md §2.5)")
+    void validacionL3EnWarn() throws Exception {
+        Validation.Options v = new Validation.Options().mode(Validation.Mode.WARN)
+                .bundle(SchemaBundle.fromPath(Repo.root().resolve("schemas/bundle.json")));
+        InMemoryMetrics client = new InMemoryMetrics();
+        InMemoryMetrics server = new InMemoryMetrics();
+        bus(env.options("crm-api").tenantId("acme").validation(v).metrics(server))
+                .respond(DESCUENTO, (d, c) -> Map.of("descuentoCents", "mucho"));
+        bus(env.options("pedidos-api").tenantId("acme").validation(v).metrics(client))
+                .request(DESCUENTO, Map.of("clienteId", "cli-1"));
+        counter(client, "flux_rpc_client_requests_total{operation=\"" + DESCUENTO + "\",outcome=\"invalid_schema\"}", 1);
+        counter(server, "flux_rpc_server_requests_total{operation=\"" + DESCUENTO + "\",outcome=\"invalid_schema\"}", 1);
+        assertFalse((client.render() + server.render()).contains("outcome=\"ok\""), client.render() + server.render());
+    }
+
+    @Test
     @DisplayName("sin bundle ni schemaBaseUrl no hay dataschema que derivar: se dice, en vez de inventar un host")
     void sinEsquema() throws Exception {
         FluxBus.ConnectOptions o = env.options("pedidos-api").tenantId("acme");

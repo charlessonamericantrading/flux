@@ -1711,8 +1711,10 @@ public final class FluxBus implements AutoCloseable {
      * <p>Captura {@link Throwable} y no {@link Exception}: un {@code StackOverflowError} o
      * un {@code NoClassDefFoundError} dentro del handler mataria el hilo de despacho y con
      * el la suscripcion entera. Es el equivalente del {@code recover()} que el SDK de Go
-     * pone alrededor del handler. Un {@code InterruptedException} se trata aparte para no
-     * tragarse la senal de apagado.
+     * pone alrededor del handler.
+     *
+     * <p>El hilo es del SDK y no se para interrumpiendolo: una interrupcion que deje puesta el handler —un plazo de una
+     * libreria— impediria confirmar el mensaje y apagaria el consumo en silencio (A-294).
      *
      * <p>⚠️ Divergencia con Go: alli un panico se convierte en PERMANENT ("un panico es un
      * bug del consumidor y reintentarlo cinco veces no lo arregla"). Aqui el error pasa por
@@ -1725,11 +1727,10 @@ public final class FluxBus implements AutoCloseable {
         try {
             handler.handle(EventContext.fromEvent(event), event, delivery);
             return null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return e;
         } catch (Throwable t) {
             return t;
+        } finally {
+            Thread.interrupted();
         }
     }
 

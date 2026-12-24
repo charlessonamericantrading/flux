@@ -83,9 +83,9 @@ final class Dlq {
             } catch (Exception e) {
                 boolean giveUp = stopped.getAsBoolean()
                         || (!last && (System.nanoTime() - start) / 1_000_000 >= budgetMillis);
-                // Una parada corta la espera y deja un ultimo intento; una interrupcion lo deja ya.
-                if (!giveUp && !pause(Math.min(RETRY_MAX_MILLIS, RETRY_MIN_MILLIS << Math.min(i - 1, 5)), stopped)) {
-                    giveUp = Thread.currentThread().isInterrupted();
+                // Una parada corta la espera y deja un ultimo intento.
+                if (!giveUp) {
+                    pause(Math.min(RETRY_MAX_MILLIS, RETRY_MIN_MILLIS << Math.min(i - 1, 5)), stopped);
                 }
                 if (i == 1 || i % 10 == 0 || giveUp) {
                     log.accept(System.Logger.Level.ERROR, "no se pudo publicar en la DLQ " + what + " (intento " + i + "): "
@@ -104,20 +104,15 @@ final class Dlq {
         }
     }
 
-    /** Espera a trozos; {@code false} si mientras tanto se pidio parar. */
-    private static boolean pause(long millis, BooleanSupplier stopped) {
+    /** Espera a trozos, hasta que se pida parar. Una interrupcion no es pedirlo: es del usuario y no puede costar el evento (A-294). */
+    private static void pause(long millis, BooleanSupplier stopped) {
         long end = System.nanoTime() + millis * 1_000_000;
-        while (System.nanoTime() < end) {
-            if (stopped.getAsBoolean()) {
-                return false;
-            }
+        while (System.nanoTime() < end && !stopped.getAsBoolean()) {
             try {
                 Thread.sleep(25);
             } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
+                // la excepcion ya la limpio
             }
         }
-        return true;
     }
 }

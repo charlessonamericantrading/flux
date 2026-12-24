@@ -1028,9 +1028,8 @@ public final class FluxState {
                     decode(msg.getData(), contract, msgTenant, key, revision, msg.getSubject(), decoded);
                     handler.handle(EventContext.fromEvent(decoded.event), decoded.entry,
                             new Delivery(attempt, maxAttempts, msg.getSubject(), contract));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw e;
+                } finally {
+                    Thread.interrupted(); // no es una orden de parar: ver FluxBus.invoke (A-294)
                 }
             } catch (Throwable e) {
                 fail(msg, e, attempt, maxAttempts, msgTenant, key, revision, start, decoded, o);

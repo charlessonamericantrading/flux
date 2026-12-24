@@ -109,10 +109,12 @@ final class PullLoop {
     }
 
     private void extend() {
-        List<Message> held = new ArrayList<>(queue);
-        Message current = active;
-        if (current != null) {
-            held.add(current);
+        List<Message> held;
+        synchronized (lock) { // un mensaje pasa de la cola a `active` bajo el cerrojo: sin el, no se veria en ninguno
+            held = new ArrayList<>(queue);
+            if (active != null) {
+                held.add(active);
+            }
         }
         for (Message m : held) {
             if (!m.isStatusMessage()) {
@@ -126,8 +128,8 @@ final class PullLoop {
     }
 
     private void run() {
-        try {
-            while (!stopped) {
+        while (!stopped) {
+            try {
                 if (nc.getStatus() == Connection.Status.CLOSED) {
                     log.accept(System.Logger.Level.ERROR, "la conexion se cerro sin pedirlo: " + what + " deja de consumir.");
                     return;
@@ -140,11 +142,12 @@ final class PullLoop {
                 if (cause != null && !stopped) {
                     reopen(cause);
                 }
+            } catch (InterruptedException e) {
+                // El SDK no interrumpe este hilo: es un plazo del usuario que llega tarde. Se para con `stopped` (A-294).
+            } catch (RuntimeException e) {
+                log.accept(System.Logger.Level.ERROR, "fallo inesperado en el consumo con " + what + ": " + e + ". Se sigue.");
+                pause();
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (RuntimeException e) {
-            log.accept(System.Logger.Level.ERROR, "el consumo con " + what + " se detuvo por un fallo inesperado: " + e);
         }
     }
 
@@ -215,6 +218,7 @@ final class PullLoop {
                     + ". Si no llego a confirmarse, sera reentregado.");
         } finally {
             active = null;
+            Thread.interrupted();
         }
         double millis = (System.nanoTime() - start) / 1e6;
         averageMillis = averageMillis < 0 ? millis : averageMillis * 0.7 + millis * 0.3;
@@ -249,6 +253,14 @@ final class PullLoop {
         }
         if (stopped) {
             log.accept(System.Logger.Level.WARNING, what + " se cerro sin haber podido reabrir el consumo de " + durable);
+        }
+    }
+
+    private static void pause() {
+        try {
+            Thread.sleep(500);
+        } catch (InterruptedException e) {
+            // se sigue igual
         }
     }
 
