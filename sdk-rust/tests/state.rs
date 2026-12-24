@@ -3326,7 +3326,8 @@ async fn watch_cuyo_durable_no_vuelve_reintenta_y_close_lo_para() {
     s.delete_consumer(&mundo.durable).await.expect("borrar"); // y nadie lo recrea
     espera(
         || lock(&log).iter().any(|m| m.contains("no se pudo reabrir")),
-        Duration::from_secs(10),
+        // Casi siempre al instante; si el borrado coincide con una petición nueva, lo delata el latido (A-285).
+        Duration::from_secs(20),
         "debe avisar de que no puede reabrir",
     )
     .await;
