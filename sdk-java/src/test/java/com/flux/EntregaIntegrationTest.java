@@ -30,6 +30,14 @@ class EntregaIntegrationTest {
     private static final String STREAM = "EVT_PEDIDOS";
     private static final String DURABLE = "facturacion-api__pedidos_pedido_v1_creado";
 
+    /**
+     * El aviso de un durable borrado: casi siempre al instante. Si el borrado coincide con una peticion nueva, nadie la
+     * contesta y lo delata el latido, en 12 s y con el otro texto (A-285).
+     */
+    private static boolean seInterrumpio(CapturingLogger log) {
+        return !log.containing("se borro con").isEmpty() || !log.containing("se interrumpio el consumo").isEmpty();
+    }
+
     private static void sleep(long millis) {
         try {
             Thread.sleep(millis);
@@ -137,6 +145,34 @@ class EntregaIntegrationTest {
     }
 
     @Test
+    void trasUnCorteOUnBrokerQueCallaSeVuelveARecibir() throws Exception {
+        CapturingLogger log = new CapturingLogger();
+        try (Broker b = Broker.start();
+             Proxy proxy = new Proxy(Integer.parseInt(b.url().substring(b.url().lastIndexOf(':') + 1)));
+             FluxBus dueno = FluxBus.connect(b.options("pedidos-api"));
+             FluxBus fact = FluxBus.connect(b.options("facturacion-api").servers(proxy.url()).logger(log))) {
+            AtomicInteger ejecuciones = new AtomicInteger();
+            fact.subscribe(CREADO, (ctx, e, d) -> ejecuciones.incrementAndGet());
+            dueno.publish(CREADO, Map.of("n", 1));
+            await("el primero", 10_000, () -> ejecuciones.get() == 1);
+
+            // El broker olvida la peticion con la conexion: se pide otra al volver, sin esperar a los latidos.
+            proxy.cut();
+            sleep(500); // lo que tarda en volver
+            dueno.publish(CREADO, Map.of("n", 2));
+            await("tras el corte", 8_000, () -> ejecuciones.get() == 2);
+
+            // La conexion sigue viva y no llega nada: lo unico que lo delata son los latidos.
+            proxy.mute();
+            await("el aviso", 15_000, () -> !log.containing("no llegan los latidos").isEmpty());
+            assertEquals(2, ejecuciones.get());
+            proxy.cut();
+            dueno.publish(CREADO, Map.of("n", 3));
+            await("vuelve", 20_000, () -> ejecuciones.get() == 3);
+        }
+    }
+
+    @Test
     void unDurableBorradoSeReabreYSeAvisa() throws Exception {
         CapturingLogger log = new CapturingLogger();
         try (Broker b = Broker.start();
@@ -148,7 +184,7 @@ class EntregaIntegrationTest {
             await("el primero", 10_000, () -> ejecuciones.get() == 1);
             ConsumerInfo info = b.consumer(STREAM, DURABLE);
             b.jsm.deleteConsumer(STREAM, DURABLE);
-            await("el aviso", 20_000, () -> !log.containing("se borro con la suscripcion").isEmpty());
+            await("el aviso", 20_000, () -> seInterrumpio(log));
             sleep(1_000);
             b.jsm.addOrUpdateConsumer(STREAM, ConsumerConfiguration.builder(info.getConsumerConfiguration()).build());
             dueno.publish(CREADO, Map.of("n", 2));
@@ -187,7 +223,7 @@ class EntregaIntegrationTest {
             fact.subscribe(CREADO, (ctx, e, d) -> ejecuciones.incrementAndGet());
             ConsumerInfo info = b.consumer(STREAM, DURABLE);
             b.jsm.deleteConsumer(STREAM, DURABLE);
-            await("el aviso", 20_000, () -> !log.containing("se borro con la suscripcion").isEmpty());
+            await("el aviso", 20_000, () -> seInterrumpio(log));
             b.jsm.addOrUpdateConsumer(STREAM, ConsumerConfiguration.builder(info.getConsumerConfiguration())
                     .filterSubject("pedidos.pedido.v1.anulado").build());
             dueno.publish("pedidos.pedido.v1.anulado", Map.of("n", 1));
@@ -210,7 +246,7 @@ class EntregaIntegrationTest {
                 String durable = "web-api__state_clientes_cliente_v1__acme";
                 ConsumerInfo info = b.consumer("STATE_CLIENTES", durable);
                 b.jsm.deleteConsumer("STATE_CLIENTES", durable);
-                await("el aviso", 20_000, () -> !log.containing("se borro con el watch").isEmpty());
+                await("el aviso", 20_000, () -> seInterrumpio(log));
                 b.jsm.addOrUpdateConsumer("STATE_CLIENTES", ConsumerConfiguration.builder(info.getConsumerConfiguration())
                         .filterSubject("state.clientes.cliente.v1.globex.*").build());
                 crm.state().put("clientes.cliente.v1", "cli-1", Map.of("clienteId", "cli-1", "aggregateVersion", 1));

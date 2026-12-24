@@ -819,7 +819,7 @@ class StateIntegrationTest {
             long ms = (System.nanoTime() - t0) / 1_000_000;
             assertTrue(ms < 20_000, "sin la reapertura serian ~89 s (heartbeat de la libreria): " + ms + " ms");
             assertEquals(1, sync.get(), "onSynced no se invoca de nuevo tras un resync");
-            assertFalse(log.containing("se borro con el watch").isEmpty(), "se avisa: " + log.lines);
+            assertFalse(log.containing("se borro con el watch").isEmpty() && log.containing("se interrumpio el consumo").isEmpty(), "se avisa: " + log.lines);
         }
     }
 
@@ -830,7 +830,7 @@ class StateIntegrationTest {
         FluxBus informes = FluxBus.connect(env.options("informes-api").logger(log));
         informes.state().watch(CONTRACT, (ctx, entry, d) -> { });
         env.ops().jetStreamManagement().deleteConsumer(STREAM, INFORMES_DURABLE);
-        await("el aviso de reapertura", 15_000, () -> !log.containing("no se pudo reabrir").isEmpty() || !log.containing("se borro con el watch").isEmpty());
+        await("el aviso de reapertura", 20_000, () -> !log.containing("no se pudo reabrir").isEmpty() || !log.containing("se borro con el watch").isEmpty());
         long t0 = System.nanoTime();
         informes.close();
         assertTrue((System.nanoTime() - t0) / 1_000_000 < 15_000, "close() no espera a un durable que no vuelve");
