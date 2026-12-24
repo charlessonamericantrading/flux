@@ -2177,6 +2177,12 @@ contador de métricas del usuario que lanza— **NO DEBE** clasificarse como un 
 reproduciría (A-287). Un SDK **DEBE** confirmar primero, contar después, y dejar ambas cosas fuera de lo que clasifica errores. Si el `ack` no
 salió, el evento se reentrega, y eso lo absorbe la idempotencia.
 
+Tampoco decide el **código del usuario** al que el SDK llama por el camino: métricas, avisos (`onPoison`, `onDlq`, `onFailure`) y reglas del
+clasificador. Si lanza —un exportador con una etiqueta de más, una regla que mira `e.code` en un error que no lo tiene—, un SDK **DEBE** decirlo
+en el log y seguir: el evento se guarda, se confirma o se reintenta igual, una regla que lanza **cede** a la siguiente, y `publish()` no falla por
+una métrica cuando el evento ya está en el stream. Sin eso, un `onPoison` que lanza **pierde** el evento: cada entrega falla antes de guardarlo y
+la última no se repite (A-288).
+
 ## 4. La DLQ no es un cementerio
 
 Una DLQ que nadie mira es una pérdida de datos con pasos extra. El protocolo exige:

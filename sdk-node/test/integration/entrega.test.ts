@@ -24,6 +24,7 @@ import {
   MAX_EVENT_BYTES,
   NotProvisionedError,
   PermanentError,
+  RetryableError,
   type ConnectOptions,
   type FluxBus,
   type MetricsSink,
@@ -485,11 +486,58 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
       const i = await jsm.consumers.info(stream, durable);
       return i.delivered.consumer_seq === 1 && i.num_ack_pending === 0;
     };
-    const avisos = () => l.filter((m) => /fallo inesperado despachando/.test(m)).length;
-    assert.ok(await esperarHasta(() => eventos === 1 && entradas === 1 && avisos() === 2, 10_000), l.join("\n"));
+    assert.ok(await esperarHasta(() => eventos === 1 && entradas === 1, 10_000), l.join("\n"));
+    await dormir(200);
     assert.deepEqual(muertos, []);
     assert.ok(await confirmado("EVT_PEDIDOS", sub.durable), "el evento queda confirmado");
     assert.ok(await confirmado("STATE_CLIENTES", watch.durable), "la entrada queda confirmada");
+  });
+
+  test("métricas y avisos que lanzan no cambian qué pasa con un evento (A-288)", { timeout: 60_000 }, async () => {
+    await prepararEstado(1);
+    const revienta = () => {
+      throw new Error("el exportador se cayó");
+    };
+    const metrics = Object.fromEntries(
+      [...Object.keys(NO_METRICS), "stateWrite", "rpcClientRequest", "rpcServerRequest", "rpcDuration"].map((k) => [k, revienta]),
+    ) as unknown as MetricsSink;
+    const { l, logger } = logs();
+    const avisos: string[] = [];
+    const bus = await abrir("facturacion-api", {
+      metrics,
+      logger,
+      onPoison: () => (avisos.push("poison"), revienta()),
+      // Una función `async` también es un aviso: su rechazo no puede tumbar el proceso.
+      onDlq: async () => (avisos.push("dlq"), revienta()),
+      // Una regla que lanza —lo típico: `e.code.startsWith` con un error sin `code`— cede, como si no conociera el error.
+      classifier: { rules: [revienta], unknownErrorPolicy: "permanent" },
+    });
+    const veces = new Map<string, number>();
+    const sub = await bus.subscribe<{ caso: string }>(SUBJECT, async ({ data }) => {
+      veces.set(data.caso, (veces.get(data.caso) ?? 0) + 1);
+      if (data.caso === "permanente") throw new PermanentError("no existe", { code: "NO_EXISTE" });
+      if (data.caso === "desconocido") throw new TypeError("sin code");
+      if (data.caso === "reintento" && veces.get(data.caso) === 1) throw new RetryableError("ocupado", { retryAfterMs: 500 });
+    });
+    const watch = await bus.state.watch(CONTRATO, async () => {
+      throw new PermanentError("no aplicable", { code: "NO_APLICABLE" });
+    });
+    // `publish` dice la verdad: si el evento está en el stream, no falla.
+    for (const caso of ["bien", "permanente", "desconocido", "reintento"]) await bus.publish(SUBJECT, { caso });
+    await jetstream(nc).publish(SUBJECT, "esto no es un evento");
+
+    const pendientes = async (stream: string, durable: string) => {
+      const i = await jsm.consumers.info(stream, durable);
+      return i.num_pending + i.num_ack_pending;
+    };
+    const resuelto = async () =>
+      (await pendientes("EVT_PEDIDOS", sub.durable)) + (await pendientes("STATE_CLIENTES", watch.durable)) === 0;
+    assert.ok(await esperarHasta(resuelto, 10_000), l.join("\n"));
+    assert.deepEqual(Object.fromEntries(veces), { bien: 1, permanente: 1, desconocido: 1, reintento: 2 });
+    assert.equal((await mensajesDe(jsm, "DLQ_PEDIDOS")).length, 3, "el PERMANENT, el desconocido y el ilegible");
+    assert.equal((await mensajesDe(jsm, "DLQ_CLIENTES")).length, 1);
+    assert.deepEqual(avisos.sort(), ["dlq", "dlq", "dlq", "poison"]);
+    assert.ok(l.some((m) => /el exportador se cayó/.test(m)), "se dice en el log");
   });
 
   test("dos copias con `replica` tienen cada una la foto entera; sin él, se la reparten (A-263)", { timeout: 40_000 }, async () => {
