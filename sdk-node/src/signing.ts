@@ -17,6 +17,7 @@ import type { KeyObject } from "node:crypto";
 
 import { PoisonError } from "./errors.js";
 import { serialize, stripDlqExtensions, type FluxEvent } from "./envelope.js";
+import { mismoData } from "./raw.js";
 
 export type VerificationMode = "off" | "warn" | "require";
 
@@ -76,12 +77,12 @@ function keyOwnsSource(keyId: string, source: string): boolean {
  *
  * No hay una canonicalización aparte para firmar: es el mismo `serialize()` que usa el
  * productor, y funciona porque 01-envelope.md §1.1, §2.2 y §6 fijan una única
- * representación en bytes.
+ * representación en bytes para el sobre, y `data` se escribe como llegó (raw.ts).
  */
 function signablePayload(event: FluxEvent): Uint8Array {
   const sinDlq = stripDlqExtensions(event);
   const { signature: _omitida, ...resto } = sinDlq as FluxEvent & { signature?: string };
-  return serialize(resto as FluxEvent);
+  return serialize(mismoData(event, resto as FluxEvent));
 }
 
 export interface Signer {

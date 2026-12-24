@@ -3,6 +3,7 @@
  * Funciones puras: cada regla se prueba sin broker.
  */
 
+import { conDataOriginal } from "./raw.mjs";
 import { canon } from "./state-model.mjs";
 import { ahoraRfc3339, uuidv7 } from "./rpc-model.mjs";
 
@@ -62,7 +63,7 @@ export function leerAviso(a) {
 }
 
 /**
- * La entrada de la DLQ de un mensaje abandonado: `{ subject, msgID, event }`. Es la que habría escrito el SDK si el proceso no hubiese
+ * La entrada de la DLQ de un mensaje abandonado: `{ subject, msgID, event }`, y `texto` si lleva el `data` original. Es la que habría escrito el SDK si el proceso no hubiese
  * muerto, con el mismo `Nats-Msg-Id`: si llegó a escribirla justo antes, el broker descarta esta por duplicada.
  */
 export function entradaDeRescate(aviso, { subject, data: bytes }) {
@@ -105,13 +106,15 @@ export function entradaDeRescate(aviso, { subject, data: bytes }) {
 
   const { data, ...sobre } = sinExtensiones(original);
   const event = { ...sobre, ...dlq, data };
+  const texto = conDataOriginal(event, dec.decode(bytes));
   const msgID = `dlq-${original.id}-${consumidor}-${seq}`;
   // El broker cuenta también las cabeceras: el `Nats-Msg-Id`, y 128 bytes para lo demás.
-  const cabe = enc.encode(JSON.stringify(event)).byteLength + enc.encode(msgID).byteLength + 128 <= canon().maxMensaje;
+  const cabe = enc.encode(texto).byteLength + enc.encode(msgID).byteLength + 128 <= canon().maxMensaje;
   return {
     subject: `dlq.${subject}`,
     msgID,
     event: cabe ? event : { ...event, data: { omitido: "data", stream, seq, bytes: enc.encode(JSON.stringify(data)).byteLength } },
+    ...(cabe && { texto }),
   };
 }
 

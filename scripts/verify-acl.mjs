@@ -608,6 +608,20 @@ async function seccionGenerador(subjectsBundle) {
   await writeFile(repetida, JSON.stringify({ ...claves, "logistica-api": claves["pedidos-api"] }));
   const r3 = gen(EJEMPLO, "--nkeys", repetida);
   afirmar(r3.codigo === 1 && /comparten la misma clave/.test(r3.errores), "--nkeys: una clave repetida entre servicios (credencial compartida) es un error");
+  const conClaves = async (valor) => {
+    const f = path.join(TMP, "nkeys-rotacion.json");
+    await writeFile(f, JSON.stringify({ ...claves, "pedidos-api": valor }));
+    return gen(EJEMPLO, "--nkeys", f);
+  };
+  const [k1, k2, k3] = [claves["pedidos-api"], nuevaClave().pub, nuevaClave().pub];
+  const rotando = await conClaves([k1, k2]);
+  const bloque = (k) => new RegExp(`\\{\\n        nkey: "${k}"\\n([\\s\\S]*?)\\n      \\},`).exec(rotando.salida)?.[1];
+  afirmar(rotando.codigo === 0 && !!bloque(k1) && bloque(k1) === bloque(k2), "--nkeys: con dos claves (rotación), las dos valen y con los mismos permisos", rotando.errores);
+  afirmar((await conClaves([k1])).salida === conMapa.salida, "--nkeys: una lista de una clave es lo mismo que la clave");
+  afirmar(/tiene 3 claves/.test((await conClaves([k1, k2, k3])).errores), "--nkeys: tres claves son un error (nadie retiró la vieja)");
+  afirmar(/tiene 0 claves/.test((await conClaves([])).errores), "--nkeys: una lista vacía es un error");
+  afirmar(/la misma clave dos veces/.test((await conClaves([k1, k1])).errores), "--nkeys: la misma clave dos veces no es rotar");
+  afirmar(/comparten la misma clave/.test((await conClaves([k1, claves["logistica-api"]])).errores), "--nkeys: la segunda clave tampoco puede ser de otro servicio");
   const extra = path.join(TMP, "nkeys-extra.json");
   await writeFile(extra, JSON.stringify({ ...claves, "no-existe": claves["pedidos-api"] }));
   const r4 = gen(EJEMPLO, "--nkeys", extra, "--check");
@@ -1862,6 +1876,48 @@ async function main() {
 
   await seccionRegresion(json, pares);
   await seccionTenants(json);
+  await seccionRotacion(json);
+}
+
+// ─── Rotación de la clave de un servicio ─────────────────────────────────────
+
+/** Relevar la clave de un servicio sin pararlo (06-security.md §2): las dos valen hasta que se retira la vieja. */
+async function seccionRotacion(json) {
+  seccion("9. Rotación: la clave de un servicio se releva sin cortar a nadie");
+  const pares = Object.fromEntries(json.map((s) => [s.name, nuevaClave()]));
+  const nueva = nuevaClave();
+  const mapa = path.join(TMP, "nkeys-R.json");
+  const conf = async (claves) => {
+    await writeFile(mapa, JSON.stringify({ ...Object.fromEntries(Object.entries(pares).map(([n, k]) => [n, k.pub])), "pedidos-api": claves }));
+    return gen(EJEMPLO, "--nkeys", mapa).salida;
+  };
+  const vieja = pares["pedidos-api"];
+  const R1 = await arrancar("R", await conf(vieja.pub));
+  const recargar = async (claves) => {
+    await writeFile(path.join(R1.dir, "acl.conf"), await conf(claves));
+    const antes = R1.salida.length;
+    R1.child.kill("SIGHUP");
+    for (let i = 0; i < 50 && !/Reloaded server configuration|Failed to reload/.test(R1.salida.slice(antes)); i++) await sleep(100);
+    return /Reloaded server configuration/.test(R1.salida.slice(antes));
+  };
+  const entra = (seed) => conectar(R1.url, { nombre: "pedidos-api", seed, inboxPrefix: "_INBOX.pedidos-api" }).catch(() => null);
+
+  const ncVieja = await entra(vieja.seed);
+  const vecino = await conectar(R1.url, { nombre: "crm-api", seed: pares["crm-api"].seed, inboxPrefix: "_INBOX.crm-api" });
+  afirmar(!!ncVieja && !(await entra(nueva.seed)), "antes de rotar solo entra la clave de ahora");
+
+  afirmar(await recargar([vieja.pub, nueva.pub]), "el broker recarga la config con las dos claves", R1.salida.split("\n").slice(-4).join("\n"));
+  const ncNueva = await entra(nueva.seed);
+  await sleep(300);
+  afirmar(!!ncNueva && !ncVieja.isClosed(), "con las dos, entra la nueva y la conexión de la vieja sigue abierta");
+
+  afirmar(await recargar(nueva.pub), "el broker recarga la config sin la vieja");
+  await sleep(500);
+  afirmar(ncVieja.isClosed() && !(await entra(vieja.seed)), "retirada la vieja, su conexión se corta y ya no entra");
+  afirmar(!ncNueva.isClosed() && !vecino.isClosed(), "la nueva y los demás servicios no notan el relevo");
+  await ncNueva.close();
+  await vecino.close();
+  await parar(R1.child);
 }
 
 // ─── Regresión: la ACL v1 congelada ──────────────────────────────────────────
