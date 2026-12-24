@@ -45,8 +45,8 @@ public enum ConsumeOutcome
     InvalidSchema,
 
     /// <summary>
-    /// Un fallo de firma: <c>MISSING_SIGNATURE</c>, <c>INVALID_SIGNATURE</c> o
-    /// <c>UNKNOWN_SIGNING_KEY</c> — 07-signing.md §7.
+    /// Un fallo de firma: <c>MISSING_SIGNATURE</c>, <c>INVALID_SIGNATURE</c>,
+    /// <c>UNKNOWN_SIGNING_KEY</c> o <c>SIGNING_KEY_MISMATCH</c> — 07-signing.md §7.
     /// </summary>
     /// <remarks>
     /// Se separa del <see cref="Poison"/> común aunque el <c>dlqreason</c> del evento siga
@@ -205,13 +205,14 @@ public static class MetricLabels
         string.Equals(code, SchemaValidationException.CodeValue, StringComparison.Ordinal) ||
         string.Equals(code, SchemaNotFoundException.CodeValue, StringComparison.Ordinal);
 
-    /// <summary>Los tres códigos POISON de la extensión de firma — 07-signing.md §7.</summary>
+    /// <summary>Los cuatro códigos POISON de la extensión de firma — 07-signing.md §7.</summary>
     /// <param name="code">Código estable de la clasificación.</param>
     /// <returns><see langword="true"/> si el fallo es de firma.</returns>
     public static bool IsSignatureCode(string? code) =>
         string.Equals(code, EventSigning.MissingSignature, StringComparison.Ordinal) ||
         string.Equals(code, EventSigning.InvalidSignature, StringComparison.Ordinal) ||
-        string.Equals(code, EventSigning.UnknownSigningKey, StringComparison.Ordinal);
+        string.Equals(code, EventSigning.UnknownSigningKey, StringComparison.Ordinal) ||
+        string.Equals(code, EventSigning.SigningKeyMismatch, StringComparison.Ordinal);
 }
 
 /// <summary>

@@ -2,6 +2,7 @@ package flux
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -258,6 +259,44 @@ func TestFirmaDeOtraClaveNoVerifica(t *testing.T) {
 	v := verificador(t, map[string]string{keyID: legitima.PublicKeyPEM}, VerifyRequire)
 	if code := poisonCode(v.Check(firmado)); code != "INVALID_SIGNATURE" {
 		t.Errorf("code = %q, se esperaba INVALID_SIGNATURE", code)
+	}
+}
+
+func TestLaClaveEsDelServicioDeSource(t *testing.T) {
+	// Los ejemplos de protocol.json: la firma es BUENA en todos — 07-signing.md §5.2.
+	ej := protocolJSON(t)["signing"].(map[string]any)["sourceBinding"].(map[string]any)["examples"].(map[string]any)
+	par := nuevoPar(t)
+	for grupo, esperado := range map[string]string{"accepted": "", "rejected": "SIGNING_KEY_MISMATCH"} {
+		for _, c := range ej[grupo].([]any) {
+			id, source := c.([]any)[0].(string), c.([]any)[1].(string)
+			t.Run(id+" "+source, func(t *testing.T) {
+				e := eventoFirmable(t)
+				e.Source = source
+				firmado, err := firmante(t, par, id).Sign(e)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claves := map[string]string{id: par.PublicKeyPEM}
+				if code := poisonCode(verificador(t, claves, VerifyRequire).Check(firmado)); code != esperado {
+					t.Errorf("require: code = %q, se esperaba %q", code, esperado)
+				}
+				// En warn se acepta, pero el código sale para poder contarlo — §7.1.
+				if code, err := verificador(t, claves, VerifyWarn).CheckCode(firmado); err != nil || code != esperado {
+					t.Errorf("warn: code = %q, err = %v, se esperaba %q sin error", code, err, esperado)
+				}
+			})
+		}
+	}
+}
+
+func TestConnectRechazaLaClaveDeOtroServicio(t *testing.T) {
+	_, err := Connect(context.Background(), ConnectOptions{
+		Servers: "nats://127.0.0.1:1", Service: "pagos-api", Environment: "produccion", Version: "1.0.0",
+		Signing: SigningOptions{PrivateKeyPEM: nuevoPar(t).PrivateKeyPEM, KeyID: "pedidos-api-1"},
+	})
+	var ske *SigningKeyError
+	if !errors.As(err, &ske) || !strings.Contains(err.Error(), "pagos-api-<n>") {
+		t.Fatalf("err = %v, se esperaba un *SigningKeyError que diga el nombre correcto", err)
 	}
 }
 

@@ -126,3 +126,48 @@ func TestTenantVacioNoConstruyeEvento(t *testing.T) {
 		t.Error("BuildEvent aceptó un tenantid vacío")
 	}
 }
+
+func TestDurablePorTenant(t *testing.T) {
+	// Un durable compartido reparte: cada copia perdía los eventos de la otra (A-261).
+	sufijo := protocolJSON(t)["naming"].(map[string]any)["durableConsumer"].(map[string]any)["tenantSuffix"].(map[string]any)
+	got, err := DurableNameForTenant("facturacion-api", subjectTenant, "acme")
+	if err != nil || got != sufijo["example"] {
+		t.Errorf("durable = %q (%v), se esperaba %q", got, err, sufijo["example"])
+	}
+	if got, _ := DurableNameForTenant("a", subjectTenant, "acme-norte"); !strings.HasSuffix(got, "__acme_norte") {
+		t.Errorf("durable = %q: el guion del tenant va como _", got)
+	}
+	sin, _ := DurableNameForTenant("facturacion-api", subjectTenant, "")
+	if base, _ := DurableName("facturacion-api", subjectTenant); sin != base {
+		t.Errorf("sin filtro, durable = %q, se esperaba %q", sin, base)
+	}
+	for _, malo := range []string{"Acme", "a.b", "*", ">", "a b", "acme\n", strings.Repeat("x", 65)} {
+		if _, err := DurableNameForTenant("a", subjectTenant, malo); err == nil || !strings.Contains(err.Error(), "WithDurable") {
+			t.Errorf("tenant %q: err = %v, se esperaba un rechazo que diga la salida", malo, err)
+		}
+	}
+}
+
+func TestLaEtiquetaNoLlevaElTenantYLosPendientesSeSuman(t *testing.T) {
+	sink := NewInMemoryMetrics()
+	l := newTenantLabels(sink)
+	l.set("svc__s__acme", "svc__s")
+	l.set("svc__s__globex", "svc__s")
+	l.ConsumerPending("s", "svc__s__acme", 3)
+	l.ConsumerPending("s", "svc__s__globex", 4)
+	l.EventConsumed("s", "svc__s__acme", ConsumeOK)
+	salida := sink.Render()
+	if !strings.Contains(salida, `flux_consumer_pending{consumer="svc__s",subject="s"} 7`) || strings.Contains(salida, "acme") {
+		t.Errorf("los pendientes de los dos tenants deben sumarse en una serie sin tenant:\n%s", salida)
+	}
+	l.forget("svc__s__globex")
+	l.ConsumerPending("s", "svc__s__acme", 2)
+	if salida = sink.Render(); !strings.Contains(salida, `flux_consumer_pending{consumer="svc__s",subject="s"} 2`) {
+		t.Errorf("una suscripción cerrada no debe seguir sumando:\n%s", salida)
+	}
+	// Un durable explícito conserva su nombre.
+	l.EventConsumed("s", "mio", ConsumeOK)
+	if !strings.Contains(sink.Render(), `consumer="mio"`) {
+		t.Error("el durable explícito es su propia etiqueta")
+	}
+}

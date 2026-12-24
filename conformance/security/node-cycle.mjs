@@ -50,13 +50,14 @@ const logger = {
   error: (m) => informe.logs.push(`ERROR ${m}`),
 };
 
-const conectar = (servicio, semilla) =>
+// El consumidor conecta SIN tenant: el manifiesto no declara `tenants` para él, así que atiende a todos con un solo durable.
+const conectar = (servicio, semilla, tenantId) =>
   sdk.connect({
     servers: url,
     service: servicio,
     environment: "test",
     version: "1.0.0",
-    tenantId: "acme",
+    ...(tenantId && { tenantId }),
     schemaBaseUrl: "https://schemas.internal",
     credentials: { nkeySeed: semilla },
     tls: { caFile: ca },
@@ -68,7 +69,7 @@ let productor;
 let consumidor;
 try {
   consumidor = await conectar(env("FLUX_ACL_CONSUMER"), env("FLUX_ACL_CONSUMER_SEED"));
-  productor = await conectar(env("FLUX_ACL_PRODUCER"), env("FLUX_ACL_PRODUCER_SEED"));
+  productor = await conectar(env("FLUX_ACL_PRODUCER"), env("FLUX_ACL_PRODUCER_SEED"), "acme");
 
   await consumidor.subscribe(subject, async (evento, ctx) => {
     const caso = evento.data.caso ?? "ok";

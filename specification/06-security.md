@@ -148,6 +148,18 @@ token y NATS no admite comodines dentro de un token, así que para crearlo y con
 que conocer el subject exacto. `pedidos.pedido.v1.>` se convierte en un durable por cada
 evento que tenga esquema.
 
+Una entrada de `consumes` puede ser también un objeto, para lo que el subject solo no dice:
+
+```jsonc
+{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme", "globex"], "from": "new" }
+```
+
+- **`tenants`**: el servicio filtra por tenant y tiene **un durable por cada uno** (`…__acme`, `…__globex`: [02-naming.md §4](02-naming.md)). El durable
+  sin sufijo **no** se crea ni se concede: una copia que olvide su tenant falla al arrancar con `NOT_PROVISIONED` en vez de llevarse
+  eventos de otra. En los eventos el tenant no está en el subject, así que esto evita que se **pierdan**, no que un servicio
+  **lea** los de otro tenant: eso es el Modelo B ([09-multitenancy.md §2](09-multitenancy.md)).
+- **`from`**: `"all"` (el default) o `"new"`, desde dónde empieza un durable que se crea ([03-delivery.md §2.4](03-delivery.md)).
+
 El generador rechaza los manifiestos que rompen el modelo, no solo los mal formados:
 
 | Rechaza | Por qué |
@@ -158,6 +170,8 @@ El generador rechaza los manifiestos que rompen el modelo, no solo los mal forma
 | Un comodín que no es el `>` final | No se puede expandir a un durable |
 | Consumir un dominio sin dueño declarado | O falta el productor en el manifiesto, o el subject está mal escrito |
 | Un servicio suscrito a su propio dominio | Suele indicar que ese flujo debería ser una llamada interna, no un evento |
+| Un `environment` que no es kebab-case en minúsculas | Es el nombre de la account en la configuración generada: uno con llaves colaba un usuario sin permisos definidos y `--check` lo daba por válido (A-273) |
+| `tenants` vacío, un `from` desconocido, una clave que no existe, o el mismo subject con dos configuraciones | Una errata no puede degradarse a «todos los tenants» ni a «toda la historia» |
 | Nombre de servicio fuera de `[a-z0-9-]`, o repetido | Alimenta los nombres de durable consumer y el prefijo del inbox — [02-naming.md §4](02-naming.md) |
 | Dos subjects que dan el mismo durable | Los puntos y los guiones del subject pasan a `_`: el segundo `consumers.add` reutilizaría el durable del primero con otro filtro, sin error |
 | Una clave desconocida en un servicio, o ser dueño (o consumir, observar, llamar o atender) un dominio reservado (`dlq`, `state`, `rpc`, `system`) | Una errata no puede ser «un servicio sin permisos», y el «dueño» de `state` recibiría `state.>` — y las reglas de `watches`, en [§3.8](#38-estado-replicado-watches-y-sus-permisos), y las de `calls` y `serves`, en [§3.9](#39-peticiónrespuesta-calls-serves-y-sus-permisos) |
@@ -310,9 +324,11 @@ de **operación**, que no son las de ningún servicio. `flux provision <services
 mismo manifiesto que el generador de ACL y crea, de forma idempotente, lo que esas ACLs
 presuponen: `EVT_<DOM>` y `DLQ_<DOM>` por dominio y un durable por subject consumido; y, para
 los dominios con estado, `STATE_<DOM>`, la DLQ de estado y los durables de cada `watches`
-([§3.8](#38-estado-replicado-watches-y-sus-permisos)). Si algo
-existe con otra configuración, informa de la diferencia y **no lo sobrescribe**; no borra
-nunca.
+([§3.8](#38-estado-replicado-watches-y-sus-permisos)); y `SYS_ADVISORIES`
+([02-naming.md §3.4](02-naming.md)). Si algo existe con otra configuración, informa de la
+diferencia y **no lo sobrescribe**; no borra nunca. Dos cambios sí hace en lo que ya existe,
+porque no pierden un mensaje y sin ellos algo se rompe: ampliar `DLQ_<DOM>` con la DLQ de estado
+(A-44) y activar `allow_msg_ttl` (A-260).
 
 Un SDK que intente crear un stream o un consumidor y reciba una denegación **DEBE** fallar
 con un error accionable, **`NOT_PROVISIONED`**, que nombre el recurso que falta y diga que
@@ -415,6 +431,8 @@ suscripción, inbox privado, `CONSUMER.CREATE` solo con `--dev`, y las denegacio
   `tienda-web__state_clientes_cliente_v1__acme` frente a `informes-api__state_clientes_cliente_v1`. Un durable
   compartido reparte los mensajes entre quienes lo usan (A-47): sin el tenant, dos instancias de un servicio
   —una por tenant— se quitarían la mitad de la foto.
+- **`replicas: n`** (de 1 a 1000) da **un durable por copia**, `…__R0` a `…__R<n-1>`, además de por tenant, para el servicio cuyas copias
+  guardan cada una su propia réplica ([10-state.md §5.2](10-state.md)). Sin `replicas` hay un solo durable, que las copias se reparten.
 
 | El generador rechaza | Por qué |
 |---|---|
@@ -650,6 +668,20 @@ cada handler se acuerde.
   stream con `max_age: 30d` es PII almacenada 30 días, sujeta a las mismas obligaciones
   de GDPR que cualquier tabla — incluido el derecho de supresión, que un log
   append-only no puede satisfacer.
+
+**La retención la aplica el broker, por mensaje.** Un stream tiene un solo `max_age` y dentro conviven eventos de las cuatro clases, así que la
+tabla no se cumple sola: hasta la v1.1 **nada la aplicaba** y un evento `confidential` se guardaba 30 días, y 90 en la DLQ. Un SDK **DEBE** publicar todo
+evento `confidential` con la cabecera `Nats-TTL: 604800` y todo `restricted` con `Nats-TTL: 86400` (segundos), **también al copiarlo a la DLQ**. El
+broker lo borra al cumplirse el plazo (A-260). Dos consecuencias:
+
+- El stream necesita `allow_msg_ttl: true` ([02-naming.md §3.3](02-naming.md)). Si no lo tiene, el broker rechaza la publicación y el SDK **DEBE** lanzar
+  `NOT_PROVISIONED` diciendo que falta `flux provision`. **No** publica sin la cabecera: sería guardar 30 días lo que se prometió guardar 7.
+- Un consumidor parado más de 7 días no verá los eventos `confidential` anteriores. Si eso no es aceptable, el dato no es un evento: es
+  estado ([10-state.md §7](10-state.md)), que no caduca y se puede borrar.
+
+El **estado** no lleva `Nats-TTL`: guarda el valor actual hasta que el dueño lo cambia o lo borra. Tampoco su entrada en la DLQ, que no
+contiene el dato ([10-state.md §6](10-state.md)). Un mensaje **POISON** se guarda con el cuerpo entero, así que lleva la clasificación que declare su
+propio cuerpo si se puede leer, y `confidential` si no: no se sabe qué hay dentro.
 
 ### 5.1 Derecho de supresión
 

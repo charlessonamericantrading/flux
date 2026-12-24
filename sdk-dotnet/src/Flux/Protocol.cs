@@ -351,6 +351,45 @@ public static class Protocol
         return service + "__" + subject.Replace('.', '_').Replace('-', '_');
     }
 
+    private const int TenantMaxLength = 64;
+
+    private static readonly Regex TenantInName =
+        new(@"\A[a-z0-9]+(-[a-z0-9]+)*\z", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// El durable de una suscripción filtrada por tenant:
+    /// <c>facturacion-api__pedidos_pedido_v1_creado__acme</c>. Con <see langword="null"/>, el de
+    /// <see cref="DurableName(string, string)"/>.
+    /// </summary>
+    /// <remarks>
+    /// Un durable compartido REPARTE los mensajes: dos copias del servicio, una por tenant, confirmaban
+    /// y descartaban cada una los de la otra — 24 de 100 perdidos sin error (A-261).
+    /// </remarks>
+    /// <param name="service">Nombre del servicio.</param>
+    /// <param name="subject">Subject suscrito.</param>
+    /// <param name="tenantId">El tenant del filtro, o <see langword="null"/>.</param>
+    /// <returns>El nombre del durable.</returns>
+    /// <exception cref="ArgumentException">El tenant no puede ir en un nombre de NATS.</exception>
+    public static string DurableName(string service, string subject, string? tenantId)
+    {
+        var basico = DurableName(service, subject);
+        if (tenantId is null)
+        {
+            return basico;
+        }
+
+        if (tenantId.Length > TenantMaxLength || !TenantInName.IsMatch(tenantId))
+        {
+            throw new ArgumentException(
+                $"el tenant \"{tenantId}\" no puede ir en el nombre de un consumidor: minúsculas, dígitos y " +
+                $"guiones, {TenantMaxLength} caracteres como máximo (02-naming.md §4). Si no puedes cambiarlo, " +
+                "usa SubscribeOptions.Durable con un nombre distinto por tenant",
+                nameof(tenantId));
+        }
+
+        return basico + "__" + tenantId.Replace('-', '_');
+    }
+
     /// <summary>Valida el nombre de servicio contra <see cref="ServicePattern"/>.</summary>
     /// <exception cref="InvalidServiceNameException">El nombre no es kebab-case en minúsculas.</exception>
     public static void ValidateService(string? service)

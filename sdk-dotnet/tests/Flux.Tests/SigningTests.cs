@@ -34,12 +34,12 @@ public class SigningTests
     })!;
 
     /// <summary>El mismo evento de referencia que usa el SDK de Node en su suite de firma.</summary>
-    private static FluxEvent Evento() => Envelope.BuildEvent(new Envelope.BuildEventInput
+    private static FluxEvent Evento(string source = "/produccion/pedidos-api") => Envelope.BuildEvent(new Envelope.BuildEventInput
     {
         Subject = "pedidos.pedido.v1.creado",
         Data = new { pedidoId = "ped-123" },
         Id = FixtureId,
-        Source = "/produccion/pedidos-api",
+        Source = source,
         ProducerVersion = "3.4.1",
         TenantId = "acme",
         DataClassification = DataClassification.Internal,
@@ -47,6 +47,55 @@ public class SigningTests
         CorrelationId = FixtureId,
         Time = DateTimeOffset.FromUnixTimeMilliseconds(1_755_685_539_410L),
     });
+
+    // ─── La clave es del servicio que figura en `source` — 07-signing.md §5.2 ──
+
+    /// <summary>Los ejemplos de protocol.json. La firma es BUENA en todos.</summary>
+    [Theory]
+    [InlineData("accepted", null)]
+    [InlineData("rejected", EventSigning.SigningKeyMismatch)]
+    public void LaClaveEsDelServicioDeSource(string grupo, string? esperado)
+    {
+        using var doc = JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(ValidationTests.RepoRoot(), "protocol.json")));
+        var ejemplos = doc.RootElement.GetProperty("signing").GetProperty("sourceBinding")
+            .GetProperty("examples").GetProperty(grupo);
+        Assert.True(ejemplos.GetArrayLength() >= 3);
+
+        foreach (var c in ejemplos.EnumerateArray())
+        {
+            var (id, source) = (c[0].GetString()!, c[1].GetString()!);
+            var firmado = Ed25519Signing.CreateSigner(
+                new SigningOptions { PrivateKeyPem = Par.PrivateKeyPem, KeyId = id })!.Sign(Evento(source));
+            IEventVerifier Con(VerificationMode modo) => Ed25519Signing.CreateVerifier(new SigningOptions
+            {
+                PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { [id] = Par.PublicKeyPem },
+                Verify = modo,
+            })!;
+
+            var error = Record.Exception(() => Con(VerificationMode.Require).Check(firmado));
+            Assert.Equal(esperado, (error as PoisonException)?.Code);
+            Assert.Equal(esperado is null, error is null);
+
+            // En Warn se acepta, pero el código sale para poder contarlo — §7.1.
+            Assert.Equal(esperado, Con(VerificationMode.Warn).CheckCode(firmado));
+        }
+    }
+
+    [Fact]
+    public async Task ConnectRechazaLaClaveDeOtroServicio()
+    {
+        // Antes de abrir la conexión: no hay ningún broker en ese puerto.
+        var e = await Assert.ThrowsAsync<SigningKeyException>(() => FluxBus.ConnectAsync(new ConnectOptions
+        {
+            Servers = "nats://127.0.0.1:1",
+            Service = "pagos-api",
+            Environment = "produccion",
+            Version = "1.0.0",
+            Signer = Signer,
+        }));
+        Assert.Contains("pagos-api-<n>", e.Message, StringComparison.Ordinal);
+    }
 
     private static string Json(FluxEvent evento) => Encoding.UTF8.GetString(Envelope.Serialize(evento));
 
@@ -366,11 +415,11 @@ public class SigningTests
         var firmante = Ed25519Signing.CreateSigner(new SigningOptions
         {
             PrivateKeyPem = par.PrivateKeyPem,
-            KeyId = "k-1",
+            KeyId = "pedidos-api-9",
         })!;
         var verificador = Ed25519Signing.CreateVerifier(new SigningOptions
         {
-            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["k-1"] = par.PublicKeyPem },
+            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["pedidos-api-9"] = par.PublicKeyPem },
             Verify = VerificationMode.Require,
         })!;
 

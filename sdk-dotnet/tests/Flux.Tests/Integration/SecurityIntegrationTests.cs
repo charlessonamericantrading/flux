@@ -10,6 +10,7 @@
 // NOT_PROVISIONED, PERMISSION_DENIED, CONNECTION_REJECTED, INVALID_CREDENTIALS e INVALID_TLS_OPTIONS—,
 // que es lo que `scripts/check-sdk-codes.mjs` exige de la evidencia.
 
+using System.Text.Json.Nodes;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
@@ -25,7 +26,32 @@ public class SecurityIntegrationTests
     private const string Subject = "pedidos.pedido.v1.creado";
     private const string Stream = "EVT_PEDIDOS";
 
-    private static string Durable(string servicio) => $"{servicio}__pedidos_pedido_v1_creado";
+    // Estos tests conectan con el tenant `acme`, así que su durable lo lleva y el manifiesto lo declara.
+    private static string Durable(string servicio) => $"{servicio}__pedidos_pedido_v1_creado__acme";
+
+    private static readonly Lazy<string> ManifiestoConTenant = new(() =>
+    {
+        var manifiesto = JsonNode.Parse(File.ReadAllText(Path.Combine(Prereq.RepoRoot, "examples", "services.json")))!;
+        foreach (var servicio in manifiesto["services"]!.AsArray())
+        {
+            if (servicio!["consumes"] is JsonArray consume)
+            {
+                servicio["consumes"] = new JsonArray(consume.Select(s => (JsonNode)new JsonObject
+                {
+                    ["subject"] = s!.GetValue<string>(),
+                    ["tenants"] = new JsonArray("acme"),
+                }).ToArray());
+            }
+        }
+
+        var ruta = Path.Combine(Path.GetTempPath(), $"flux-dotnet-manifiesto-{System.Environment.ProcessId}.json");
+        File.WriteAllText(ruta, manifiesto.ToJsonString());
+        return ruta;
+    });
+
+    private static Task<Entorno> CrearAsync(
+        Func<string, Perms, Perms>? variante = null, bool aprovisionar = true, params string[] genExtra) =>
+        Entorno.CrearAsync(variante, aprovisionar, ManifiestoConTenant.Value, genExtra);
 
     private static readonly TimeSpan Rapido = TimeSpan.FromSeconds(3);
 
@@ -82,7 +108,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task A_ExtremoAExtremoConInboxPrivadoYPermisosExactos()
     {
-        await using var env = await Entorno.CrearAsync();
+        await using var env = await CrearAsync();
         var log = new CapturingLogger();
         await using var productor = await ConectaAsync(env, "pedidos-api");
         await using var consumidor = await ConectaAsync(env, "facturacion-api", log);
@@ -119,7 +145,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task A_UnEventoPublicadoEnUnDominioAjenoSeDeniegaRapidoConPermissionDenied()
     {
-        await using var env = await Entorno.CrearAsync();
+        await using var env = await CrearAsync();
         await using var intruso = await ConectaAsync(env, "inventario-api");
 
         // `inventario-api` es dueño de `inventario`, no de `pedidos`: el broker lo deniega, y sin el
@@ -151,7 +177,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task B_LaAclAntiguaFallaDeFormaClaraYRapida()
     {
-        await using var env = await Entorno.CrearAsync(
+        await using var env = await CrearAsync(
             (nombre, p) => nombre == "facturacion-api" ? AclAntigua : p);
         await using var bus = await ConectaAsync(env, "facturacion-api");
 
@@ -168,7 +194,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task B_ConPermisosExactosLaMismaOperacionFunciona()
     {
-        await using var env = await Entorno.CrearAsync();
+        await using var env = await CrearAsync();
         await using var bus = await ConectaAsync(env, "facturacion-api");
         await using var suscripcion = await bus.SubscribeAsync(Subject, new Recibidos().Handler);
         Assert.Equal(Subject, suscripcion.Subject);
@@ -195,7 +221,7 @@ public class SecurityIntegrationTests
     public async Task C_StreamNoAprovisionadoYSinPermisoDeCrearEsNotProvisioned()
     {
         // NADIE aprovisiona nada.
-        await using var env = await Entorno.CrearAsync(aprovisionar: false);
+        await using var env = await CrearAsync(aprovisionar: false);
         await using var consumidor = await ConectaAsync(env, "facturacion-api");
 
         var e = await FallaAsync<NotProvisionedException>(
@@ -213,7 +239,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task C_ConsumidorNoAprovisionadoYSinPermisoDeCrearEsNotProvisioned()
     {
-        await using var env = await Entorno.CrearAsync(aprovisionar: false);
+        await using var env = await CrearAsync(aprovisionar: false);
         var (nc, js) = await env.AbrirOpsAsync();
         await using (nc)
         {
@@ -225,6 +251,8 @@ public class SecurityIntegrationTests
         await using var bus = await ConectaAsync(env, "facturacion-api");
         var e = await FallaAsync<NotProvisionedException>(() => bus.SubscribeAsync(Subject, new Recibidos().Handler));
         AssertNoAprovisionado(e, ResourceKind.Consumer, Durable("facturacion-api"));
+        Assert.Contains("\"acme\"", e.Message, StringComparison.Ordinal);
+        Assert.Contains("consumes[].tenants", e.Message, StringComparison.Ordinal);
         Assert.Equal(Stream, e.Stream);
         Assert.StartsWith("$JS.API.CONSUMER.CREATE." + Stream + "." + Durable("facturacion-api"), e.DeniedSubject, StringComparison.Ordinal);
     }
@@ -234,7 +262,7 @@ public class SecurityIntegrationTests
     {
         // Producción: `flux provision` lo creó y la ACL NO concede CONSUMER.CREATE. El SDK pregunta
         // primero (CONSUMER.INFO) y no intenta crear: ni una violación en el broker.
-        await using var env = await Entorno.CrearAsync();
+        await using var env = await CrearAsync();
         Assert.DoesNotContain(env.Permisos["facturacion-api"].Publish, p => p.StartsWith("$JS.API.CONSUMER.CREATE", StringComparison.Ordinal));
 
         await using var bus = await ConectaAsync(env, "facturacion-api");
@@ -244,10 +272,22 @@ public class SecurityIntegrationTests
     }
 
     [BrokerFact(node: true)]
+    public async Task C_ElDurableDeUnTenantSinDeclararDiceQueTenantEsYDondeSeDeclara()
+    {
+        // El manifiesto del ejemplo no declara tenants: el durable `…__acme` no está en la ACL.
+        await using var env = await Entorno.CrearAsync();
+        await using var bus = await ConectaAsync(env, "facturacion-api");
+
+        var e = await FallaAsync<PermissionDeniedException>(() => bus.SubscribeAsync(Subject, new Recibidos().Handler));
+        Assert.Contains("\"acme\"", e.Message, StringComparison.Ordinal);
+        Assert.Contains("consumes[].tenants", e.Message, StringComparison.Ordinal);
+    }
+
+    [BrokerFact(node: true)]
     public async Task C_SinPermisoDeConsultarElConsumidorEsPermissionDeniedNoNotProvisioned()
     {
         // Sin CONSUMER.INFO no se sabe si el consumidor falta: NO es NOT_PROVISIONED (04-errors.md §5).
-        await using var env = await Entorno.CrearAsync(
+        await using var env = await CrearAsync(
             (nombre, p) => nombre == "facturacion-api"
                 ? p.SinPublicar(s => s.StartsWith("$JS.API.CONSUMER.INFO.EVT_PEDIDOS", StringComparison.Ordinal))
                 : p);
@@ -262,7 +302,7 @@ public class SecurityIntegrationTests
     {
         // `gen-acl.mjs --dev` concede CONSUMER.CREATE del durable propio. Los streams los crea quien
         // opera (el SDK nunca tiene STREAM.CREATE): aquí, `ops`.
-        await using var env = await Entorno.CrearAsync(aprovisionar: false, genExtra: "--dev");
+        await using var env = await CrearAsync(aprovisionar: false, genExtra: "--dev");
         Assert.Contains(env.Permisos["facturacion-api"].Publish, p => p.StartsWith("$JS.API.CONSUMER.CREATE." + Stream, StringComparison.Ordinal));
         var (nc, js) = await env.AbrirOpsAsync();
         await using (nc)
@@ -288,7 +328,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task D_SinPermisoDePullSubscribeFallaConPermissionDenied()
     {
-        await using var env = await Entorno.CrearAsync(
+        await using var env = await CrearAsync(
             (nombre, p) => nombre == "facturacion-api" ? SinPull(p) : p);
         var log = new CapturingLogger();
         await using var bus = await ConectaAsync(env, "facturacion-api", log);
@@ -309,7 +349,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task D_ConElPermisoDePullSubscribeFuncionaYLaSondaNoSeLlevaNingunMensaje()
     {
-        await using var env = await Entorno.CrearAsync();
+        await using var env = await CrearAsync();
         await using var productor = await ConectaAsync(env, "pedidos-api");
         await using var consumidor = await ConectaAsync(env, "facturacion-api");
 
@@ -335,7 +375,7 @@ public class SecurityIntegrationTests
     [BrokerFact(node: true)]
     public async Task E_SinPermisoDeAckElSdkLoDiceAlLoggerYElEventoNoSeConfirma()
     {
-        await using var env = await Entorno.CrearAsync(
+        await using var env = await CrearAsync(
             (nombre, p) => nombre == "facturacion-api"
                 ? p.SinPublicar(s => s.StartsWith("$JS.ACK." + Stream, StringComparison.Ordinal))
                 : p);

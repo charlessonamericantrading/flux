@@ -341,7 +341,7 @@ eventos de los productores ya migrados.
 |---|---|---|
 | `Off` (default) | se acepta | se acepta (no se mira) |
 | `Warn` | se registra y se acepta | se registra y se acepta |
-| `Require` | **POISON** `MISSING_SIGNATURE` | **POISON** `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` |
+| `Require` | **POISON** `MISSING_SIGNATURE` | **POISON** `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` / `SIGNING_KEY_MISMATCH` |
 
 `Warn` existe porque adoptar la firma en un ecosistema en marcha exige un periodo en el que
 unos productores firman y otros no. Pasar directo a `Require` convierte en POISON todo
@@ -349,6 +349,8 @@ evento de un servicio aún no migrado.
 
 Tres cosas que conviene tener claras:
 
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - **`signkeyid` va dentro de lo firmado.** Si quedara fuera, un atacante lo cambiaría por el
   id de una clave suya y la firma seguiría "verificando".
 - **Una clave RETIRADA sigue verificando** mientras se conserve su pública. Retirarla impide
@@ -445,6 +447,11 @@ new ConnectOptions
   para eventos de plataforma y no debe usarse como comodín ni como valor por defecto.
 - El evento de otro tenant se **`Ack`ea y se descarta**. Nakearlo lo reentregaría seis veces
   y acabaría en la DLQ, convirtiendo el aislamiento en una fábrica de ruido.
+
+Con filtro, **cada tenant tiene su propio consumidor** (`…__acme`): compartir uno reparte los
+eventos y cada copia perdería los de la otra. Declara el tenant en el manifiesto
+(`"consumes": [{ "subject": "…", "tenants": ["acme"] }]`) o la ACL no lo concede. Al estrenar
+consumidor se vuelve a recibir la historia del stream.
 
 La política vive en `TenantFilterPolicy`, fuera de `FluxBus` y sin tipos de NATS —igual que
 `ConsumerConfigVerifier`— para poder probarla entera sin broker.

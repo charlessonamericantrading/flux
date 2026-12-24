@@ -170,16 +170,22 @@ export async function creaDlq(jsm, dom, subjects = [`dlq.${dom}.>`, `dlq.state.$
   const nombre = dom.replace(/-/g, "_").toUpperCase();
   return jsm.streams.add({
     name: `DLQ_${nombre}`, subjects, storage: "file", retention: "limits", discard: "old",
-    max_age: nanos(90 * 86_400_000), num_replicas: 1,
+    max_age: nanos(90 * 86_400_000), allow_msg_ttl: true, num_replicas: 1,
   });
 }
 export async function creaEvt(jsm, dom) {
   const nombre = dom.replace(/-/g, "_").toUpperCase();
   return jsm.streams.add({
     name: `EVT_${nombre}`, subjects: [`${dom}.>`], storage: "file", retention: "limits", discard: "old",
-    max_age: nanos(30 * 86_400_000), duplicate_window: nanos(120_000), num_replicas: 1,
+    max_age: nanos(30 * 86_400_000), duplicate_window: nanos(120_000), allow_msg_ttl: true, num_replicas: 1,
   });
 }
+/** `SYS_ADVISORIES`: los avisos de los mensajes abandonados (02-naming.md §3.4). */
+export const creaAvisos = (jsm) =>
+  jsm.streams.add({
+    name: "SYS_ADVISORIES", subjects: ["$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"], storage: "file", retention: "limits", discard: "old",
+    max_age: nanos(90 * 86_400_000), num_replicas: 1,
+  });
 
 /** Un durable de estado con la config canónica; `cambios` la estropea a propósito. */
 export async function creaDurable(jsm, stream, nombre, filtro, cambios = {}) {

@@ -393,6 +393,7 @@ name = "flux"
 version = "1.0.0"
 dependencies = [
  "async-nats",
+ "bytes",
  "chrono",
  "ed25519-dalek",
  "futures",

@@ -60,6 +60,11 @@ export function canon() {
     reTipoValor: new RegExp(s.type.value.pattern),
     reTipoLapida: new RegExp(s.type.tombstone.pattern),
     reSubjectDlq: new RegExp(s.dlq.subject.pattern),
+    reDurableEvento: new RegExp(p.naming.durableConsumer.pattern),
+    maxReplica: s.watch.replica.max,
+    ttl: p.publish.ttlHeader.byClassification,
+    maxMensaje: p.data.maxMessageBytes,
+    avisos: p.naming.stream.advisories.name,
   };
   return _canon;
 }
@@ -150,11 +155,13 @@ export const filtroDe = (contrato, tenant) => `state.${contrato}.${tenant ?? "*"
  * `<servicio>__state_<dom>_<agr>_v<M>` y, si filtra por tenant, `__<tenant>`: los puntos y los
  * guiones del CONTRATO y del tenant pasan a `_`; el nombre del servicio conserva los suyos.
  * Si el tenant no fuese en el nombre, un durable compartido REPARTIRÍA los mensajes entre sus
- * clientes (A-47) y cada uno vería la mitad de la foto.
+ * clientes (A-47) y cada uno vería la mitad de la foto. Con `replica`, `__R<n>`: el de UNA copia del servicio.
  */
-export function durableDe(servicio, contrato, tenant) {
+export function durableDe(servicio, contrato, tenant, replica) {
   const nombre =
-    `${servicio}__state_${contrato.replace(/[.-]/g, "_")}` + (tenant ? `__${tenant.replace(/-/g, "_")}` : "");
+    `${servicio}__state_${contrato.replace(/[.-]/g, "_")}` +
+    (tenant ? `__${tenant.replace(/-/g, "_")}` : "") +
+    (replica === undefined ? "" : `__R${replica}`);
   const k = canon();
   if (!k.reDurable.test(nombre)) {
     throw new ErrorEstado(null, `el durable calculado «${nombre}» no cumple ${k.estado.watch.durable.pattern}`);

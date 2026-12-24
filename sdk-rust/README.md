@@ -242,10 +242,12 @@ flux::ConnectOptions::new(/* … */).with_signing(
 |---|---|---|
 | `Off` (**default**) | Se acepta | Se acepta (no se mira) |
 | `Warn` | Se registra por el `LogFn` y se acepta | Se registra y se acepta |
-| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` |
+| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` / `SIGNING_KEY_MISMATCH` |
 
-Cuatro cosas que un port suele dar por hechas y no lo están:
+Cinco cosas que un port suele dar por hechas y no lo están:
 
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - **`Warn` no es un adorno.** Adoptar la firma en un ecosistema en marcha exige un periodo
   en el que unos productores firman y otros no; pasar directo a `Require` convierte en
   POISON todo evento de un servicio aún no migrado.
@@ -417,13 +419,29 @@ es la que dispara la alerta de "consumidor atascado" de §4.
 flux::ConnectOptions::new(/* … */)
     .with_metrics(metrics.clone())
     .with_pending_poll(std::time::Duration::from_secs(15));  // el default
-    // .with_pending_poll(Duration::ZERO)                    // lo desactiva
+    // Duration::ZERO es lo mismo: el sondeo no se desactiva (08 §2.3)
 ```
 
 Un fallo del sondeo **no afecta al consumo**: es telemetría, corre en su propio task y una
 petición perdida se recupera sola en el siguiente tick. Solo se sondea si hay `metrics`
 configurado —sin destino, la petición no le sirve a nadie— y el task muere con
 `unsubscribe()` o `close()`.
+
+## Entrega: lo que hace el SDK para no perder nada en silencio
+
+- **Lotes de ~1 s de trabajo** (1 al empezar, hasta 100) y `WIP` cada 15 s para todo lo pedido. Un
+  durable borrado se reabre solo, avisando por el `logger`.
+- **`Bus::close()`** espera al handler en curso y a su ack (hasta 25 s) y devuelve con `nak` lo
+  pedido sin empezar.
+- **`publish()`**: sin conexión falla sin encolar nada. Si la conexión cae con el envío en vuelo,
+  **bloquea** y repite el mismo `id` y los mismos bytes hasta saber el resultado (o hasta
+  `close()`); acota con `tokio::time::timeout` solo si puedes vivir sin saberlo. El payload máximo es
+  `MAX_PUBLISH_BYTES` (1 040 384): el resto del MiB es para las extensiones de la DLQ.
+- **Retención**: `confidential` y `restricted` llevan `Nats-TTL` (7 días y 1 día), también en la
+  DLQ. El stream necesita `allow_msg_ttl`; sin él, `NOT_PROVISIONED` (`flux provision`).
+- **Replay**: con la secuencia de la DLQ usa `replay_from_dlq_at(evento, seq)`; repetirlo dentro
+  de la ventana de dedupe devuelve error en vez de un `Ok` falso.
+- **Última entrega**: si la DLQ no contesta, se insiste con `WIP` hasta guardarlo.
 
 ## Aislamiento de tenant
 
@@ -536,8 +554,9 @@ Lo que el SDK hace y no te dice:
   y el durable los aprovisiona `flux provision`; sin ellos, `NOT_PROVISIONED`, y para el stream el
   mensaje nombra **las dos causas** (no existe, o existe sin `allow_direct`: se ven igual).
 - **`on_synced` se invoca una vez por `watch`** (ni por reconexión ni tras un `resync`), con la foto ya
-  procesada; con el contrato vacío, de inmediato. Las entradas se procesan **una a una**, así que
-  cuando llega la que lleva `pending == 0` todas las anteriores han terminado. **`watch` toma un
+  procesada; con el contrato vacío, de inmediato. Si lo pendiente lo termina **otra copia** con el
+  mismo durable, se sondea el consumidor (`num_pending` y `num_ack_pending` a cero). Cada réplica
+  que necesite la foto entera usa `WatchOptions::with_replica(n)` (durable `…__R<n>`). **`watch` toma un
   tenant** (`WatchOptions::with_tenant_id`): un servicio que observa N tenants hace N llamadas y
   recibe N `on_synced`; combinarlas es de la aplicación.
 - **Un `watch` vivo sobrevive a `flux state resync`** (borrar y recrear su durable). `async-nats` 0.50
@@ -781,7 +800,8 @@ confina es `$JS.API`. Nunca a un servicio: `$JS.API.CONSUMER.DURABLE.CREATE.*`,
 | **Consumidor** de `<subject>` (dominio `<dom>`, durable `<d>`) | `$JS.API.STREAM.INFO.EVT_<DOM>` · `$JS.API.STREAM.INFO.DLQ_<DOM>` · `$JS.API.CONSUMER.CREATE.EVT_<DOM>.<d>.<subject>` · `$JS.API.CONSUMER.INFO.EVT_<DOM>.<d>` · `$JS.API.CONSUMER.MSG.NEXT.EVT_<DOM>.<d>` · `$JS.ACK.EVT_<DOM>.<d>.>` · `dlq.<subject>` | `_INBOX.<servicio>.>` |
 
 `<d>` es `flux::durable_name(servicio, subject)`, por ejemplo
-`facturacion-api__pedidos_pedido_v1_creado`. Un servicio suele ser las dos cosas: la unión de
+`facturacion-api__pedidos_pedido_v1_creado`, y **con filtro de tenant lleva además `__<tenant>`**
+(`…_creado__acme`): un durable compartido entre tenants reparte y descarta lo ajeno. Un servicio suele ser las dos cosas: la unión de
 sus filas. El test `a_extremo_a_extremo_con_inbox_privado_y_permisos_exactos` comprueba la
 lista **en los dos sentidos** sobre el tráfico real del SDK: todo subject al que publica está
 concedido, **y cada permiso concedido se usa** —ni falta ni sobra—.
@@ -1267,21 +1287,21 @@ reintentaría 51 minutos lo que nunca se va a arreglar.
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features        # 358 tests
+cargo test --all-features        # todo; lo que necesita broker se salta sin él
 ```
 
-| Suite | Tests (`--all-features`) | Sin features | Requiere broker |
-|---|--:|--:|---|
-| Unitarios (en cada módulo) | 270 | 218 | no |
-| `tests/cross_sdk.rs` | 3 | 3 | no |
-| `tests/integration.rs` | 17 | 13 | **sí** (NATS en `FLUX_NATS_URL`) |
-| `tests/security.rs` | 30 | 30 | **sí** (binario `nats-server`, `NATS_SERVER`) |
-| `tests/state.rs` | 26 | 24 | **sí** (binario `nats-server`, `NATS_SERVER`) |
-| Doctests | 12 | 10 | no |
-| **Total** | **358** | **298** | |
+| Suite | Qué cubre | Requiere broker |
+|---|---|---|
+| Unitarios (en cada módulo) | Nombres, sobre, clasificación, métricas, firma | no |
+| `tests/cross_sdk.rs` | Los vectores compartidos con los demás SDKs | no |
+| `tests/integration.rs` | Publicar, consumir, DLQ, validación | **sí** (NATS en `FLUX_NATS_URL`) |
+| `tests/correcciones.rs` | Entrega sin pérdidas: tenants, WIP, caducidad, caídas, parada | **sí** (binario `nats-server`, `NATS_SERVER`) |
+| `tests/security.rs` | Credenciales, TLS, permisos | **sí** (ídem) |
+| `tests/state.rs` | Estado replicado | **sí** (ídem) |
+| `tests/rpc.rs` | Petición/respuesta | **sí** (ídem) |
+| Doctests | Los ejemplos de la documentación | no |
 
-La diferencia entre las dos columnas son los tests de `signing` y `validation`, que solo
-existen con su feature activa. **Conviene ejecutar las dos formas en CI**: sin ellas se
+Los tests de `signing` y `validation` solo existen con su feature activa. **Conviene ejecutar las dos formas en CI**: sin ellas se
 comprueba que el crate compila y pasa cuando nadie usa la firma ni la validación —que es el
 caso por defecto y el único que le cuesta algo a quien no las usa—, y con ellas que las dos
 funcionan. CI ejecuta las dos —`clippy` y `cargo test`, con y sin `--all-features`—.

@@ -1,18 +1,24 @@
-# AGENTS.md — flux Event Protocol v1
+# AGENTS.md — flux: protocolo de integración v1.1
 
 > Instrucciones canónicas para agentes de IA (Claude Code, Codex, Cursor, Grok,
-> Replit, Copilot, Aider, Zed, Windsurf, Jules…) que escriban código que **publique o
-> consuma eventos** de este ecosistema.
+> Replit, Copilot, Aider, Zed, Windsurf, Jules…) que escriban código que **integre
+> sistemas con flux**: publicar y consumir **eventos**, mantener y leer **estado**, hacer y
+> atender **peticiones**, o hablar con el **gateway** HTTP de borde.
+>
+> flux es un **protocolo de integración**: sustituye las APIs, los webhooks y el polling
+> entre sistemas propios. Tres primitivas —evento, estado, petición/respuesta— y un borde
+> HTTP para lo que no puede mantener una conexión NATS. Ver [¿Qué primitiva uso?](#qué-primitiva-uso--evento-estado-peticiónrespuesta-o-gateway).
 >
 > Este fichero es la fuente de verdad para agentes. `CLAUDE.md`,
-> `.cursor/rules/flux.mdc` y `.github/copilot-instructions.md` son punteros a esto.
+> `.cursor/rules/flux.mdc` y `.github/copilot-instructions.md` son resúmenes de esto
+> (`node scripts/check-agent-docs.mjs` comprueba que no divergen).
 
 ---
 
 ## 0. Carga el contrato antes de escribir código
 
 Si vas a tocar código que publica o consume eventos, **primero descarga la spec
-completa** (un solo fichero, ~100 KB, sin auth):
+completa** (un solo fichero, ~400 KB: unos 100 000 tokens; sin auth). **Si solo necesitas decidir qué primitiva usar o qué regla aplica, esta página basta**; la spec es para el detalle:
 
 ```
 https://raw.githubusercontent.com/charlessonamericantrading/flux/main/llms-full.txt
@@ -27,6 +33,10 @@ https://raw.githubusercontent.com/charlessonamericantrading/flux/main/protocol.j
 
 Índice curado por si prefieres cargar solo una parte:
 [`llms.txt`](llms.txt) · Documentos individuales: [`specification/`](specification/)
+
+**Un ecosistema completo que funciona**, para copiar de él en vez de inventar:
+[`examples/ecosistema/`](examples/ecosistema/) (un CRM, una tienda, facturación y una web en PHP, bajo la configuración segura, con su prueba
+de extremo a extremo). **Migrar de APIs y webhooks**: [`docs/migracion.md`](docs/migracion.md), fila a fila, con el antes (HTTP) y el después (flux).
 
 ---
 
@@ -72,7 +82,7 @@ https://raw.githubusercontent.com/charlessonamericantrading/flux/main/protocol.j
 10. **Los tipos son exactos.** `{"tenantid": 42}` es POISON, no el tenant `"42"`.
     Desactiva la coerción de tu deserializador.
 
-11. **UTF-8 literal, sin escapes `\u`.** `café`, no `café`. Ambos son JSON válido
+11. **UTF-8 literal, sin escapes `\u`.** `café`, no `caf\u00e9`. Ambos son JSON válido
     y **no son los mismos bytes**.
 
 **Estado replicado** (extensión opcional, [10-state.md](specification/10-state.md)):
@@ -100,14 +110,42 @@ https://raw.githubusercontent.com/charlessonamericantrading/flux/main/protocol.j
 19. **Quien llama traduce lo que ve**: `no responders` → `RPC_UNAVAILABLE`, sin respuesta → `RPC_TIMEOUT`, un error →
     `RetryableError` / `PermanentError`. Timeout **5 s** por defecto, **25 s** como máximo.
 
-**¿Qué primitiva uso?**
+**Borde HTTP** (extensión opcional, [12-edge.md](specification/12-edge.md)):
 
-| Necesito… | Uso |
-|---|---|
-| Avisar de que algo pasó; que cada interesado reaccione | **Evento** (`bus.publish`) |
-| Un dato que guarda otro sistema; la carga inicial; una copia local al día | **Estado** (`state.get` / `state.watch`) |
-| Una **orden** que necesita respuesta ya; un **cálculo** con parámetros | **Petición/respuesta** (`bus.request` / `bus.respond`) |
-| Encolar trabajo sin esperar | **Evento** del que pide + un evento de resultado, unidos por `correlationid` |
+20. **HTTP queda en el borde: entre servicios propios, nada va por HTTP.** Un `GET`, un `POST` o un webhook entre dos sistemas del
+    ecosistema es una de las tres primitivas. Lo que **no puede mantener una conexión NATS** (un PHP de hosting compartido, un `cron`,
+    una función *serverless*, el sistema de un tercero) habla con el **gateway** como un servicio más (`"via": "gateway"` en el manifiesto:
+    los **mismos permisos** que cualquier servicio, ninguno especial). Nunca con `$JS.API.>` ni con credenciales compartidas.
+21. **Un webhook de un tercero entra por el gateway, y cada campo que pasa se nombra.** La firma se verifica sobre los **bytes en bruto**; el
+    `id` del evento es **determinista** (`externalKey` + el instante del hecho) para que el mismo aviso reenviado no se duplique; y `data.pick`
+    deja pasar **solo** lo necesario (el cuerpo del tercero trae PII). El que **recibe** una entrega del gateway verifica `Flux-Signature` y
+    deduplica por `Idempotency-Key`.
+
+### ¿Qué primitiva uso? — evento, estado, petición/respuesta o gateway
+
+```text
+¿Quien habla puede mantener una conexión NATS (un servicio propio con SDK)?
+├─ No (hosting compartido, cron, serverless, un tercero) ───────────────→  GATEWAY (HTTP solo en el borde)
+└─ Sí
+   ├─ ¿Un HECHO que pasó, y cada interesado reacciona a su ritmo? ─────→  EVENTO     bus.publish / bus.subscribe
+   ├─ ¿Un DATO que guarda otro sistema (leerlo, tener una copia)? ─────→  ESTADO     bus.state.watch / get / put
+   ├─ ¿Una ORDEN o un CÁLCULO y necesitas la respuesta YA? ────────────→  PETICIÓN   bus.request / bus.respond
+   └─ ¿Trabajo que no tiene que esperarse? ────────────────────────────→  EVENTO del que pide + EVENTO de resultado (mismo correlationid)
+```
+
+| Hoy hago… | Uso | Primitiva |
+|---|---|---|
+| Un webhook: «te aviso de que pasó algo» · polling `GET /cambios?desde=` | Publico un hecho en pasado; cada interesado se suscribe | **Evento** |
+| `GET /clientes/123` · la carga inicial `GET /clientes?page=` | El dueño hace `put`; el que lo necesita hace `watch` (foto + cambios) o `get` | **Estado** |
+| `POST /accion` que necesita respuesta ya · `GET /precio?…` (un cálculo) | `respond` en el dueño del dominio, `request` en quien llama | **Petición/respuesta** |
+| `POST /accion` asíncrona (encolar trabajo) | Un evento de quien pide y otro de resultado, unidos por `correlationid` | **Evento** + evento |
+| El webhook de un tercero · un webhook saliente a quien no puede conectarse · un PHP de hosting compartido | El gateway: HTTP → evento, evento → HTTP firmado, o HTTP ↔ flux | **Gateway** |
+| Un fichero de más de 1 MiB | `{ uri, sha256, bytes }` en el evento (claim-check); el fichero sigue por HTTP(S) al almacén | Evento |
+
+**La regla que evita recrear el problema.** Si lo que pides es *un dato que otro sistema guarda*, es **estado**, no una petición: una operación
+`obtener-cliente` que devuelve lo que guarda el CRM es volver a tener una API con otro transporte. La petición es para órdenes y cálculos.
+**Cuándo NO migrar a flux** (sigue siendo HTTP): una API pública de producto, las llamadas salientes a APIs de terceros, el tiempo real hacia el navegador y las
+consultas ad hoc (el estado es *un valor por clave*, no una base de datos consultable). Ver [`docs/migracion.md`](docs/migracion.md) §5.
 
 ---
 
@@ -127,7 +165,7 @@ await bus.publish("pedidos.pedido.v1.creado", {
 Reglas:
 - Solo el **servicio dueño del agregado** publica en su dominio. El broker lo aplica
   por ACL: publicar en un dominio ajeno es rechazado en el servidor, no en tu código.
-- Payload > **1 MiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
+- Evento > **1 MiB menos 8 KiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
 - Un hecho que llega de un **sistema externo** (un webhook de un tercero) se publica con `{ externalKey, time }`: el `id` es entonces
   **determinista** y el mismo aviso reenviado no se duplica ([01-envelope.md §2.6.1](specification/01-envelope.md)). Lo hace el gateway de borde.
 - `data` **DEBE** ser un objeto JSON en la raíz. Ni array ni escalar.
@@ -221,6 +259,7 @@ Estas no dan error: dan comportamiento incorrecto. Un agente las comete casi sie
 | `subject` de CloudEvents ≠ subject de NATS | El primero es el **id del agregado** (`"ped-123"`), el segundo la **dirección de enrutado**. En la API del SDK se llaman `aggregateId` y `subject`. |
 | Puntos en nombres de stream o durable | NATS **no los admite**. `EVT_PEDIDOS`, no `EVT.PEDIDOS`. `facturacion-api__pedidos_pedido_v1_creado`, no con puntos. |
 | `duplicate_window` deduplica reintentos | **No.** Solo deduplica publicaciones dentro de 2 min. Nunca sustituye a la idempotencia. |
+| Si `publish()` falla, se publica otra vez | **Sí, salvo `PUBLISH_UNKNOWN`.** Cualquier otro error, incluido `NOT_CONNECTED`, significa que no se ha publicado. `PUBLISH_UNKNOWN` es que el acuse no llegó en un minuto: puede estar publicado, y repetir crea un segundo hecho con otro `id`. Quien no pueda permitírselo publica con `externalKey` y `time`, donde el SDK lo tenga ([03-delivery.md §6](specification/03-delivery.md)). |
 | `ack_wait` y `backoff` son independientes | **No: el servidor sobrescribe `ack_wait` con `backoff[0]` sin avisar.** Verificado en NATS 2.14.5: pides `ack_wait: 30s` + `backoff: [1s, …]` y obtienes `ack_wait: 1s`, sin error. Cualquier handler de más de un segundo se ejecuta en concurrencia consigo mismo. **`backoff[0]` DEBE ser el presupuesto de duración del handler** — por eso el backoff canónico empieza en `30s`, no en `1s`. |
 | `max_deliver` y `backoff` descuadrados | `max_deliver: 6` con 5 entradas de backoff = 1 entrega + 5 reintentos. Si `max_deliver` fuese 5, la última entrada nunca se aplica. |
 | El servidor devuelve lo que le pides | No siempre. Tras crear un consumidor, **compara la config devuelta con la solicitada y falla en alto si difieren**. |
@@ -241,6 +280,13 @@ Estas no dan error: dan comportamiento incorrecto. Un agente las comete casi sie
 | Una petición a algo que no escucha nadie espera su timeout | **No**: `no responders` llega en ~1 ms (A-56)… **si la conexión lo pidió** en CONNECT (`headers` y `no_responders`); sin ello, silencio y timeout (A-57). Y con una suscripción `rpc.<dominio>.>` el servicio *sí* tiene interés en lo que no atiende: timeout (A-64). Una suscripción **por operación, exacta**. |
 | Un stream que captura `rpc.>` es inocuo | **Contesta a cada petición con su acuse** `{"stream":…,"seq":n}`, y casi siempre antes que la respuesta real (394 de 400, A-67). El que responde ejecuta igualmente y el stream **guarda cada petición**, datos personales incluidos. Un filtro `>` solo se crea sin acuse y convierte `no responders` en un timeout. `flux doctor` lo comprueba. |
 | Suscribirse al propio inbox (`_INBOX.<servicio>.>`) por la misma conexión que hace las peticiones | **El broker deja de enviar `no responders`** (A-101): `RPC_UNAVAILABLE` pasa a ser un timeout de 5 s en 6 de 6 peticiones. Usa el buzón único de la librería; si necesitas otra suscripción, otra conexión. |
+| Un mensaje pedido pero sin empezar está a salvo en el cliente | **Su `ack_wait` ya corre**: a los 30 s el broker lo reentrega aunque nada haya fallado (83 ejecuciones para 60 eventos, A-264). El SDK pide lotes de ~1 s de trabajo y envía `WIP` por todo lo que tiene. |
+| Si la DLQ falla, el mensaje se reentregará | **En la última entrega, no**: `max_deliver` ya se agotó y el evento desaparece (A-268). El SDK insiste con la DLQ hasta conseguirlo. |
+| Un evento que tumba el proceso acaba en la DLQ | **Nadie lo escribe allí**: solo queda un aviso `MAX_DELIVERIES`. `flux dlq rescue` lo recupera de `SYS_ADVISORIES` (A-270). |
+| Un durable nuevo empieza por lo nuevo | **Empieza por toda la historia del stream** (hasta 30 días). Si el servicio envía correos o cobra, declara `"from": "new"` en `consumes`. |
+| Dos copias de un servicio tienen cada una la réplica completa del estado | **Se reparten las claves** (20 y 20 de 40, A-263). Con la réplica en memoria, cada copia abre `watch(…, { replica: n })`. |
+| Dos copias, una por tenant, comparten durable sin problema | **Cada una confirma y descarta lo de la otra** (24 de 100 perdidos, A-261). El durable con filtro lleva `__<tenant>`; decláralo en `consumes[].tenants`. |
+| `dataclassification: "confidential"` se borra solo a los 7 días | **Solo si el mensaje lleva `Nats-TTL` y el stream `allow_msg_ttl`**. Lo ponen el SDK y `flux provision`; un `nats pub` a mano, no. |
 | `RPC_TIMEOUT` = la operación no ocurrió | **Ambiguo**: un responder lento la ejecuta y su respuesta llega tarde al inbox (A-61); uno que muere con la petición la pierde (A-62); la que sale justo al irse el último, en un cluster, también (A-70). Por eso se deduplica por `id`. |
 | Una petición denegada por la ACL falla rápido | Con `@nats-io/*` sí (~1 ms, A-66); con **`async-nats` (Rust) solo da un timeout** y el `-ERR` por el evento de la conexión (A-72). El SDK escucha el aviso y lanza `PERMISSION_DENIED`. |
 | `allow_responses: true` basta y es estrecho | Admite **una** respuesta por petición y **no caduca** (A-68). Acótalo: `{ max: 1, expires: 30s }`. Sin él, el dueño no puede contestar y quien llama ve un timeout. |
@@ -267,7 +313,10 @@ equipo la semana que viene.
 
 - El bundle (`schemas/bundle.json`) se despliega **con el servicio**; nunca se resuelve
   el `dataschema` por HTTP en la ruta caliente.
-- Tras cambiar un esquema: `node scripts/bundle-schemas.mjs`.
+- **Un contrato nuevo se crea con `flux new`**, no a mano: `flux new event <subject>` · `flux new state <contrato>` · `flux new rpc <operacion>` (el **par**
+  `request`/`reply`). Crea el esquema con su `$id` y lo obligatorio (`aggregateVersion` en un evento y en un estado), rechaza lo que `protocol.json`
+  rechaza —y dice cómo arreglarlo—, **no pisa** un esquema existente, comprueba `check-compat` y regenera el bundle.
+- Tras cambiar un esquema: `node scripts/bundle-schemas.mjs` (con `--schemas <dir>` para el `schemas/` de otro proyecto).
 - Los esquemas declaran **draft 2020-12**. Un validador de draft-07 no da un error de
   versión: da `no schema with key or ref …/2020-12/schema`, que no dice nada.
 - El bundle también resuelve el **`dataschema` exacto** de cada subject; sin él, el SDK
@@ -345,6 +394,8 @@ await bus.respond("clientes.cliente.v1.calcular-descuento", async (peticion, ctx
   el orden de claves, el UTF-8 literal y el formato de `time` están fijados.
 - `signkeyid` **va dentro de lo firmado**. Fuera, un atacante lo cambiaría para que la
   verificación buscara otra clave.
+- `signkeyid` es `<servicio>-<n>` y ese servicio **es el del `source`**. Si no, `SIGNING_KEY_MISMATCH`
+  al verificar, y el SDK no conecta: un servicio no puede firmar en nombre de otro.
 - Una clave **retirada sigue verificando** mientras se conserve su pública. Retirarla
   impide *emitir*, no *verificar* lo ya emitido.
 - Generar claves: `flux keygen <servicio> <n>`.
@@ -361,6 +412,7 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
 
 ### Borde HTTP — [12-edge.md](specification/12-edge.md)
 
+- Un ecosistema completo con el gateway, un PHP de hosting compartido y las negativas de seguridad probadas: [`examples/ecosistema/`](examples/ecosistema/).
 - El **gateway** (`gateway/`) aloja clientes que no pueden mantener una conexión NATS como servicios flux normales (`"via": "gateway"`
   en el manifiesto: **mismos permisos que cualquier servicio**, ninguno especial). HTTP queda en el borde; dentro, nada lo usa.
 - **Recibir** un evento por webhook propio: verifica `Flux-Signature` (`t=<unix>,v1=<hmac-sha256(secreto, t + "." + cuerpo)>`)
@@ -368,6 +420,14 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
   Un `4xx` es PERMANENT (a la DLQ sin reintentos); `429`/`502`/`503`/`504` se reintentan.
 - El **cuerpo de un webhook de un tercero no está libre de PII** por construcción: se clasifica `confidential` y se publican solo los
   campos necesarios. Y el gateway **no registra nunca `data`**.
+
+### Migrar a flux — [`docs/migracion.md`](docs/migracion.md)
+
+- **No cambies todo a la vez.** El productor publica **los dos** (el endpoint o webhook de siempre y el evento o el estado); los consumidores se migran de uno en uno,
+  los que solo leen primero; una operación, al revés (primero quien responde, después quien llama). Lo viejo se apaga **cuando una cuenta de uso dice cero**, no cuando se supone.
+- **Los efectos que no se pueden repetir** (un número de factura, un cobro) se protegen con la **marca de evento procesado en la misma transacción** que el efecto, y lo que se
+  publica tras guardar va por una **bandeja de salida** en esa misma transacción («guardar y publicar» son dos escrituras sin transacción entre ellas).
+- Un servicio que no está en **Node o Rust** no tiene hoy estado, petición/respuesta ni la configuración segura: va por el gateway como cliente de borde.
 
 ### Multi-tenant — [09-multitenancy.md](specification/09-multitenancy.md)
 
@@ -398,6 +458,9 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
 | Una operación `obtener-cliente-por-email` que devuelve lo que otro guarda | Es una consulta a un almacén: **estado**. La petición/respuesta es para órdenes y cálculos. |
 | `rpc.clientes.cliente.v1.creado` (un evento donde va una orden) | La operación va en **infinitivo** (`crear`); el pasado es de un evento. |
 | Suscribirse a `rpc.<dominio>.>` «para atenderlo todo» | Convierte `no responders` en un timeout. Un subject exacto por operación. |
+| Un `fetch`/`curl` a la API interna de otro servicio del ecosistema, o un webhook entre dos de ellos | HTTP es del borde. Es un evento, el estado o una petición; si quien llama no puede conectarse, va por el gateway. |
+| Un endpoint propio para recibir el webhook de un tercero | Es una entrada del gateway (`hooks`): firma, `id` determinista y `data.pick` ya resueltos. |
+| Escribir un esquema a mano copiando otro | `flux new event\|state\|rpc <nombre>`: con el `$id` correcto y lo obligatorio, y el bundle regenerado. |
 
 ## 11. Antes de dar por terminado
 
@@ -412,13 +475,17 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
 - [ ] Ningún atributo del envelope escrito a mano
 - [ ] `data` es el último atributo, también en el evento de DLQ
 - [ ] Las cuatro extensiones obligatorias están presentes y con el tipo correcto
-- [ ] Si tocaste un esquema: `node scripts/bundle-schemas.mjs` y
+- [ ] Un contrato nuevo, creado con `flux new` (no a mano); si tocaste un esquema: `node scripts/bundle-schemas.mjs` y
       `node scripts/check-compat.mjs`
 - [ ] Si tocaste `AGENTS.md` o `specification/`: `node scripts/build-llms.mjs`
 - [ ] Ninguna métrica etiquetada por `tenantid`, `id` ni `correlationid`
 - [ ] Si escribes **estado**: `aggregateVersion` ≥ 1 en `data` y en el esquema (`schemas/state/…`);
       el dato personal con `x-pii` y `confidential`; el consumidor borra su copia al recibir una lápida
 - [ ] Ningún dominio llamado `dlq`, `state`, `rpc` ni `system`; ninguna clave o tenant como etiqueta de métrica
+- [ ] Entre servicios propios, **nada por HTTP**: eventos, estado o peticiones; lo que no puede conectarse va por el **gateway**, con los permisos de su
+      entrada del manifiesto. Un webhook de un tercero: firma verificada, `id` determinista y `data.pick` (sin PII)
+- [ ] Una **orden** (petición que cambia datos) lleva una **clave de negocio** y quien responde deduplica por ella; un efecto que no se puede repetir
+      lleva la marca de procesado en la misma transacción
 - [ ] Si haces o atiendes **peticiones**: la operación en infinitivo con su **par** `request`/`reply` en `schemas/rpc/…`; el
       handler **deduplica por el `id`** de la petición; el timeout ≤ 25 s; los errores traducidos a `RETRYABLE` / `PERMANENT`;
       ninguna métrica etiquetada por tenant, `id` ni quién llama; ningún stream captura `rpc.>` (`flux doctor`)

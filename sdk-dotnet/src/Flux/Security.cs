@@ -200,7 +200,7 @@ public sealed class PermissionDeniedException : ClassifiedException
     /// <inheritdoc />
     public override ErrorClass FluxClass => ErrorClass.Permanent;
 
-    private static string DefaultHint(DeniedOperation operation, string subject) =>
+    internal static string DefaultHint(DeniedOperation operation, string subject) =>
         subject.StartsWith("rpc.", StringComparison.Ordinal)
             ? operation == DeniedOperation.Publish
                 ? "Quien llama necesita permiso de PUBLICACIÓN sobre el subject EXACTO de cada operación concedida (nunca `rpc.>` ni " +
@@ -247,6 +247,7 @@ public sealed class NotProvisionedException : ClassifiedException
     /// <param name="deniedSubject">El subject denegado (el de la creación).</param>
     /// <param name="innerException">La causa, si la hay.</param>
     /// <param name="detail">Sustituye al texto entero del mensaje (lo usa el estado: la señal es que nadie contesta a la lectura directa).</param>
+    /// <param name="hint">Se añade al mensaje: cómo se arregla este caso en concreto.</param>
     public NotProvisionedException(
         ResourceKind kind,
         string name,
@@ -254,7 +255,8 @@ public sealed class NotProvisionedException : ClassifiedException
         string service,
         string deniedSubject,
         Exception? innerException = null,
-        string? detail = null)
+        string? detail = null,
+        string? hint = null)
         : base(
             // `detail` sustituye al texto entero. Lo usa el estado (04-errors.md §6): ahí la señal no es un `CREATE` denegado sino
             // que NADIE contesta a la lectura directa —un stream que no existe y uno sin `allow_direct` se ven igual (A-32)—, y el
@@ -265,7 +267,8 @@ public sealed class NotProvisionedException : ClassifiedException
                 : "el consumidor \"" + name + "\" del stream \"" + stream + "\"") +
             " no existe y \"" + service + "\" no tiene permiso para crearlo (el broker denegó publicar en \"" +
             deniedSubject + "\"). En producción se aprovisiona con `flux provision <services.json>`, " +
-            "usando credenciales de operación, no las del servicio (06-security.md §3.6).",
+            "usando credenciales de operación, no las del servicio (06-security.md §3.6)." +
+            (hint is null ? string.Empty : " " + hint),
             "NOT_PROVISIONED",
             innerException)
     {

@@ -72,8 +72,8 @@ public interface MetricsSink {
         POISON("poison"),
         INVALID_SCHEMA("invalid_schema"),
         /**
-         * Un fallo de firma: {@code MISSING_SIGNATURE}, {@code INVALID_SIGNATURE} o
-         * {@code UNKNOWN_SIGNING_KEY} — 07-signing.md §7.
+         * Un fallo de firma: {@code MISSING_SIGNATURE}, {@code INVALID_SIGNATURE},
+         * {@code UNKNOWN_SIGNING_KEY} o {@code SIGNING_KEY_MISMATCH} — 07-signing.md §7.
          *
          * <p>Se separa del {@link #POISON} comun aunque el {@code dlqreason} del evento siga
          * siendo {@code poison}: son dos incidentes distintos —basura frente a

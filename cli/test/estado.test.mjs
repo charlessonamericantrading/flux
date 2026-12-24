@@ -14,7 +14,7 @@ import { test, describe, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  arrancaBroker, conecta, creaDlq, creaDurable, creaEvt, creaStreamEstado, detectarBroker, drena, escribeEstado,
+  arrancaBroker, conecta, creaAvisos, creaDlq, creaDurable, creaEvt, creaStreamEstado, detectarBroker, drena, escribeEstado,
   flux, fluxVivo, publicaCrudo, publicaDlq, REQUIRE, sembrar, sobreEstado, vaciaBroker,
 } from "./helpers.mjs";
 
@@ -375,7 +375,7 @@ conBroker("flux state resync", (ctx) => {
 
     const sinTenant = await flux(ctx.url, ["state", "resync", "tienda-web", C]);
     assert.equal(sinTenant.code, 1);
-    assert.match(sinTenant.err, /¿Falta \(o sobra\) --tenant\?/);
+    assert.match(sinTenant.err, /¿Falta \(o sobra\) --tenant o --replica\?/);
 
     const otro = await flux(ctx.url, ["state", "resync", "no-existe", C, "--tenant", "acme"]);
     assert.equal(otro.code, 1);
@@ -530,6 +530,7 @@ conBroker("flux doctor audita el estado", (ctx) => {
     await creaStreamEstado(ctx.conn.jsm, "clientes");
     await creaDlq(ctx.conn.jsm, "clientes");
     await creaEvt(ctx.conn.jsm, "clientes");
+    await creaAvisos(ctx.conn.jsm);
     await creaDurable(ctx.conn.jsm, "STATE_CLIENTES", D, F);
   }
   beforeEach(() => vaciaBroker(ctx.conn.jsm));
@@ -639,9 +640,20 @@ conBroker("flux doctor audita el estado", (ctx) => {
     await creaStreamEstado(ctx.conn.jsm, "clientes", { allow_direct: false });
     await creaDlq(ctx.conn.jsm, "clientes");
     await creaEvt(ctx.conn.jsm, "clientes");
+    await creaAvisos(ctx.conn.jsm);
     assert.equal((await flux(ctx.url, ["doctor"])).code, 1);
     await ctx.conn.jsm.streams.update("STATE_CLIENTES", { ...(await ctx.conn.jsm.streams.info("STATE_CLIENTES")).config, allow_direct: true });
     assert.equal((await flux(ctx.url, ["doctor"])).code, 0);
+  });
+
+  test("un stream de eventos o de DLQ sin allow_msg_ttl es un error: rechaza todo `confidential` (A-260)", async () => {
+    await entornoSano();
+    await ctx.conn.jsm.streams.delete("EVT_CLIENTES");
+    await ctx.conn.jsm.streams.add({ name: "EVT_CLIENTES", subjects: ["clientes.>"], max_age: 30 * 86400 * 1e9, duplicate_window: 120e9 });
+    const r = await flux(ctx.url, ["doctor"]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /EVT_CLIENTES\s+allow_msg_ttl desactivado/);
+    assert.match(r.out, /flux provision/);
   });
 
   test("replicas=1 es una nota (-v), no un fallo", async () => {
@@ -656,8 +668,9 @@ conBroker("flux doctor audita el estado", (ctx) => {
   test("sin estado: sigue verde con lo conforme y rojo con el ack_wait de 1s", async () => {
     const jsm = ctx.conn.jsm;
     const S = 1e9;
-    await jsm.streams.add({ name: "EVT_CITEST", subjects: ["citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 30 * 86400 * S, duplicate_window: 120 * S });
-    await jsm.streams.add({ name: "DLQ_CITEST", subjects: ["dlq.citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 90 * 86400 * S });
+    await jsm.streams.add({ name: "EVT_CITEST", subjects: ["citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 30 * 86400 * S, duplicate_window: 120 * S, allow_msg_ttl: true });
+    await jsm.streams.add({ name: "DLQ_CITEST", subjects: ["dlq.citest.>"], storage: "file", retention: "limits", discard: "old", max_age: 90 * 86400 * S, allow_msg_ttl: true });
+    await creaAvisos(jsm);
     await jsm.consumers.add("EVT_CITEST", {
       durable_name: "ok-api__citest_p_v1_creado", filter_subject: "citest.p.v1.creado", ack_policy: "explicit", ack_wait: 30 * S,
       max_deliver: 6, backoff: [30 * S, 60 * S, 300 * S, 900 * S, 1800 * S], max_ack_pending: 256,

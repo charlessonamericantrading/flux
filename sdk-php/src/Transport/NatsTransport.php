@@ -42,6 +42,9 @@ interface NatsTransport
     ): void;
 
     /**
+     * Si el durable ya existe **para otro `filter_subject`**, NO se toca: se devuelve su
+     * configuración. Cambiarle el filtro dejaría muda a la otra suscripción (A-262).
+     *
      * Crea (o lee, si ya existía) el durable consumer y **devuelve la configuración
      * efectiva que reporta el servidor**.
      *

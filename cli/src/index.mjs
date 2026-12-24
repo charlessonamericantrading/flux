@@ -13,11 +13,12 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 
 import { c, die, OK, salir } from "./ui.mjs";
 import { doctor } from "./doctor.mjs";
-import { dlqList, dlqInspect, dlqReplay } from "./dlq.mjs";
+import { dlqList, dlqInspect, dlqReplay, dlqRescue } from "./dlq.mjs";
 import { tail } from "./tail.mjs";
 import { comandoProvision } from "./provision.mjs";
 import { comandoState } from "./state.mjs";
 import { comandoCall, INBOX } from "./call.mjs";
+import { comandoNew } from "./new.mjs";
 
 const SUBJECT_RE =
   /^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]*\.[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -34,6 +35,8 @@ ${c.bold("COMANDOS")}
   ${c.cyan("dlq ls")} <dominio>          Resumen de la DLQ agrupado por causa
   ${c.cyan("dlq inspect")} <dominio>     Detalle de eventos muertos
   ${c.cyan("dlq replay")} <dominio>      Reproduce desde la DLQ (simulación por defecto; no el estado)
+  ${c.cyan("dlq rescue")}                Copia a la DLQ los eventos que se abandonaron porque el PROCESO murió al tratarlos
+                              (de SYS_ADVISORIES; ejecútalo con un cron o con --watch)
   ${c.cyan("state ls")} <contrato>       Claves de un estado replicado: revisión, tamaño, lápidas
   ${c.cyan("state get")} <contrato> <tenant> <clave>
                               Una clave: el sobre tal cual está en el stream
@@ -43,6 +46,10 @@ ${c.bold("COMANDOS")}
   ${c.cyan("call")} <operacion>          Una petición a mano, para depurar: construye el sobre como un SDK
                               y muestra la respuesta o el error con su código estable
   ${c.cyan("validate")} <subject>        Comprueba un subject contra el protocolo
+  ${c.cyan("new")} event|state|rpc <nombre>
+                              Crea el esquema de un contrato nuevo (con su \`$id\` y lo obligatorio) y regenera el bundle:
+                              event clientes.cliente.v1.registrado · state clientes.cliente.v1 ·
+                              rpc clientes.cliente.v1.calcular-descuento (el PAR request/reply). No necesita broker
   ${c.cyan("provision")} <services.json> Crea los streams y durables que exige el manifiesto
                               (idempotente, informa de diferencias, nunca borra)
   ${c.cyan("keygen")} <servicio> <n>     Genera un par Ed25519 para firmar eventos
@@ -55,6 +62,7 @@ ${c.bold("OPCIONES GLOBALES")}
 
 ${c.bold("OPCIONES DE state")}
       --tenant <t>          ls: solo ese tenant · resync: el durable de ese tenant
+      --replica <n>         resync: el durable de esa copia, si cada una guarda su réplica
       --json                ls, get: salida para máquinas
       --show-data           get (y tail, dlq inspect): imprime el data aunque sea confidential
       --limit <n>           ls: solo las n primeras claves
@@ -73,6 +81,16 @@ ${c.bold("OPCIONES DE call")}
       --json                Salida para máquinas (también en doctor)
       --show-data           Imprime el data de una respuesta confidential o restricted
 
+${c.bold("OPCIONES DE new")}
+      --schemas <dir>       El \`schemas/\` donde se crea (por defecto ./schemas; se crea si no existe)
+      --description <texto> La \`description\` del esquema (por defecto, un TODO que rellenar)
+      --no-bundle           No regenera schemas/bundle.json
+      --dry-run             Muestra lo que crearía; no escribe nada
+
+${c.bold("OPCIONES DE dlq rescue")}
+      --watch               No termina: revisa los avisos cada 10 s
+      --dry-run             Dice qué copiaría; no copia ni borra nada
+
 ${c.bold("OPCIONES DE provision")}
       --dry-run             Muestra qué se crearía; no crea nada
       --replicas <n>        Réplicas de los streams (por defecto 1; producción: 3)
@@ -88,9 +106,12 @@ ${c.bold("EJEMPLOS")}
   flux dlq ls pedidos
   flux dlq inspect pedidos --subject pedidos.pedido.v1.creado
   flux dlq replay pedidos --subject pedidos.pedido.v1.creado --confirm
+  flux dlq rescue --watch --creds ops.creds
   flux state ls clientes.cliente.v1 --tenant acme
   flux state get clientes.cliente.v1 acme cli-1
   flux state resync tienda-web clientes.cliente.v1 --tenant acme --confirm
+  flux new event clientes.cliente.v1.registrado
+  flux new rpc clientes.cliente.v1.calcular-descuento --schemas examples/ecosistema/schemas
   flux provision examples/services.json --dry-run --creds ops.creds
   flux provision examples/services.json --replicas 3 --creds ops.creds
 
@@ -117,6 +138,8 @@ function parseArgs(argv) {
     else if (a === "--creds") opts.creds = argv[++i];
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--replicas") opts.replicas = Number(argv[++i]);
+    else if (a === "--replica") opts.replica = /^\d+$/.test(argv[++i] ?? "") ? Number(argv[i]) : NaN;
+    else if (a === "--watch") opts.watch = true;
     else if (a === "--bundle") opts.bundle = argv[++i];
     else if (a === "--since") opts.since = argv[++i];
     else if (a === "--subject") opts.subject = argv[++i];
@@ -133,6 +156,10 @@ function parseArgs(argv) {
     else if (a === "--aggregate-id") opts.aggregateId = argv[++i];
     else if (a === "--classification") opts.classification = argv[++i];
     else if (a === "--no-validate") opts.validate = false;
+    else if (a === "--schemas" || a === "--description") {
+      opts[a.slice(2)] = argv[++i];
+      if (!opts[a.slice(2)] || opts[a.slice(2)].startsWith("--")) die(`${a} necesita un valor`);
+    } else if (a === "--no-bundle") opts.sinBundle = true;
     else if (a.startsWith("-")) die(`opción desconocida: ${a}`);
     else opts._.push(a);
   }
@@ -244,6 +271,11 @@ if (cmd === "validate") {
   process.exit(validate(sub));
 }
 
+// `new` es trabajo sobre ficheros: ni conecta ni necesita broker.
+if (cmd === "new") {
+  process.exit(comandoNew(sub, rest[0], opts));
+}
+
 if (cmd === "provision") {
   if (!sub) die("uso: flux provision <services.json> [--dry-run] [--replicas n] [--bundle fichero]");
   opts.replicas ??= 1;
@@ -341,13 +373,21 @@ try {
     case "dlq": {
       const accion = sub;
       const dominio = rest[0];
-      if (!accion) die("uso: flux dlq <ls|inspect|replay> <dominio>");
+      if (!accion) die("uso: flux dlq <ls|inspect|replay> <dominio>   o   flux dlq rescue [--watch]");
+      if (accion === "rescue") {
+        const codigo = await dlqRescue({ nc, js, jsm }, { watch: opts.watch, dryRun: opts.dryRun });
+        await nc.drain().catch(() => {});
+        await salir(codigo);
+      }
       if (!dominio) die(`uso: flux dlq ${accion} <dominio>   p.ej. flux dlq ${accion} pedidos`);
       const o = { ...opts, limit: opts.limit ?? 500 };
-      if (accion === "ls") await dlqList(js, jsm, dominio, o);
-      else if (accion === "inspect") await dlqInspect(js, jsm, dominio, o);
-      else if (accion === "replay") await dlqReplay(js, jsm, dominio, o);
-      else die(`acción desconocida: ${accion}. Usa ls, inspect o replay`);
+      let codigo;
+      if (accion === "ls") codigo = await dlqList(js, jsm, dominio, o);
+      else if (accion === "inspect") codigo = await dlqInspect(js, jsm, dominio, o);
+      else if (accion === "replay") codigo = await dlqReplay(js, jsm, dominio, o);
+      else die(`acción desconocida: ${accion}. Usa ls, inspect, replay o rescue`);
+      await nc.drain();
+      await salir(codigo);
       break;
     }
 

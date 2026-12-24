@@ -194,6 +194,8 @@ public static class Ed25519Signing
             _keyId = keyId;
         }
 
+        public string? KeyId => _keyId;
+
         public FluxEvent Sign(FluxEvent evento)
         {
             ArgumentNullException.ThrowIfNull(evento);
@@ -230,14 +232,15 @@ public static class Ed25519Signing
 
         public VerificationMode Mode => _mode;
 
-        public void Check(FluxEvent evento)
+        public void Check(FluxEvent evento) => CheckCode(evento);
+
+        public string? CheckCode(FluxEvent evento)
         {
             ArgumentNullException.ThrowIfNull(evento);
 
             if (string.IsNullOrEmpty(evento.Signature))
             {
-                Fail(EventSigning.MissingSignature, $"evento {evento.Id} sin firma");
-                return;
+                return Fail(EventSigning.MissingSignature, $"evento {evento.Id} sin firma");
             }
 
             if (evento.SignKeyId is null || !_keys.TryGetValue(evento.SignKeyId, out var key))
@@ -245,18 +248,29 @@ public static class Ed25519Signing
                 // Una clave DESCONOCIDA no es lo mismo que una RETIRADA: si el id no está en
                 // el mapa, el operador olvidó conservar la pública al rotar, o el evento
                 // viene de fuera del ecosistema.
-                Fail(
+                return Fail(
                     EventSigning.UnknownSigningKey,
                     $"evento {evento.Id} firmado con signkeyid=\"{evento.SignKeyId}\", que no está " +
                     "entre las claves conocidas. ¿Se retiró sin conservar la pública? Una clave " +
                     "retirada DEBE seguir verificando (07-signing.md §6)");
-                return;
             }
 
             if (!Verify(key, EventSigning.SignablePayload(evento), FromBase64Url(evento.Signature)))
             {
-                Fail(EventSigning.InvalidSignature, $"la firma del evento {evento.Id} no verifica");
+                return Fail(EventSigning.InvalidSignature, $"la firma del evento {evento.Id} no verifica");
             }
+
+            // La firma es buena, pero ¿de quién? Sin esto, cualquier servicio con una clave
+            // válida puede firmar eventos en nombre de otro — 07-signing.md §5.2.
+            if (!EventSigning.KeyOwnsSource(evento.SignKeyId, evento.Source))
+            {
+                return Fail(
+                    EventSigning.SigningKeyMismatch,
+                    $"evento {evento.Id} con source=\"{evento.Source}\", firmado con \"{evento.SignKeyId}\", " +
+                    "que es la clave de otro servicio: alguien publica en su nombre");
+            }
+
+            return null;
         }
 
         /// <summary>
@@ -267,7 +281,7 @@ public static class Ed25519Signing
         /// es un evento que el handler deba ver, igual que uno cuyo JSON no parsea. Y es de
         /// los pocos casos que deben despertar a alguien — 04-errors.md §1.3.
         /// </remarks>
-        private void Fail(string code, string message)
+        private string Fail(string code, string message)
         {
             if (_mode == VerificationMode.Require)
             {
@@ -283,6 +297,8 @@ public static class Ed25519Signing
             {
                 Console.Error.WriteLine(aviso);
             }
+
+            return code;
         }
 
         private static bool Verify(Ed25519PublicKeyParameters key, byte[] payload, byte[] signature)

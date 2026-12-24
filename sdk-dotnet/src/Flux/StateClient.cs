@@ -492,7 +492,7 @@ public sealed class StateClient
             return null; // 404 `Message Not Found`
         }
 
-        var (_, entry, _) = Decode(stored.Data, c.Contract, tenant, key, (long)stored.Seq, subject, holder: null);
+        var (_, entry) = Decode(stored.Data, c.Contract, tenant, key, (long)stored.Seq, subject, holder: null);
         return entry.Deleted ? null : entry;
     }
 
@@ -646,11 +646,14 @@ public sealed class StateClient
             ReplayPolicy = ConsumerConfigReplayPolicy.Instant,
         };
 
-        var consumer = await EnsureWatchConsumerAsync(stream, durable, requested, cancellationToken).ConfigureAwait(false);
+        var hint = tenant is null
+            ? null
+            : FluxBus.TenantDurableHint(tenant, $"\"watches\": [{{ \"contract\": \"{c.Contract}\", \"tenants\": [\"{tenant}\"] }}]", "watches[].tenants");
+        var consumer = await EnsureWatchConsumerAsync(stream, durable, requested, cancellationToken, hint).ConfigureAwait(false);
         AssertWatchConfigHonored(durable, requested, consumer.Info.Config);
 
         // El pull denegado NO da error y deja un watch inerte que parece sano: se comprueba antes de devolver (06-security.md §3.7).
-        await _bus.EnsurePullAllowedAsync(stream, durable, cancellationToken).ConfigureAwait(false);
+        await _bus.EnsurePullAllowedAsync(stream, durable, cancellationToken, hint).ConfigureAwait(false);
 
         var watch = new Watch(this, w, requested);
         if (Hook?.AfterOpen is { } despues)
@@ -733,14 +736,15 @@ public sealed class StateClient
         string stream,
         string durable,
         ConsumerConfig requested,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? hint)
     {
         // `watch` NO necesita `STREAM.INFO.STATE_<DOM>` —que lista todas las claves y todos los tenants (A-39)—: `CONSUMER.INFO`
         // distingue «el consumidor no existe» (10014) de «el stream no existe» (10059) (A-48), que es todo lo que hace falta para
         // dar `NOT_PROVISIONED` o `PERMISSION_DENIED`.
         try
         {
-            return await _bus.EnsureConsumerAsync(stream, durable, requested, ct).ConfigureAwait(false);
+            return await _bus.EnsureConsumerAsync(stream, durable, requested, ct, hint).ConfigureAwait(false);
         }
         catch (NatsJSApiException e) when (e.Error.ErrCode == 10059)
         {
@@ -1130,11 +1134,7 @@ public sealed class StateClient
         var wip = KeepAliveAsync(m, wipCts.Token);
         try
         {
-            var (evento, entry, advertenciaFirma) = Decode(m.Data ?? Array.Empty<byte>(), w.Contract, tenant, key, revision, m.Subject, holder);
-            if (advertenciaFirma)
-            {
-                bus.Metrics.EventConsumed(w.SubjectLabel, w.ConsumerLabel, ConsumeOutcome.InvalidSignature);
-            }
+            var (evento, entry) = Decode(m.Data ?? Array.Empty<byte>(), w.Contract, tenant, key, revision, m.Subject, holder);
 
             using (FluxContext.Push(FluxContext.FromEvent(evento)))
             {
@@ -1142,12 +1142,14 @@ public sealed class StateClient
             }
 
             await m.AckAsync(cancellationToken: ct).ConfigureAwait(false);
-            bus.Metrics.EventConsumed(w.SubjectLabel, w.ConsumerLabel, ConsumeOutcome.Ok);
+            bus.Metrics.EventConsumed(
+                w.SubjectLabel, w.ConsumerLabel, holder.SignatureWarning ? ConsumeOutcome.InvalidSignature : ConsumeOutcome.Ok);
             bus.Metrics.HandlerDuration(w.SubjectLabel, w.ConsumerLabel, Stopwatch.GetElapsedTime(inicio).TotalSeconds);
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            await ResolveFailureAsync(m, w, attempt, maxAttempts, key, tenant, revision, holder.Event, e, inicio, ct).ConfigureAwait(false);
+            await ResolveFailureAsync(
+                m, w, attempt, maxAttempts, key, tenant, revision, holder.Event, holder.SignatureWarning, e, inicio, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -1181,6 +1183,7 @@ public sealed class StateClient
         string tenant,
         long revision,
         FluxEvent? parsed,
+        bool avisoFirma,
         Exception error,
         long inicio,
         CancellationToken ct)
@@ -1247,7 +1250,10 @@ public sealed class StateClient
                 $"(clave {key}) tras {attempt} intento(s)");
         }
 
-        bus.Metrics.EventConsumed(w.SubjectLabel, w.ConsumerLabel, MetricLabels.ConsumeOutcomeFor(reason, classification.Code));
+        bus.Metrics.EventConsumed(
+            w.SubjectLabel,
+            w.ConsumerLabel,
+            avisoFirma ? ConsumeOutcome.InvalidSignature : MetricLabels.ConsumeOutcomeFor(reason, classification.Code));
         bus.Metrics.EventDlq(w.SubjectLabel, w.ConsumerLabel, reason, classification.Code);
         bus.Metrics.HandlerDuration(w.SubjectLabel, w.ConsumerLabel, Stopwatch.GetElapsedTime(inicio).TotalSeconds);
         bus.Options.OnDlq?.Invoke(new DlqEventInfo(m.Subject, dlqEvent, classification));
@@ -1257,13 +1263,15 @@ public sealed class StateClient
     private sealed class DecodeHolder
     {
         public FluxEvent? Event { get; set; }
+
+        public bool SignatureWarning { get; set; }
     }
 
     /// <summary>
     /// Lo que comprueba el SDK al consumir, en el orden de 10-state.md §5.4. Lo que falla <b>nunca</b> se aplica y <b>nunca</b>
     /// llega al handler. <c>holder.Event</c> se rellena en cuanto el sobre es un CloudEvent válido, para que la DLQ pueda partir de él.
     /// </summary>
-    private (FluxEvent Event, StateEntry Entry, bool SignatureWarning) Decode(
+    private (FluxEvent Event, StateEntry Entry) Decode(
         byte[] bytes,
         string contract,
         string tenant,
@@ -1309,8 +1317,11 @@ public sealed class StateClient
         // La firma antes que el esquema: un evento manipulado puede validar perfectamente y no ser del productor que dice.
         // En `warn` la propia verificación registra el fallo y sigue; en `require` lanza (PoisonException) y recorre la misma ruta
         // que cualquier otro fallo: clasificación, DLQ de estado, métricas y term.
-        _bus.Options.Verifier?.Check(evento);
-        const bool advertencia = false;
+        var aviso = _bus.Options.Verifier?.CheckCode(evento) is not null;
+        if (holder is not null)
+        {
+            holder.SignatureWarning = aviso;
+        }
 
         // 5. Si hay L3 al consumir: `data` contra su esquema.
         if (_bus.Options.Validation is { OnConsume: true, Validator: { } validador })
@@ -1320,8 +1331,7 @@ public sealed class StateClient
 
         return (
             evento,
-            new StateEntry(key, tenant, deleted, deleted ? null : evento.Data, version, revision),
-            advertencia);
+            new StateEntry(key, tenant, deleted, deleted ? null : evento.Data, version, revision));
     }
 
     // ─── tenant, esquema, errores y métricas ─────────────────────────────────

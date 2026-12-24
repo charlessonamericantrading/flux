@@ -154,7 +154,7 @@ export class NotProvisionedError extends PermanentError {
      * no existe y uno sin `allow_direct` se ven igual (A-32)—, y el mensaje DEBE nombrar las
      * dos causas, no una denegación que no ha habido.
      */
-    opts: { cause?: unknown; detail?: string } = {},
+    opts: { cause?: unknown; detail?: string; hint?: string } = {},
   ) {
     const que =
       resource.kind === "stream"
@@ -165,7 +165,8 @@ export class NotProvisionedError extends PermanentError {
         `${que} no existe y "${service}" no tiene permiso para crearlo ` +
           `(el broker denegó publicar en "${deniedSubject}"). ` +
           `En producción se aprovisiona con \`flux provision <services.json>\`, usando ` +
-          `credenciales de operación, no las del servicio (06-security.md §3).`,
+          `credenciales de operación, no las del servicio (06-security.md §3).` +
+          (opts.hint ? ` ${opts.hint}` : ""),
       { code: "NOT_PROVISIONED", cause: opts.cause },
     );
     this.name = "NotProvisionedError";

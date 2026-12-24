@@ -34,11 +34,15 @@
  * COMPRUEBA antes de crear nada y se niega si no se cumple, en vez de fiarse de la construcción.
  * `flux doctor` lo audita después en lo que ya existe.
  *
- * Única excepción a «nunca sobrescribe»: si `DLQ_<DOM>` existe con SOLO `dlq.<dom>.>` (lo creó
- * un `flux provision` de la 1.0) y el dominio ha ganado estado, se AMPLÍA con `dlq.state.<dom>.>`.
- * Ampliar los subjects de un stream con mensajes no pierde ninguno (A-44) y es lo único que hace
- * falta para que la DLQ de estado exista; cualquier otra diferencia se sigue informando y no se
- * toca.
+ * Además crea `SYS_ADVISORIES` (02-naming.md §3.4): guarda el aviso de cada mensaje que agotó sus entregas sin que nadie lo
+ * confirmara. Es core NATS: sin un stream que lo guarde desaparece, y con él la única señal de un evento abandonado (A-270).
+ *
+ * Únicas excepciones a «nunca sobrescribe», las dos sin perder un mensaje:
+ *   · `DLQ_<DOM>` con SOLO `dlq.<dom>.>` (lo creó un `flux provision` de la 1.0) en un dominio que ha ganado estado se
+ *     AMPLÍA con `dlq.state.<dom>.>` (A-44): es lo único que hace falta para que la DLQ de estado exista.
+ *   · `allow_msg_ttl` se ACTIVA en un `EVT_<DOM>` o `DLQ_<DOM>` que no lo tenga (A-260): sin él el broker rechaza todo evento
+ *     `confidential`, y con él no cambia nada de lo que ya hay.
+ * Cualquier otra diferencia se informa y no se toca.
  */
 
 import { readFile } from "node:fs/promises";
@@ -88,7 +92,7 @@ function duracionState(v) {
 /** Configuración canónica de stream y de consumidor, leída de protocol.json. */
 export async function leerCanonico() {
   const p = JSON.parse(await readFile(join(RAIZ, "protocol.json"), "utf8"));
-  return { stream: p.stream, consumer: p.consumer, state: p.state };
+  return { stream: p.stream, consumer: p.consumer, state: p.state, advisories: p.naming.stream.advisories };
 }
 
 /**
@@ -113,11 +117,12 @@ export function recursosDeseados(servicios, canonico, replicas) {
         discard: DiscardPolicy.Old,
         max_age: nanos(duracionMs(event.maxAge)),
         duplicate_window: nanos(duracionMs(event.duplicateWindow)),
+        allow_msg_ttl: event.allowMsgTtl,
         num_replicas: replicas,
       },
       // Campos que se comparan al ver si ya existe. `duplicate_window` solo importa en el
       // stream de eventos: la DLQ no deduplica publicaciones de productor.
-      comparar: ["subjects", "storage", "retention", "discard", "max_age", "duplicate_window", "num_replicas"],
+      comparar: ["subjects", "storage", "retention", "discard", "max_age", "duplicate_window", "allow_msg_ttl", "num_replicas"],
     },
     {
       name: dlqStreamName(d),
@@ -129,10 +134,11 @@ export function recursosDeseados(servicios, canonico, replicas) {
         retention: RetentionPolicy.Limits,
         discard: DiscardPolicy.Old,
         max_age: nanos(duracionMs(dlq.maxAge)),
+        allow_msg_ttl: dlq.allowMsgTtl,
         num_replicas: replicas,
       },
-      comparar: ["subjects", "storage", "retention", "discard", "max_age", "num_replicas"],
-      // Ampliar sus subjects con los de estado no pierde mensajes (A-44): único cambio que se hace.
+      comparar: ["subjects", "storage", "retention", "discard", "max_age", "allow_msg_ttl", "num_replicas"],
+      // Ampliar sus subjects con los de estado no pierde mensajes (A-44).
       ampliable: conEstado.has(d),
     },
     // STATE_<DOM>: un valor por clave. Lo que, mal puesto, no da error y rompe la semántica son
@@ -162,6 +168,21 @@ export function recursosDeseados(servicios, canonico, replicas) {
       : []),
   ]);
 
+  const av = canonico.advisories;
+  streams.push({
+    name: av.name,
+    config: {
+      name: av.name,
+      subjects: av.subjects,
+      storage: StorageType.File,
+      retention: RetentionPolicy.Limits,
+      discard: DiscardPolicy.Old,
+      max_age: nanos(duracionMs(av.maxAge)),
+      num_replicas: replicas,
+    },
+    comparar: ["subjects", "storage", "retention", "discard", "max_age", "num_replicas"],
+  });
+
   // Petición/respuesta: un stream que capturara una operación contestaría a cada petición con su acuse
   // y guardaría sus datos personales (A-18, A-67). Ningún stream se crea con uno así.
   const capturan = streams.filter((s) => s.config.subjects.some(capturaOperaciones));
@@ -179,6 +200,7 @@ export function recursosDeseados(servicios, canonico, replicas) {
       stream: d.stream,
       name: d.durable,
       kind: d.kind,
+      from: d.from,
       // La config que el SDK pide en subscribe() (sdk-node/src/client.ts). Si difirieran, el
       // `consumers.add` del SDK chocaría con el durable aprovisionado.
       config: {
@@ -190,8 +212,9 @@ export function recursosDeseados(servicios, canonico, replicas) {
         backoff: k.backoffMs.map(nanos),
         max_ack_pending: k.maxAckPending,
         // Un `watch` entrega la FOTO —el último valor de cada clave— y después los cambios
-        // (10-state.md §5.2): `last_per_subject`. El resto, la configuración canónica de siempre.
-        deliver_policy: d.kind === "state" ? DeliverPolicy.LastPerSubject : DeliverPolicy.All,
+        // (10-state.md §5.2): `last_per_subject`. Un evento, desde donde diga el manifiesto (03-delivery.md §2.4).
+        deliver_policy:
+          d.kind === "state" ? DeliverPolicy.LastPerSubject : d.from === "new" ? DeliverPolicy.New : DeliverPolicy.All,
         replay_policy: ReplayPolicy.Instant,
       },
       comparar: [
@@ -234,7 +257,8 @@ export function diferencias(deseado, existente, campos) {
   if (Array.isArray(de.subjects)) de.subjects = [...de.subjects].sort();
   const out = [];
   for (const campo of campos) {
-    if (JSON.stringify(de[campo]) !== JSON.stringify(ex[campo])) {
+    // El servidor omite un booleano a `false`: su ausencia y `false` son lo mismo.
+    if (typeof de[campo] === "boolean" ? de[campo] !== (ex[campo] ?? false) : JSON.stringify(de[campo]) !== JSON.stringify(ex[campo])) {
       out.push({ campo, deseado: de[campo], existente: ex[campo] });
     }
   }
@@ -279,23 +303,18 @@ export async function provision(jsm, deseados, { dryRun }) {
       if (info) {
         streamsExistentes.add(s.name);
         const dif = diferencias(s.config, info.config, s.comparar);
-        if (dif.length && s.ampliable && esAmpliacion(dif, info.config.subjects, s.config.subjects)) {
-          // El dominio ha ganado estado y su DLQ solo captura la de eventos: se amplía, sin perder
-          // un mensaje (A-44). Lo único que esta herramienta cambia en un recurso que ya existe.
-          const nuevos = s.config.subjects.filter((x) => !info.config.subjects.includes(x));
-          if (dryRun) {
-            registrar({ recurso, accion: "se ampliaría", detalle: `+ ${nuevos.join(", ")}` });
-          } else {
-            await jsm.streams.update(s.name, { subjects: s.config.subjects });
-            registrar({ recurso, accion: "ampliado", detalle: `+ ${nuevos.join(", ")}` });
-          }
-        } else {
-          registrar(
-            dif.length
-              ? { recurso, accion: "difiere", dif }
-              : { recurso, accion: "sin cambios" },
-          );
+        const seguras = dif.filter((d) => esCambioSeguro(d, s));
+        const resto = dif.filter((d) => !seguras.includes(d));
+        if (seguras.length) {
+          const cambio = Object.fromEntries(seguras.map((d) => [d.campo, s.config[d.campo]]));
+          const detalle = seguras
+            .map((d) => (d.campo === "subjects" ? `+ ${s.config.subjects.filter((x) => !info.config.subjects.includes(x)).join(", ")}` : `+ ${d.campo}`))
+            .join(" · ");
+          if (!dryRun) await jsm.streams.update(s.name, cambio);
+          registrar({ recurso, accion: dryRun ? "se ampliaría" : "ampliado", detalle });
         }
+        if (resto.length) registrar({ recurso, accion: "difiere", dif: resto });
+        else if (!seguras.length) registrar({ recurso, accion: "sin cambios" });
       } else if (dryRun) {
         registrar({ recurso, accion: "se crearía", detalle: s.config.subjects.join(", ") });
       } else {
@@ -329,12 +348,13 @@ export async function provision(jsm, deseados, { dryRun }) {
             : { recurso, accion: "sin cambios" },
         );
       } else if (dryRun) {
-        registrar({ recurso, accion: "se crearía", detalle: `filtro ${k.config.filter_subject}` });
+        const historia = recibiraHistoria(k) && streamsExistentes.has(k.stream) ? await cuantosHay(jsm, k.stream, k.config.filter_subject) : 0;
+        registrar({ recurso, accion: "se crearía", detalle: `filtro ${k.config.filter_subject}`, historia });
       } else if (!streamsExistentes.has(k.stream)) {
         registrar({ recurso, accion: "error", detalle: `su stream ${k.stream} no existe y no se pudo crear` });
       } else {
-        await jsm.consumers.add(k.stream, k.config);
-        registrar({ recurso, accion: "creado", detalle: `filtro ${k.config.filter_subject}` });
+        const creado = await jsm.consumers.add(k.stream, k.config);
+        registrar({ recurso, accion: "creado", detalle: `filtro ${k.config.filter_subject}`, historia: recibiraHistoria(k) ? creado.num_pending : 0 });
       }
     } catch (e) {
       registrar({ recurso, accion: "error", detalle: explicar(e) });
@@ -345,16 +365,21 @@ export async function provision(jsm, deseados, { dryRun }) {
 }
 
 /**
- * ¿La única diferencia es que a un stream le FALTAN subjects que debería capturar (y no tiene
- * ninguno de más)? Es el caso de `DLQ_<DOM>` de la 1.0 en un dominio que gana estado.
+ * ¿Es una de las dos diferencias que se corrigen solas, sin perder un mensaje?
+ *   · A `DLQ_<DOM>` le FALTAN los subjects de estado, y no tiene ninguno de más: la 1.0, en un dominio que gana estado.
+ *   · A un stream le falta `allow_msg_ttl`.
  */
-export function esAmpliacion(dif, existentes, deseados) {
-  return (
-    dif.length === 1 &&
-    dif[0].campo === "subjects" &&
-    existentes.every((x) => deseados.includes(x)) &&
-    deseados.some((x) => !existentes.includes(x))
-  );
+export function esCambioSeguro({ campo, existente, deseado }, { ampliable } = {}) {
+  if (campo === "allow_msg_ttl") return deseado === true;
+  return Boolean(ampliable) && campo === "subjects" && existente.every((x) => deseado.includes(x));
+}
+
+/** Un durable de evento que empieza por lo más antiguo. Los de estado entregan la foto, y los de DLQ, lo pendiente: es su trabajo. */
+const recibiraHistoria = (k) => k.kind === "events" && k.from !== "new";
+
+async function cuantosHay(jsm, stream, filtro) {
+  const i = await jsm.streams.info(stream, { subjects_filter: filtro });
+  return Object.values(i.state.subjects ?? {}).reduce((a, n) => a + n, 0);
 }
 
 /** Un permiso denegado se explica por sí solo; un timeout, no. */
@@ -384,6 +409,12 @@ function imprimir(r, ancho) {
   const detalle = r.detalle && r.accion !== "error" ? c.gray(`  ${r.detalle}`) : "";
   console.log(`  ${etiqueta} ${r.recurso.padEnd(ancho)}${detalle}`.trimEnd());
   if (r.accion === "error") console.log(`      ${c.red(r.detalle)}`);
+  if (r.historia > 0) {
+    console.log(
+      `      ${WARN} recibirá los ${c.bold(r.historia)} eventos que ya guarda el stream. Si el servicio ACTÚA con ellos (enviar un correo, cobrar),\n` +
+        `        declara "from": "new" en el manifiesto${r.accion === "creado" ? " y borra este durable ANTES de arrancar el servicio" : ""} — 03-delivery.md §2.4`,
+    );
+  }
   for (const d of r.dif ?? []) {
     console.log(
       `      ${d.campo}: existente ${c.bold(legible(d.campo, d.existente))}, ` +

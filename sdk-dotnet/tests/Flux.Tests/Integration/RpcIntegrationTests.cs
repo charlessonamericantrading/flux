@@ -734,16 +734,16 @@ public class RpcIntegrationTests
         await using var env = await Entorno.CrearAsync();
         var (privCli, pubCli) = Ed25519Signing.GenerateKeyPair();
         var (privCrm, pubCrm) = Ed25519Signing.GenerateKeyPair();
-        var firmaCli = Ed25519Signing.CreateSigner(new SigningOptions { PrivateKeyPem = privCli, KeyId = "facturacion-1" })!;
-        var firmaCrm = Ed25519Signing.CreateSigner(new SigningOptions { PrivateKeyPem = privCrm, KeyId = "crm-1" })!;
+        var firmaCli = Ed25519Signing.CreateSigner(new SigningOptions { PrivateKeyPem = privCli, KeyId = "facturacion-api-1" })!;
+        var firmaCrm = Ed25519Signing.CreateSigner(new SigningOptions { PrivateKeyPem = privCrm, KeyId = "crm-api-1" })!;
         var verificaCli = Ed25519Signing.CreateVerifier(new SigningOptions
         {
-            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["crm-1"] = pubCrm },
+            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["crm-api-1"] = pubCrm },
             Verify = VerificationMode.Require,
         })!;
         var verificaCrm = Ed25519Signing.CreateVerifier(new SigningOptions
         {
-            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["facturacion-1"] = pubCli },
+            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["facturacion-api-1"] = pubCli },
             Verify = VerificationMode.Require,
         })!;
 
@@ -782,7 +782,7 @@ public class RpcIntegrationTests
         // En `warn` NO hay ventana (§7.4): un responder que solo avisa atiende la misma petición vieja.
         var verificaWarn = Ed25519Signing.CreateVerifier(new SigningOptions
         {
-            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["facturacion-1"] = pubCli },
+            PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal) { ["facturacion-api-1"] = pubCli },
             Verify = VerificationMode.Warn,
             OnWarn = _ => { },
         })!;

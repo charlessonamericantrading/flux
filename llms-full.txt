@@ -18,21 +18,27 @@
 == AGENTS.md
 ==============================================================================
 
-# AGENTS.md — flux Event Protocol v1
+# AGENTS.md — flux: protocolo de integración v1.1
 
 > Instrucciones canónicas para agentes de IA (Claude Code, Codex, Cursor, Grok,
-> Replit, Copilot, Aider, Zed, Windsurf, Jules…) que escriban código que **publique o
-> consuma eventos** de este ecosistema.
+> Replit, Copilot, Aider, Zed, Windsurf, Jules…) que escriban código que **integre
+> sistemas con flux**: publicar y consumir **eventos**, mantener y leer **estado**, hacer y
+> atender **peticiones**, o hablar con el **gateway** HTTP de borde.
+>
+> flux es un **protocolo de integración**: sustituye las APIs, los webhooks y el polling
+> entre sistemas propios. Tres primitivas —evento, estado, petición/respuesta— y un borde
+> HTTP para lo que no puede mantener una conexión NATS. Ver [¿Qué primitiva uso?](#qué-primitiva-uso--evento-estado-peticiónrespuesta-o-gateway).
 >
 > Este fichero es la fuente de verdad para agentes. `CLAUDE.md`,
-> `.cursor/rules/flux.mdc` y `.github/copilot-instructions.md` son punteros a esto.
+> `.cursor/rules/flux.mdc` y `.github/copilot-instructions.md` son resúmenes de esto
+> (`node scripts/check-agent-docs.mjs` comprueba que no divergen).
 
 ---
 
 ## 0. Carga el contrato antes de escribir código
 
 Si vas a tocar código que publica o consume eventos, **primero descarga la spec
-completa** (un solo fichero, ~100 KB, sin auth):
+completa** (un solo fichero, ~400 KB: unos 100 000 tokens; sin auth). **Si solo necesitas decidir qué primitiva usar o qué regla aplica, esta página basta**; la spec es para el detalle:
 
 ```
 https://raw.githubusercontent.com/charlessonamericantrading/flux/main/llms-full.txt
@@ -47,6 +53,10 @@ https://raw.githubusercontent.com/charlessonamericantrading/flux/main/protocol.j
 
 Índice curado por si prefieres cargar solo una parte:
 [`llms.txt`](llms.txt) · Documentos individuales: [`specification/`](specification/)
+
+**Un ecosistema completo que funciona**, para copiar de él en vez de inventar:
+[`examples/ecosistema/`](examples/ecosistema/) (un CRM, una tienda, facturación y una web en PHP, bajo la configuración segura, con su prueba
+de extremo a extremo). **Migrar de APIs y webhooks**: [`docs/migracion.md`](docs/migracion.md), fila a fila, con el antes (HTTP) y el después (flux).
 
 ---
 
@@ -92,7 +102,7 @@ https://raw.githubusercontent.com/charlessonamericantrading/flux/main/protocol.j
 10. **Los tipos son exactos.** `{"tenantid": 42}` es POISON, no el tenant `"42"`.
     Desactiva la coerción de tu deserializador.
 
-11. **UTF-8 literal, sin escapes `\u`.** `café`, no `café`. Ambos son JSON válido
+11. **UTF-8 literal, sin escapes `\u`.** `café`, no `caf\u00e9`. Ambos son JSON válido
     y **no son los mismos bytes**.
 
 **Estado replicado** (extensión opcional, [10-state.md](specification/10-state.md)):
@@ -120,14 +130,42 @@ https://raw.githubusercontent.com/charlessonamericantrading/flux/main/protocol.j
 19. **Quien llama traduce lo que ve**: `no responders` → `RPC_UNAVAILABLE`, sin respuesta → `RPC_TIMEOUT`, un error →
     `RetryableError` / `PermanentError`. Timeout **5 s** por defecto, **25 s** como máximo.
 
-**¿Qué primitiva uso?**
+**Borde HTTP** (extensión opcional, [12-edge.md](specification/12-edge.md)):
 
-| Necesito… | Uso |
-|---|---|
-| Avisar de que algo pasó; que cada interesado reaccione | **Evento** (`bus.publish`) |
-| Un dato que guarda otro sistema; la carga inicial; una copia local al día | **Estado** (`state.get` / `state.watch`) |
-| Una **orden** que necesita respuesta ya; un **cálculo** con parámetros | **Petición/respuesta** (`bus.request` / `bus.respond`) |
-| Encolar trabajo sin esperar | **Evento** del que pide + un evento de resultado, unidos por `correlationid` |
+20. **HTTP queda en el borde: entre servicios propios, nada va por HTTP.** Un `GET`, un `POST` o un webhook entre dos sistemas del
+    ecosistema es una de las tres primitivas. Lo que **no puede mantener una conexión NATS** (un PHP de hosting compartido, un `cron`,
+    una función *serverless*, el sistema de un tercero) habla con el **gateway** como un servicio más (`"via": "gateway"` en el manifiesto:
+    los **mismos permisos** que cualquier servicio, ninguno especial). Nunca con `$JS.API.>` ni con credenciales compartidas.
+21. **Un webhook de un tercero entra por el gateway, y cada campo que pasa se nombra.** La firma se verifica sobre los **bytes en bruto**; el
+    `id` del evento es **determinista** (`externalKey` + el instante del hecho) para que el mismo aviso reenviado no se duplique; y `data.pick`
+    deja pasar **solo** lo necesario (el cuerpo del tercero trae PII). El que **recibe** una entrega del gateway verifica `Flux-Signature` y
+    deduplica por `Idempotency-Key`.
+
+### ¿Qué primitiva uso? — evento, estado, petición/respuesta o gateway
+
+```text
+¿Quien habla puede mantener una conexión NATS (un servicio propio con SDK)?
+├─ No (hosting compartido, cron, serverless, un tercero) ───────────────→  GATEWAY (HTTP solo en el borde)
+└─ Sí
+   ├─ ¿Un HECHO que pasó, y cada interesado reacciona a su ritmo? ─────→  EVENTO     bus.publish / bus.subscribe
+   ├─ ¿Un DATO que guarda otro sistema (leerlo, tener una copia)? ─────→  ESTADO     bus.state.watch / get / put
+   ├─ ¿Una ORDEN o un CÁLCULO y necesitas la respuesta YA? ────────────→  PETICIÓN   bus.request / bus.respond
+   └─ ¿Trabajo que no tiene que esperarse? ────────────────────────────→  EVENTO del que pide + EVENTO de resultado (mismo correlationid)
+```
+
+| Hoy hago… | Uso | Primitiva |
+|---|---|---|
+| Un webhook: «te aviso de que pasó algo» · polling `GET /cambios?desde=` | Publico un hecho en pasado; cada interesado se suscribe | **Evento** |
+| `GET /clientes/123` · la carga inicial `GET /clientes?page=` | El dueño hace `put`; el que lo necesita hace `watch` (foto + cambios) o `get` | **Estado** |
+| `POST /accion` que necesita respuesta ya · `GET /precio?…` (un cálculo) | `respond` en el dueño del dominio, `request` en quien llama | **Petición/respuesta** |
+| `POST /accion` asíncrona (encolar trabajo) | Un evento de quien pide y otro de resultado, unidos por `correlationid` | **Evento** + evento |
+| El webhook de un tercero · un webhook saliente a quien no puede conectarse · un PHP de hosting compartido | El gateway: HTTP → evento, evento → HTTP firmado, o HTTP ↔ flux | **Gateway** |
+| Un fichero de más de 1 MiB | `{ uri, sha256, bytes }` en el evento (claim-check); el fichero sigue por HTTP(S) al almacén | Evento |
+
+**La regla que evita recrear el problema.** Si lo que pides es *un dato que otro sistema guarda*, es **estado**, no una petición: una operación
+`obtener-cliente` que devuelve lo que guarda el CRM es volver a tener una API con otro transporte. La petición es para órdenes y cálculos.
+**Cuándo NO migrar a flux** (sigue siendo HTTP): una API pública de producto, las llamadas salientes a APIs de terceros, el tiempo real hacia el navegador y las
+consultas ad hoc (el estado es *un valor por clave*, no una base de datos consultable). Ver [`docs/migracion.md`](docs/migracion.md) §5.
 
 ---
 
@@ -147,7 +185,7 @@ await bus.publish("pedidos.pedido.v1.creado", {
 Reglas:
 - Solo el **servicio dueño del agregado** publica en su dominio. El broker lo aplica
   por ACL: publicar en un dominio ajeno es rechazado en el servidor, no en tu código.
-- Payload > **1 MiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
+- Evento > **1 MiB menos 8 KiB** → claim-check: publica `{ uri, sha256, bytes }`, no el contenido.
 - Un hecho que llega de un **sistema externo** (un webhook de un tercero) se publica con `{ externalKey, time }`: el `id` es entonces
   **determinista** y el mismo aviso reenviado no se duplica ([01-envelope.md §2.6.1](specification/01-envelope.md)). Lo hace el gateway de borde.
 - `data` **DEBE** ser un objeto JSON en la raíz. Ni array ni escalar.
@@ -241,6 +279,7 @@ Estas no dan error: dan comportamiento incorrecto. Un agente las comete casi sie
 | `subject` de CloudEvents ≠ subject de NATS | El primero es el **id del agregado** (`"ped-123"`), el segundo la **dirección de enrutado**. En la API del SDK se llaman `aggregateId` y `subject`. |
 | Puntos en nombres de stream o durable | NATS **no los admite**. `EVT_PEDIDOS`, no `EVT.PEDIDOS`. `facturacion-api__pedidos_pedido_v1_creado`, no con puntos. |
 | `duplicate_window` deduplica reintentos | **No.** Solo deduplica publicaciones dentro de 2 min. Nunca sustituye a la idempotencia. |
+| Si `publish()` falla, se publica otra vez | **Sí, salvo `PUBLISH_UNKNOWN`.** Cualquier otro error, incluido `NOT_CONNECTED`, significa que no se ha publicado. `PUBLISH_UNKNOWN` es que el acuse no llegó en un minuto: puede estar publicado, y repetir crea un segundo hecho con otro `id`. Quien no pueda permitírselo publica con `externalKey` y `time`, donde el SDK lo tenga ([03-delivery.md §6](specification/03-delivery.md)). |
 | `ack_wait` y `backoff` son independientes | **No: el servidor sobrescribe `ack_wait` con `backoff[0]` sin avisar.** Verificado en NATS 2.14.5: pides `ack_wait: 30s` + `backoff: [1s, …]` y obtienes `ack_wait: 1s`, sin error. Cualquier handler de más de un segundo se ejecuta en concurrencia consigo mismo. **`backoff[0]` DEBE ser el presupuesto de duración del handler** — por eso el backoff canónico empieza en `30s`, no en `1s`. |
 | `max_deliver` y `backoff` descuadrados | `max_deliver: 6` con 5 entradas de backoff = 1 entrega + 5 reintentos. Si `max_deliver` fuese 5, la última entrada nunca se aplica. |
 | El servidor devuelve lo que le pides | No siempre. Tras crear un consumidor, **compara la config devuelta con la solicitada y falla en alto si difieren**. |
@@ -261,6 +300,13 @@ Estas no dan error: dan comportamiento incorrecto. Un agente las comete casi sie
 | Una petición a algo que no escucha nadie espera su timeout | **No**: `no responders` llega en ~1 ms (A-56)… **si la conexión lo pidió** en CONNECT (`headers` y `no_responders`); sin ello, silencio y timeout (A-57). Y con una suscripción `rpc.<dominio>.>` el servicio *sí* tiene interés en lo que no atiende: timeout (A-64). Una suscripción **por operación, exacta**. |
 | Un stream que captura `rpc.>` es inocuo | **Contesta a cada petición con su acuse** `{"stream":…,"seq":n}`, y casi siempre antes que la respuesta real (394 de 400, A-67). El que responde ejecuta igualmente y el stream **guarda cada petición**, datos personales incluidos. Un filtro `>` solo se crea sin acuse y convierte `no responders` en un timeout. `flux doctor` lo comprueba. |
 | Suscribirse al propio inbox (`_INBOX.<servicio>.>`) por la misma conexión que hace las peticiones | **El broker deja de enviar `no responders`** (A-101): `RPC_UNAVAILABLE` pasa a ser un timeout de 5 s en 6 de 6 peticiones. Usa el buzón único de la librería; si necesitas otra suscripción, otra conexión. |
+| Un mensaje pedido pero sin empezar está a salvo en el cliente | **Su `ack_wait` ya corre**: a los 30 s el broker lo reentrega aunque nada haya fallado (83 ejecuciones para 60 eventos, A-264). El SDK pide lotes de ~1 s de trabajo y envía `WIP` por todo lo que tiene. |
+| Si la DLQ falla, el mensaje se reentregará | **En la última entrega, no**: `max_deliver` ya se agotó y el evento desaparece (A-268). El SDK insiste con la DLQ hasta conseguirlo. |
+| Un evento que tumba el proceso acaba en la DLQ | **Nadie lo escribe allí**: solo queda un aviso `MAX_DELIVERIES`. `flux dlq rescue` lo recupera de `SYS_ADVISORIES` (A-270). |
+| Un durable nuevo empieza por lo nuevo | **Empieza por toda la historia del stream** (hasta 30 días). Si el servicio envía correos o cobra, declara `"from": "new"` en `consumes`. |
+| Dos copias de un servicio tienen cada una la réplica completa del estado | **Se reparten las claves** (20 y 20 de 40, A-263). Con la réplica en memoria, cada copia abre `watch(…, { replica: n })`. |
+| Dos copias, una por tenant, comparten durable sin problema | **Cada una confirma y descarta lo de la otra** (24 de 100 perdidos, A-261). El durable con filtro lleva `__<tenant>`; decláralo en `consumes[].tenants`. |
+| `dataclassification: "confidential"` se borra solo a los 7 días | **Solo si el mensaje lleva `Nats-TTL` y el stream `allow_msg_ttl`**. Lo ponen el SDK y `flux provision`; un `nats pub` a mano, no. |
 | `RPC_TIMEOUT` = la operación no ocurrió | **Ambiguo**: un responder lento la ejecuta y su respuesta llega tarde al inbox (A-61); uno que muere con la petición la pierde (A-62); la que sale justo al irse el último, en un cluster, también (A-70). Por eso se deduplica por `id`. |
 | Una petición denegada por la ACL falla rápido | Con `@nats-io/*` sí (~1 ms, A-66); con **`async-nats` (Rust) solo da un timeout** y el `-ERR` por el evento de la conexión (A-72). El SDK escucha el aviso y lanza `PERMISSION_DENIED`. |
 | `allow_responses: true` basta y es estrecho | Admite **una** respuesta por petición y **no caduca** (A-68). Acótalo: `{ max: 1, expires: 30s }`. Sin él, el dueño no puede contestar y quien llama ve un timeout. |
@@ -287,7 +333,10 @@ equipo la semana que viene.
 
 - El bundle (`schemas/bundle.json`) se despliega **con el servicio**; nunca se resuelve
   el `dataschema` por HTTP en la ruta caliente.
-- Tras cambiar un esquema: `node scripts/bundle-schemas.mjs`.
+- **Un contrato nuevo se crea con `flux new`**, no a mano: `flux new event <subject>` · `flux new state <contrato>` · `flux new rpc <operacion>` (el **par**
+  `request`/`reply`). Crea el esquema con su `$id` y lo obligatorio (`aggregateVersion` en un evento y en un estado), rechaza lo que `protocol.json`
+  rechaza —y dice cómo arreglarlo—, **no pisa** un esquema existente, comprueba `check-compat` y regenera el bundle.
+- Tras cambiar un esquema: `node scripts/bundle-schemas.mjs` (con `--schemas <dir>` para el `schemas/` de otro proyecto).
 - Los esquemas declaran **draft 2020-12**. Un validador de draft-07 no da un error de
   versión: da `no schema with key or ref …/2020-12/schema`, que no dice nada.
 - El bundle también resuelve el **`dataschema` exacto** de cada subject; sin él, el SDK
@@ -365,6 +414,8 @@ await bus.respond("clientes.cliente.v1.calcular-descuento", async (peticion, ctx
   el orden de claves, el UTF-8 literal y el formato de `time` están fijados.
 - `signkeyid` **va dentro de lo firmado**. Fuera, un atacante lo cambiaría para que la
   verificación buscara otra clave.
+- `signkeyid` es `<servicio>-<n>` y ese servicio **es el del `source`**. Si no, `SIGNING_KEY_MISMATCH`
+  al verificar, y el SDK no conecta: un servicio no puede firmar en nombre de otro.
 - Una clave **retirada sigue verificando** mientras se conserve su pública. Retirarla
   impide *emitir*, no *verificar* lo ya emitido.
 - Generar claves: `flux keygen <servicio> <n>`.
@@ -381,6 +432,7 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
 
 ### Borde HTTP — [12-edge.md](specification/12-edge.md)
 
+- Un ecosistema completo con el gateway, un PHP de hosting compartido y las negativas de seguridad probadas: [`examples/ecosistema/`](examples/ecosistema/).
 - El **gateway** (`gateway/`) aloja clientes que no pueden mantener una conexión NATS como servicios flux normales (`"via": "gateway"`
   en el manifiesto: **mismos permisos que cualquier servicio**, ninguno especial). HTTP queda en el borde; dentro, nada lo usa.
 - **Recibir** un evento por webhook propio: verifica `Flux-Signature` (`t=<unix>,v1=<hmac-sha256(secreto, t + "." + cuerpo)>`)
@@ -388,6 +440,14 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
   Un `4xx` es PERMANENT (a la DLQ sin reintentos); `429`/`502`/`503`/`504` se reintentan.
 - El **cuerpo de un webhook de un tercero no está libre de PII** por construcción: se clasifica `confidential` y se publican solo los
   campos necesarios. Y el gateway **no registra nunca `data`**.
+
+### Migrar a flux — [`docs/migracion.md`](docs/migracion.md)
+
+- **No cambies todo a la vez.** El productor publica **los dos** (el endpoint o webhook de siempre y el evento o el estado); los consumidores se migran de uno en uno,
+  los que solo leen primero; una operación, al revés (primero quien responde, después quien llama). Lo viejo se apaga **cuando una cuenta de uso dice cero**, no cuando se supone.
+- **Los efectos que no se pueden repetir** (un número de factura, un cobro) se protegen con la **marca de evento procesado en la misma transacción** que el efecto, y lo que se
+  publica tras guardar va por una **bandeja de salida** en esa misma transacción («guardar y publicar» son dos escrituras sin transacción entre ellas).
+- Un servicio que no está en **Node o Rust** no tiene hoy estado, petición/respuesta ni la configuración segura: va por el gateway como cliente de borde.
 
 ### Multi-tenant — [09-multitenancy.md](specification/09-multitenancy.md)
 
@@ -418,6 +478,9 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
 | Una operación `obtener-cliente-por-email` que devuelve lo que otro guarda | Es una consulta a un almacén: **estado**. La petición/respuesta es para órdenes y cálculos. |
 | `rpc.clientes.cliente.v1.creado` (un evento donde va una orden) | La operación va en **infinitivo** (`crear`); el pasado es de un evento. |
 | Suscribirse a `rpc.<dominio>.>` «para atenderlo todo» | Convierte `no responders` en un timeout. Un subject exacto por operación. |
+| Un `fetch`/`curl` a la API interna de otro servicio del ecosistema, o un webhook entre dos de ellos | HTTP es del borde. Es un evento, el estado o una petición; si quien llama no puede conectarse, va por el gateway. |
+| Un endpoint propio para recibir el webhook de un tercero | Es una entrada del gateway (`hooks`): firma, `id` determinista y `data.pick` ya resueltos. |
+| Escribir un esquema a mano copiando otro | `flux new event\|state\|rpc <nombre>`: con el `$id` correcto y lo obligatorio, y el bundle regenerado. |
 
 ## 11. Antes de dar por terminado
 
@@ -432,13 +495,17 @@ Los nombres y etiquetas son **contrato**, no decisión de cada servicio. Siete m
 - [ ] Ningún atributo del envelope escrito a mano
 - [ ] `data` es el último atributo, también en el evento de DLQ
 - [ ] Las cuatro extensiones obligatorias están presentes y con el tipo correcto
-- [ ] Si tocaste un esquema: `node scripts/bundle-schemas.mjs` y
+- [ ] Un contrato nuevo, creado con `flux new` (no a mano); si tocaste un esquema: `node scripts/bundle-schemas.mjs` y
       `node scripts/check-compat.mjs`
 - [ ] Si tocaste `AGENTS.md` o `specification/`: `node scripts/build-llms.mjs`
 - [ ] Ninguna métrica etiquetada por `tenantid`, `id` ni `correlationid`
 - [ ] Si escribes **estado**: `aggregateVersion` ≥ 1 en `data` y en el esquema (`schemas/state/…`);
       el dato personal con `x-pii` y `confidential`; el consumidor borra su copia al recibir una lápida
 - [ ] Ningún dominio llamado `dlq`, `state`, `rpc` ni `system`; ninguna clave o tenant como etiqueta de métrica
+- [ ] Entre servicios propios, **nada por HTTP**: eventos, estado o peticiones; lo que no puede conectarse va por el **gateway**, con los permisos de su
+      entrada del manifiesto. Un webhook de un tercero: firma verificada, `id` determinista y `data.pick` (sin PII)
+- [ ] Una **orden** (petición que cambia datos) lleva una **clave de negocio** y quien responde deduplica por ella; un efecto que no se puede repetir
+      lleva la marca de procesado en la misma transacción
 - [ ] Si haces o atiendes **peticiones**: la operación en infinitivo con su **par** `request`/`reply` en `schemas/rpc/…`; el
       handler **deduplica por el `id`** de la petición; el timeout ≤ 25 s; los errores traducidos a `RETRYABLE` / `PERMANENT`;
       ninguna métrica etiquetada por tenant, `id` ni quién llama; ningún stream captura `rpc.>` (`flux doctor`)
@@ -698,6 +765,7 @@ Declarado explícitamente para evitar scope creep:
 | [09-multitenancy.md](09-multitenancy.md) | Modelos de aislamiento entre tenants |
 | [10-state.md](10-state.md) | Estado replicado — extensión **opcional**: `put`, `delete`, `get`, `watch` |
 | [11-request-reply.md](11-request-reply.md) | Petición/respuesta — extensión **opcional**: `request`, `respond`, core NATS, sin stream |
+| [12-edge.md](12-edge.md) | El borde HTTP: entrega saliente firmada e `id` determinista de un hecho importado — extensión **opcional** |
 
 
 ==============================================================================
@@ -1162,6 +1230,8 @@ Un objeto JSON con las mismas claves en otro orden es equivalente como dato y
 ## 7. Límite de tamaño
 
 - El mensaje serializado **NO DEBE** superar **1 MiB**.
+- Un **evento**, al publicarse, **NO DEBE** superar **1 040 384 bytes**: 1 MiB menos 8 KiB, el sitio de las extensiones `dlq*`. Uno de
+  1 MiB exacto se publicaría y, si muriera, no cabría en la DLQ ([04-errors.md §3.1](04-errors.md)).
 - Un SDK L2 **DEBE** fallar en `publish()` al superarlo, con un error accionable.
 - Para payloads mayores, aplicar **claim-check**: subir el contenido a
   almacenamiento de objetos y publicar la referencia.
@@ -1394,6 +1464,26 @@ DLQ_PEDIDOS
   discard:      old
 ```
 
+**`allow_msg_ttl: true` en `EVT_<DOM>` y `DLQ_<DOM>`.** Sin ello el broker rechaza un mensaje con `Nats-TTL` (error 10166, A-260), y la
+retención por clasificación de [06-security.md §5](06-security.md) no se podría cumplir. Se puede activar en un stream que ya existe,
+sin tocar sus mensajes (A-260), y no se puede desactivar. `flux provision` lo hace en los dos casos.
+
+### 3.4 El stream de avisos: `SYS_ADVISORIES`
+
+```
+SYS_ADVISORIES
+  subjects:     $JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>
+  storage:      file
+  retention:    limits
+  max_age:      90d
+```
+
+Cuando un mensaje agota `max_deliver` sin `ack` ni `term`, JetStream **deja de entregarlo** y publica un aviso. El aviso es un
+mensaje de core NATS: si nadie lo guarda, desaparece, y con él la única señal de que un evento se ha quedado sin procesar. Este
+stream lo guarda, y `flux dlq rescue` lo convierte en una entrada de la DLQ ([04-errors.md §4.2](04-errors.md)). Lo crea `flux
+provision`; ningún servicio tiene permiso sobre él. `system` es un dominio reservado ([§1.3](#13-dominios-reservados)), así que
+el nombre no choca con el de ningún dominio.
+
 ## 4. Durable consumers
 
 ```
@@ -1419,6 +1509,27 @@ consuma los dos ([06-security.md §3.0](06-security.md)).
 Un SDK L1 **DEBE** derivar este nombre automáticamente a partir del nombre de servicio
 de `connect()` y del subject de `subscribe()`.
 
+**Con filtro de tenant, el durable lleva el tenant:**
+
+```
+<servicio>__<subject…>__<tenant>          facturacion-api__pedidos_pedido_v1_creado__acme
+```
+
+Una suscripción que filtra por tenant ([09-multitenancy.md §3](09-multitenancy.md)) **DEBE** añadir `__<tenant>`, con los guiones a
+`_`, igual que un `watch` de estado (§4.1). Un durable compartido **reparte** los mensajes entre quienes lo usan (A-47): sin el
+sufijo, dos copias de un servicio, una por tenant, reciben cada una la mitad de todo y confirman y descartan lo que no es suyo. Con
+50 eventos por tenant se procesaron 38 y 38, y los otros 24 se perdieron sin ningún error (A-261). El tenant de un filtro
+**DEBE** cumplir `^[a-z0-9]+(-[a-z0-9]+)*$` y medir 64 caracteres como máximo, porque forma parte de un nombre; uno que no lo
+cumpla es un error de configuración al suscribirse. Quien da un `durable` explícito decide el nombre, y también asume esto.
+
+El manifiesto lo declara en `consumes`: `{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme", "globex"] }`
+([06-security.md §3.0](06-security.md)).
+
+**Un durable, un subject.** Al abrir un durable que ya existe, el SDK **DEBE** comprobar que su filtro es el subject pedido y fallar
+si no lo es: dos `subscribe()` con el mismo `durable` explícito y distinto subject dejaban a uno recibiendo los eventos del otro (A-262).
+**DEBE** comprobarlo **antes** de pedir la creación: una petición de crear o actualizar le cambia el filtro al durable que ya
+existe, y la suscripción que lo usaba deja de recibir sin ningún error (A-277).
+
 ### 4.1 Durables de estado
 
 ```
@@ -1437,6 +1548,17 @@ durable compartido reparte los mensajes entre quienes lo usan (A-47), así que d
 mismo servicio con tenants distintos **necesitan** durables distintos. Con `__` como separador
 caben tres partes sin ambigüedad: ni el servicio (`[a-z0-9-]`) ni los tokens del contrato pueden
 contener `__`.
+
+**Varias copias del mismo servicio.** Con el nombre de arriba, las copias comparten el durable y se **reparten** las claves: 40 claves
+entre dos copias quedaron 20 y 20 (A-263). Es lo correcto si todas escriben en **la misma** base de datos, y es un error si cada
+una guarda su réplica **en memoria** o en un fichero propio. En ese caso cada copia abre su `watch` con un número de réplica, y el
+durable termina en `__R<n>`, en mayúscula para que no se confunda con un tenant:
+
+```
+tienda-web__state_clientes_cliente_v1__acme__R0     tienda-web__state_clientes_cliente_v1__acme__R1
+```
+
+Ver [10-state.md §5.2](10-state.md) y `replicas` en [06-security.md §3.8](06-security.md).
 
 El dueño de un dominio con estado lee su DLQ de estado con
 `<servicio>__dlq_state_<dominio>` sobre `DLQ_<DOMINIO>` (filtro `dlq.state.<dominio>.>`), el
@@ -1592,6 +1714,46 @@ de la primera vez.
 > `num_ack_pending`; si se acerca al límite de forma sostenida, el problema no es la
 > ventana sino la tasa de fallo.
 
+### 2.3 Pedir solo lo que se va a procesar ya
+
+`ack_wait` empieza a contar **cuando el mensaje sale del broker**, no cuando el handler lo empieza. Un SDK que pide cien mensajes y los
+procesa de uno en uno tiene noventa y nueve esperando con el reloj en marcha: a los 30 s el broker los reentrega, aunque nada haya
+fallado. Medido (A-264): 60 eventos con un handler de 0,8 s produjeron **83** ejecuciones en Node, y 200 con uno de 0,4 s, **314** en Rust.
+Y la copia llega con `attempt = 2`, así que un error desconocido ocurrido **una** vez agota su presupuesto de 2 y va a la DLQ.
+
+Un SDK **DEBE**:
+
+- **Pedir por lotes que quepan en ~1 s de trabajo**, con la duración que viene midiendo del handler: `1` mientras no la conozca,
+  `100` como máximo. Pedir de uno en uno cuesta poco (~6 000 mensajes/s) y pedir de cien en cien, nada (A-265).
+- **Enviar `WIP` cada `ack_wait / 2` por TODO mensaje que tenga en la mano**, no solo por el que ejecuta el handler. Cubre al handler
+  que de repente se vuelve lento con un lote ya pedido.
+- **Reabrir el consumo si el durable desaparece** (`409 Consumer Deleted`, `404`, `503`), con espera creciente y **avisando en el log**. Un
+  consumidor que deja de recibir sin decirlo es indistinguible de uno sano.
+
+### 2.4 Desde dónde empieza un consumidor nuevo
+
+`deliver_policy: all` entrega a un durable **nuevo** todo lo que guarda el stream: hasta 30 días. Es lo que quiere quien construye una
+proyección, y un desastre para quien **actúa**: un `avisos-api` recién desplegado enviaría un correo por cada pedido del último mes.
+El SDK no puede saber cuál de los dos es, así que lo dice el manifiesto:
+
+```json
+{ "subject": "pedidos.pedido.v1.creado", "from": "new" }
+```
+
+- `"all"` (el default) o `"new"`: solo lo que se publique a partir de crearlo.
+- `flux provision` **DEBE** decir, al crear un durable con `all` sobre un stream con mensajes, cuántos recibirá.
+- **Al pasar de `v1` a `v2`** ([05-compatibility.md §3.1](05-compatibility.md)), los dos eventos de la doble publicación llevan **`id` distintos** y
+  la deduplicación por `id` no los une: el durable de `v2` se crea con `"new"` y el de `v1` se retira después.
+
+### 2.5 Parar
+
+Al cerrar, el SDK **DEBE**, en este orden: dejar de pedir; **esperar al handler en curso** y a su `ack`, con un tope de 25 s; devolver con `nak`
+lo que tenía pedido y sin empezar, para que otra copia lo tome ya y no dentro de 30 s; y solo entonces cerrar la conexión.
+
+«Lo que tenía pedido» incluye **lo que aún viaja**: el broker lo da por entregado al enviarlo, y si el SDK deja de escuchar en el acto nadie lo
+devuelve. **DEBE** darse de baja, seguir escuchando un viaje de ida y vuelta, y mandar los `nak` después de la baja: antes, el broker se los
+devuelve a quien los suelta (A-274). `close()` **DEBE** terminar también con el broker caído, y dejar de reconectar (A-275).
+
 ## 3. Deduplicación de productor
 
 Un SDK L1 **DEBE** establecer la cabecera NATS:
@@ -1715,13 +1877,33 @@ Un SDK L2 **DEBE**:
 - Reconectar indefinidamente con backoff exponencial **con jitter** — sin jitter,
   mil servicios reconectan en el mismo milisegundo y tiran el cluster que acaba de
   levantarse.
-- Encolar los `publish()` en memoria durante la desconexión, con un límite explícito,
-  y **fallar en alto** al alcanzarlo. Encolar sin límite convierte un corte de red en
-  un OOM.
+- Hacer que un `publish()` durante la desconexión **espere** a que vuelva la conexión con un
+  límite explícito —`publish.connectWaitMs`, 5 s— y **falle en alto** al alcanzarlo. Una cola
+  sin límite convierte un corte de red en un OOM, y una que se vacía al volver publica lo que
+  ya se dio por fallido.
 - **NO DEBE** perder acks pendientes en silencio: un mensaje sin ack antes de la caída
   se reentregará, y eso es correcto — es exactamente el caso que la idempotencia
   cubre.
 - Exponer el estado de conexión como un healthcheck consultable.
+
+**«Conectado» significa conectado ahora.** Mientras la librería reintenta, el SDK **DEBE** decir que **no** lo está —en su propiedad de
+estado y en `flux_connection_state` ([08-observability.md §2.1](08-observability.md))— y registrar en el log la caída y la vuelta. Preguntar a la librería
+si la conexión «está cerrada» no sirve: con reconexión indefinida no se cierra nunca, y con el broker muerto el SDK de Node y el
+`/healthz` del gateway seguían en verde (A-266).
+
+**Un `publish()` que falla no ha publicado.** Es lo que la aplicación entiende, y lo que hace después es publicar otra vez: con otro
+`id`, que es un segundo hecho que nadie puede deduplicar. Un SDK **DEBE** cumplirlo así (`protocol.json` → `publish`):
+
+| Situación | Qué hace el SDK |
+|---|---|
+| Sin conexión | Espera hasta 5 s y falla con `NOT_CONNECTED`. **NO DEBE** entregar el mensaje a una librería que lo guarde para después: el error sería falso (A-267, medido en Rust) |
+| El broker contesta que no (permiso, límites del stream, ningún stream captura el subject) | Falla: no está guardado |
+| Se envió y el acuse no llega | **DEBE** repetirlo él mismo, con los **mismos bytes** y el **mismo `Nats-Msg-Id`**, hasta que el broker conteste. Un «duplicado» en el reintento es que el primero llegó |
+| Sigue sin contestar a los 60 s, o el servicio se cierra | Falla con `PUBLISH_UNKNOWN`, que dice que **puede** haberse publicado |
+
+El tope es la mitad de `duplicate_window` (2 min): más allá, repetir puede guardar dos copias. Son copias con el mismo `id` y el
+consumidor las descarta, pero no hay motivo para crearlas. Quien necesite repetir después de un `PUBLISH_UNKNOWN` publica con
+`externalKey` y `time` ([01-envelope.md §2.6.1](01-envelope.md)): el `id` será el mismo.
 
 ### 6.1 La primera conexión: esperar al broker, no a lo que no cambia
 
@@ -1823,8 +2005,9 @@ La clasificación se define por **semántica**, no por una lista de códigos:
 > Un port literal de la lista de Node produjo un bug real: en Windows el mismo corte
 > de red se clasificaba PERMANENT y en Linux RETRYABLE.
 
-→ `nak` con el backoff de [03-delivery.md §2](03-delivery.md). Tras agotar
-`max_deliver`, JetStream deja de entregar y el SDK enruta a la DLQ.
+→ `nak` con el backoff de [03-delivery.md §2](03-delivery.md). En la **última** entrega (`max_deliver`), el SDK enruta a la DLQ. Después de
+ella JetStream **no vuelve a entregar** el mensaje, pase lo que pase: [§3.1](#31-la-última-entrega-no-se-puede-perder) dice qué
+hacer si la DLQ no contesta, y [§4.2](#42-lo-que-murió-sin-llegar-a-la-dlq), si murió el proceso.
 
 ### 1.2 PERMANENT
 
@@ -1967,6 +2150,23 @@ Subject de destino: `dlq.<subject original>` — ver
 pedidos.pedido.v1.creado  →  dlq.pedidos.pedido.v1.creado
 ```
 
+### 3.1 La última entrega no se puede perder
+
+Si la publicación en la DLQ falla, no confirmar el mensaje y esperar a que vuelva **solo funciona si queda alguna entrega**. En la última no
+queda ninguna: el evento desaparecía de la cola sin estar en la DLQ, y el log decía «se reentregará» (A-268). Un SDK **DEBE**:
+
+- **Reintentar la publicación en la DLQ** con espera creciente (de 0,25 s a 5 s), enviando `WIP` para conservar el mensaje. En una entrega
+  que no es la última puede dejarlo a los ~15 s y permitir la reentrega; **en la última insiste hasta conseguirlo** o hasta que
+  el servicio se pare. Mientras tanto ese consumo no avanza, y es a propósito: parar es mejor que perder.
+- **Decir la verdad en el log**: si quedan entregas, «se reentregará»; si no, «última entrega: se reintenta la DLQ».
+- **Que quepa.** Las extensiones `dlq*` ocupan sitio, y un evento de 1 MiB con ellas ya no entra en el broker. `publish()` **DEBE** rechazar
+  un evento de más de **1 040 384 bytes** (1 MiB menos 8 KiB). Un evento de otro productor que aun así no quepa se guarda sin su `data`:
+  `{ "omitido": "data", "stream": "EVT_…", "seq": n, "bytes": n }`, y el original sigue en su stream.
+
+**`Nats-Msg-Id` del mensaje de DLQ:** `dlq-<id>-<dlqconsumer>-<secuencia en el stream>`. La secuencia distingue el evento reproducido del
+original: sin ella, un evento reproducido que falla otra vez en menos de 2 minutos se descarta por duplicado y su segundo fallo no
+queda en ninguna parte.
+
 ## 4. La DLQ no es un cementerio
 
 Una DLQ que nadie mira es una pérdida de datos con pasos extra. El protocolo exige:
@@ -2006,6 +2206,25 @@ nats stream get DLQ_PEDIDOS --last-for 'dlq.pedidos.pedido.v1.creado' --json \
 > `{ key, revision }`) y, aunque lo llevara, republicar un valor viejo pisaría uno nuevo.
 > `flux dlq replay` **DEBE** rechazar `dlq.state.>`; la recuperación es `flux state resync`
 > ([10-state.md §6](10-state.md)).
+
+**El `Nats-Msg-Id` de un replay es `replay-<secuencia en la DLQ>-<id>`, no el `id`.** El `id` **del sobre** no cambia —es lo que hace idempotente el
+replay—, pero con el `id` también en la cabecera el broker descarta por duplicado todo lo reproducido a menos de 2 minutos de
+publicarse, que es cuando se reproduce un PERMANENT recién arreglado. La herramienta decía «1 republicado» y no había republicado
+nada (A-269). Quien reproduce **DEBE** además mirar el campo `duplicate` del acuse y no contar como hecho lo que el broker descartó, y si la entrada
+se guardó sin su `data` porque no cabía ([§3.1](#31-la-última-entrega-no-se-puede-perder)), publicar el original de su stream, no la referencia.
+
+### 4.2 Lo que murió sin llegar a la DLQ
+
+Si lo que falla es el **proceso** —se queda sin memoria al leer ese evento, lo mata el orquestador—, nadie llega a escribir en la DLQ. Tras la
+sexta muerte JetStream abandona el evento y solo queda un aviso, `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<consumidor>`, con
+la secuencia del mensaje (A-270).
+
+- `SYS_ADVISORIES` ([02-naming.md §3.4](02-naming.md)) **DEBE** existir en producción.
+- Alguien **DEBE** ejecutar **`flux dlq rescue`**, con credenciales de operación, de forma periódica o con `--watch`. Por cada aviso lee el
+  evento original y lo copia a la DLQ con `dlqreason: "retryable"`, `dlqattempts` = las entregas agotadas y `dlqerror: "MAX_DELIVERIES: …"`.
+  El aviso resuelto se borra, así que el stream contiene siempre **lo pendiente**; el que no se pudo copiar se conserva. De un estado
+  se guarda la clave y la revisión ([10-state.md §6](10-state.md)), y si otro valor ya lo sustituyó no hay nada que rescatar.
+- `flux doctor` **DEBE** fallar si el stream no existe o si hay avisos sin rescatar.
 
 ## 5. Errores de la capacidad `security`
 
@@ -2056,6 +2275,10 @@ Un error accionable es el que no obliga a abrir el log del broker para saber qu�
 |---|---|---|
 | **DEBE nombrar** | El **recurso** que falta: el stream, o el consumidor **y** su stream. Y el **subject denegado** (el de la creación), tal como lo comunicó el broker | Lo que el SDK intentaba (publicar o suscribirse y, en términos de flux, a qué: «abrir el stream `EVT_PEDIDOS`») y el **subject denegado**, completo y sin normalizar |
 | **DEBE apuntar a** | **`flux provision`**, que se ejecuta con credenciales de **operación**, no con las del servicio ([06-security.md §3.6](06-security.md)) | La ACL del servicio, que es donde se arregla: [06-security.md §3](06-security.md) |
+
+Y si lo que falta o se deniega es el durable **de un tenant** ([02-naming.md §4](02-naming.md)), el mensaje de los dos **DEBE**
+decir qué tenant es y que se declara en `consumes[].tenants` ([06-security.md §3.0](06-security.md)): es lo que verá quien
+actualice un servicio que ya filtraba por tenant.
 
 Además, los dos de esta tabla (los de `connect()` tienen la suya en [§5.3](#53-errores-de-connect-la-conexión-inicial)):
 
@@ -2252,7 +2475,7 @@ decir que la operación puede haberse ejecutado. `RPC_INVALID_REPLY` **DEBERÍA*
 | `data` no cumple el esquema de la petición o de la respuesta | `INVALID_SCHEMA` |
 | `classification` fuera del enum | `INVALID_DATACLASSIFICATION` ([01-envelope.md §3.1](01-envelope.md)) |
 | La ACL deniega la petición (o la suscripción de quien responde) | `PERMISSION_DENIED` — [§5](#5-errores-de-la-capacidad-security), con la regla de [06-security.md §3.7](06-security.md): el SDK escucha el `-ERR` y lo compite con la respuesta |
-| Firma ausente, inválida o con clave desconocida | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` ([07-signing.md §7](07-signing.md)) |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` ([07-signing.md §7](07-signing.md)) |
 | Sobre ilegible o sin una extensión obligatoria | Los de [01-envelope.md §3.1](01-envelope.md) |
 
 `NOT_PROVISIONED` **no aplica**: no hay streams ni consumidores que aprovisionar. Y una operación sin handler **no
@@ -2297,6 +2520,18 @@ nadie haya leído esta página. El enrutado es el mecanismo de aplicación.
 
 Dentro de `v1`, todo cambio **DEBE** ser BACKWARD-compatible: **un consumidor escrito
 contra 1.0.0 debe seguir funcionando con 1.9.0 sin tocar una línea.**
+
+**Quien valida al leer también tiene que cumplirlo.** Los esquemas se cierran con `additionalProperties: false`, y el lector lleva los suyos en su
+propio despliegue, así que un `1.1.0` con un campo nuevo no existe en el bundle de quien sigue en `1.0.0`. Validarlo a la letra mandaba a la DLQ el
+100 % de los eventos de un cambio «compatible» (A-271). Un SDK L3, al **leer** (un evento, un estado o la respuesta de una petición), **DEBE**:
+
+1. Si su bundle tiene **ese** `dataschema`, validar con él, tal cual.
+2. Si no, pero conoce **el mismo contrato y el mismo mayor**, validar con el MINOR más alto que tenga en **modo lector**: las propiedades que
+   no conoce se aceptan, y un enum con `x-extensible-enum: true` admite cualquier valor de su tipo. Todo lo demás —campos
+   obligatorios, tipos, patrones— se exige igual.
+3. Si no conoce el contrato o el mayor, `SCHEMA_NOT_FOUND`, como siempre.
+
+Al **escribir** no cambia nada: se valida con el esquema exacto. El modo lector no se publica ni se guarda: lo deriva el SDK del esquema cerrado.
 
 ### 2.1 Permitido (sube MINOR)
 
@@ -2584,6 +2819,18 @@ token y NATS no admite comodines dentro de un token, así que para crearlo y con
 que conocer el subject exacto. `pedidos.pedido.v1.>` se convierte en un durable por cada
 evento que tenga esquema.
 
+Una entrada de `consumes` puede ser también un objeto, para lo que el subject solo no dice:
+
+```jsonc
+{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme", "globex"], "from": "new" }
+```
+
+- **`tenants`**: el servicio filtra por tenant y tiene **un durable por cada uno** (`…__acme`, `…__globex`: [02-naming.md §4](02-naming.md)). El durable
+  sin sufijo **no** se crea ni se concede: una copia que olvide su tenant falla al arrancar con `NOT_PROVISIONED` en vez de llevarse
+  eventos de otra. En los eventos el tenant no está en el subject, así que esto evita que se **pierdan**, no que un servicio
+  **lea** los de otro tenant: eso es el Modelo B ([09-multitenancy.md §2](09-multitenancy.md)).
+- **`from`**: `"all"` (el default) o `"new"`, desde dónde empieza un durable que se crea ([03-delivery.md §2.4](03-delivery.md)).
+
 El generador rechaza los manifiestos que rompen el modelo, no solo los mal formados:
 
 | Rechaza | Por qué |
@@ -2594,6 +2841,8 @@ El generador rechaza los manifiestos que rompen el modelo, no solo los mal forma
 | Un comodín que no es el `>` final | No se puede expandir a un durable |
 | Consumir un dominio sin dueño declarado | O falta el productor en el manifiesto, o el subject está mal escrito |
 | Un servicio suscrito a su propio dominio | Suele indicar que ese flujo debería ser una llamada interna, no un evento |
+| Un `environment` que no es kebab-case en minúsculas | Es el nombre de la account en la configuración generada: uno con llaves colaba un usuario sin permisos definidos y `--check` lo daba por válido (A-273) |
+| `tenants` vacío, un `from` desconocido, una clave que no existe, o el mismo subject con dos configuraciones | Una errata no puede degradarse a «todos los tenants» ni a «toda la historia» |
 | Nombre de servicio fuera de `[a-z0-9-]`, o repetido | Alimenta los nombres de durable consumer y el prefijo del inbox — [02-naming.md §4](02-naming.md) |
 | Dos subjects que dan el mismo durable | Los puntos y los guiones del subject pasan a `_`: el segundo `consumers.add` reutilizaría el durable del primero con otro filtro, sin error |
 | Una clave desconocida en un servicio, o ser dueño (o consumir, observar, llamar o atender) un dominio reservado (`dlq`, `state`, `rpc`, `system`) | Una errata no puede ser «un servicio sin permisos», y el «dueño» de `state` recibiría `state.>` — y las reglas de `watches`, en [§3.8](#38-estado-replicado-watches-y-sus-permisos), y las de `calls` y `serves`, en [§3.9](#39-peticiónrespuesta-calls-serves-y-sus-permisos) |
@@ -2746,9 +2995,11 @@ de **operación**, que no son las de ningún servicio. `flux provision <services
 mismo manifiesto que el generador de ACL y crea, de forma idempotente, lo que esas ACLs
 presuponen: `EVT_<DOM>` y `DLQ_<DOM>` por dominio y un durable por subject consumido; y, para
 los dominios con estado, `STATE_<DOM>`, la DLQ de estado y los durables de cada `watches`
-([§3.8](#38-estado-replicado-watches-y-sus-permisos)). Si algo
-existe con otra configuración, informa de la diferencia y **no lo sobrescribe**; no borra
-nunca.
+([§3.8](#38-estado-replicado-watches-y-sus-permisos)); y `SYS_ADVISORIES`
+([02-naming.md §3.4](02-naming.md)). Si algo existe con otra configuración, informa de la
+diferencia y **no lo sobrescribe**; no borra nunca. Dos cambios sí hace en lo que ya existe,
+porque no pierden un mensaje y sin ellos algo se rompe: ampliar `DLQ_<DOM>` con la DLQ de estado
+(A-44) y activar `allow_msg_ttl` (A-260).
 
 Un SDK que intente crear un stream o un consumidor y reciba una denegación **DEBE** fallar
 con un error accionable, **`NOT_PROVISIONED`**, que nombre el recurso que falta y diga que
@@ -2851,6 +3102,8 @@ suscripción, inbox privado, `CONSUMER.CREATE` solo con `--dev`, y las denegacio
   `tienda-web__state_clientes_cliente_v1__acme` frente a `informes-api__state_clientes_cliente_v1`. Un durable
   compartido reparte los mensajes entre quienes lo usan (A-47): sin el tenant, dos instancias de un servicio
   —una por tenant— se quitarían la mitad de la foto.
+- **`replicas: n`** (de 1 a 1000) da **un durable por copia**, `…__R0` a `…__R<n-1>`, además de por tenant, para el servicio cuyas copias
+  guardan cada una su propia réplica ([10-state.md §5.2](10-state.md)). Sin `replicas` hay un solo durable, que las copias se reparten.
 
 | El generador rechaza | Por qué |
 |---|---|
@@ -3087,6 +3340,20 @@ cada handler se acuerde.
   de GDPR que cualquier tabla — incluido el derecho de supresión, que un log
   append-only no puede satisfacer.
 
+**La retención la aplica el broker, por mensaje.** Un stream tiene un solo `max_age` y dentro conviven eventos de las cuatro clases, así que la
+tabla no se cumple sola: hasta la v1.1 **nada la aplicaba** y un evento `confidential` se guardaba 30 días, y 90 en la DLQ. Un SDK **DEBE** publicar todo
+evento `confidential` con la cabecera `Nats-TTL: 604800` y todo `restricted` con `Nats-TTL: 86400` (segundos), **también al copiarlo a la DLQ**. El
+broker lo borra al cumplirse el plazo (A-260). Dos consecuencias:
+
+- El stream necesita `allow_msg_ttl: true` ([02-naming.md §3.3](02-naming.md)). Si no lo tiene, el broker rechaza la publicación y el SDK **DEBE** lanzar
+  `NOT_PROVISIONED` diciendo que falta `flux provision`. **No** publica sin la cabecera: sería guardar 30 días lo que se prometió guardar 7.
+- Un consumidor parado más de 7 días no verá los eventos `confidential` anteriores. Si eso no es aceptable, el dato no es un evento: es
+  estado ([10-state.md §7](10-state.md)), que no caduca y se puede borrar.
+
+El **estado** no lleva `Nats-TTL`: guarda el valor actual hasta que el dueño lo cambia o lo borra. Tampoco su entrada en la DLQ, que no
+contiene el dato ([10-state.md §6](10-state.md)). Un mensaje **POISON** se guarda con el cuerpo entero, así que lleva la clasificación que declare su
+propio cuerpo si se puede leer, y `confidential` si no: no se sabe qué hay dentro.
+
 ### 5.1 Derecho de supresión
 
 Los eventos son inmutables; el RGPD exige poder borrar. La contradicción se resuelve
@@ -3226,7 +3493,7 @@ extensión, y un servicio que no la use no debe pagarla.
 
 | Extensión | Tipo | Descripción |
 |---|---|---|
-| `signkeyid` | String | Identifica la clave pública. Formato `<servicio>-<n>`, p. ej. `pedidos-api-3`. **Va firmado**. |
+| `signkeyid` | String | Identifica la clave pública. **DEBE** ser `<servicio>-<n>`, p. ej. `pedidos-api-3`: el servicio es el dueño de la clave (§5.2) y `<n>` son dígitos. **Va firmado**. |
 | `signature` | String | Firma Ed25519 en **base64url sin padding**. **No va firmada** (no puede firmarse a sí misma). |
 
 ### 4.1 Posición exacta
@@ -3277,11 +3544,35 @@ firma = Ed25519(clave_privada, serialize(evento SIN el atributo `signature`))
 4. Serializar según 01-envelope.md §6.
 5. Resolver `signkeyid` a una clave pública.
 6. Verificar Ed25519.
+7. Comprobar que la clave es del servicio que figura en `source` (§5.2).
 ```
 
 Los pasos 2 y 3 son exactamente lo que hace el replay desde la DLQ, así que **un
 evento reproducido conserva su firma válida** — que es lo correcto: el replay
 redistribuye un hecho ya emitido, no crea uno nuevo.
+
+### 5.2 La clave DEBE ser del servicio que figura en `source`
+
+Los pasos 1 a 6 demuestran que el evento lo firmó **alguien** del ecosistema, no que lo
+firmó **quien dice ser**. Con solo esos pasos, un servicio comprometido usa su propia
+clave, que es válida, para firmar un evento con `source: /produccion/pagos-api` (A-276).
+
+```
+signkeyid = <servicio>-<n>          pedidos-api-3
+source    = /<entorno>/<servicio>   /produccion/pedidos-api
+```
+
+- Quien verifica **DEBE** rechazar con `SIGNING_KEY_MISMATCH` un evento cuya firma es
+  buena si el `<servicio>` de `signkeyid` no es, carácter a carácter, el de `source`; y
+  también si `signkeyid` o `source` no tienen esa forma.
+- Se comprueba **después** de la firma: antes, `signkeyid` y `source` son texto que
+  cualquiera ha podido escribir.
+- Un SDK **DEBE** negarse a conectar si el servicio de su clave de firma no es el suyo.
+  Si no, el error aparecería en los consumidores y no en quien se equivocó.
+- El entorno **no** se compara, porque la clave no lo lleva. Cada entorno **DEBE** tener
+  sus propias claves: quien verifica en producción no tiene las de pruebas y rechaza el
+  evento con `UNKNOWN_SIGNING_KEY`.
+- En la DLQ y en el replay no cambia nada: el evento conserva su `source` y su firma.
 
 ## 6. Rotación de claves
 
@@ -3318,12 +3609,15 @@ Códigos POISON:
 | Falta `signature` en modo `require` | `MISSING_SIGNATURE` |
 | La firma no verifica | `INVALID_SIGNATURE` |
 | `signkeyid` desconocido | `UNKNOWN_SIGNING_KEY` |
+| La firma verifica, pero la clave es de otro servicio (§5.2) | `SIGNING_KEY_MISMATCH` |
 
 ### 7.1 `warn` DEBE ser observable
 
 Un SDK en modo `warn` **DEBE** emitir
 `flux_events_consumed_total{outcome="invalid_signature"}` para cada evento que habría
-rechazado en `require`. **NO DEBE** limitarse a escribir en el log.
+rechazado en `require`. **NO DEBE** limitarse a escribir en el log. El evento se cuenta
+**una sola vez**: `invalid_signature` ocupa el lugar de `ok`, o del `outcome` con el que
+acabe en la DLQ. Así `sum(...)` sigue siendo el total de eventos consumidos.
 
 Sin esa métrica, `warn` es inútil para lo único que existe: **pilotar la migración**.
 La pregunta que hay que poder responder antes de pasar a `require` es "¿cuántos
@@ -3359,6 +3653,8 @@ Declarado para que nadie asuma de más:
 - **No impide el replay legítimo.** Una firma válida sigue siéndolo al reinyectar el
   evento. Contra el replay malicioso protege la ACL del broker, no la firma.
 - **No autentica al broker.** Solo al productor.
+- **No protege de quien roba la clave privada.** Quien la tiene firma como ese servicio.
+  §5.2 limita el daño a **ese** servicio: no puede firmar como los demás.
 - **No sustituye a las ACLs.** Un servicio sin permiso de publicación no debería poder
   publicar aunque tenga una clave válida. Las dos capas son complementarias:
   la ACL controla **quién puede escribir**, la firma **quién lo escribió**.
@@ -3413,7 +3709,8 @@ code     = el código estable de la clasificación   ("HTTP_503", "PEDIDO_YA_CAN
 attempt  = 1..max_deliver
 ```
 
-`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando.
+`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando. **DEBE** cambiar con cada caída y cada vuelta, no solo en `connect()` y
+`close()`: una métrica fija en `1` con el broker muerto es peor que no tenerla ([03-delivery.md §6](03-delivery.md)).
 
 **`invalid_schema` e `invalid_signature` NO son opcionales.** Un SDK **DEBE** emitirlos
 siempre que un evento muera por esas causas, incluido cuando `publish()` **lanza**.
@@ -3436,6 +3733,9 @@ sirve al desarrollador que la provoca; la métrica, a quien opera el ecosistema.
   [04-errors.md](04-errors.md) exige códigos estables para `dlqerror`.
 - **NUNCA** se etiqueta con `tenantid`, `id` ni `correlationid`. Un tenant nuevo no
   debe crear series temporales nuevas; para eso están las trazas.
+
+- **La etiqueta `consumer` es el durable sin el sufijo de tenant ni el de réplica**, también en los eventos, y `flux_consumer_pending` es la
+  suma de los durables de la serie (§2.4).
 
 > La cardinalidad no avisa: el sistema funciona en desarrollo con tres tenants y muere
 > en producción con diez mil. Y el fallo se manifiesta como "Prometheus se ha quedado
@@ -3573,7 +3873,7 @@ exactamente siete, y una capacidad opcional no puede cambiar esa cuenta (la de e
 | `retryable` / `permanent` | El handler falló con un error de esa clase (un error **desconocido** es `permanent`) |
 | `poison` | La petición **no se pudo interpretar**, o no traía subject de respuesta. **Es lo que debe despertar a alguien**: alguien publica a mano, o hay un SDK roto |
 | `invalid_schema` | La petición no cumple su esquema, o la respuesta del handler no cumple el suyo |
-| `invalid_signature` | Firma ausente o inválida en modo `require` |
+| `invalid_signature` | Firma ausente, inválida o de otro servicio en modo `require` |
 | `stale_request` | `STALE_REQUEST`: `time` a más de 300 s |
 
 **`invalid_schema` se emite también cuando la llamada lanza**, por la misma razón que en [§2.1](#21-valores-de-las-etiquetas).
@@ -3752,7 +4052,10 @@ Un SDK **DEBE**:
 1. Aceptar un `tenantId` a nivel de conexión y usarlo como valor por defecto al
    publicar.
 2. **Filtrar al consumir** cuando se configure aislamiento, **antes** de invocar el
-   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros.
+   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros. Por eso el
+   filtro **DEBE** llevar su propio durable, con el sufijo `__<tenant>`
+   ([02-naming.md §4](02-naming.md)): en uno compartido con otro tenant, lo que una copia
+   descarta es justo lo que la otra necesitaba, y nadie vuelve a verlo.
 3. Ofrecer un modo **estricto** en el que consumir sin filtro de tenant sea un error
    de configuración, no un descuido silencioso.
 
@@ -3779,8 +4082,9 @@ ligado a la clave del productor**. Eso convierte tres amenazas de "posibles" en
 - Un evento reinyectado con el tenant cambiado se detecta.
 
 Lo que **no** cambia: un productor legítimo comprometido firma lo que quiera con su
-propia clave. La firma responde "¿quién lo escribió?", no "¿tenía derecho a
-escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
+propia clave, para cualquier tenant; lo que no puede es firmar como otro servicio
+([07-signing.md §5.2](07-signing.md)). La firma responde "¿quién lo escribió?", no
+"¿tenía derecho a escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
 Modelo B.
 
 ## 5. Reglas transversales
@@ -4369,6 +4673,10 @@ durable de `STATE_<DOM>`.
 - **Un `watch` observa un tenant, o todos; no una lista.** La API de los SDKs toma **un**
   `tenantId` por llamada, y cada llamada es **un** durable. Un servicio que observa N tenants
   llama N veces, y cada llamada tiene su `onSynced` ([§5.5](#55-onsynced)).
+- **Cada copia que guarda su propia réplica necesita su propio durable.** Las copias que comparten el nombre se **reparten** las claves
+  (A-263), así que una web con dos copias y la réplica en memoria contesta bien la mitad de las veces. Esas copias abren
+  `watch(…, { replica: n })`, con `n` de `0` a `999` —el ordinal del orquestador—, y el durable termina en `__R<n>`
+  ([02-naming.md §4.1](02-naming.md)). Las que escriben en una base de datos común **no** lo ponen: repartirse el trabajo es lo que quieren.
 - **Un consumidor que estuvo caído recibe solo el último valor de cada clave que cambió**, no los
   intermedios: no los hay (A-35). Un valor **reemplazado mientras estaba en vuelo no se
   reentrega**: si el handler hace `nak` de la revisión 10 y mientras tanto entra la 20, la 10 ha
@@ -4488,6 +4796,10 @@ de «mi réplica local ya puede contestar lecturas». Concretamente:
    cuenta lo no entregado y no lo entregado-y-sin-terminar, y con handlers concurrentes llega a 0
    cuando aún quedan hasta 256 en vuelo.
 
+4. **Si lo pendiente lo está procesando otra copia**, a esta no le llegará ninguna entrega con `pending == 0`. Mientras no esté
+   sincronizado, el SDK **DEBE** volver a preguntar por el consumidor cada pocos segundos e invocar `onSynced` al ver `num_pending == 0`,
+   `num_ack_pending == 0` y ningún handler propio en curso. Sin ello, un despliegue escalonado dejaba a la copia nueva esperando para siempre (A-272).
+
 **Varios tenants.** El contrato es: si una sola llamada observa **N tenants** (N durables), `onSynced`
 se invoca **una vez**, cuando **los N** están sincronizados —con uno solo sincronizado, la réplica
 local aún no puede contestar por los otros—, y de inmediato solo si los N estaban al día. **La API
@@ -4555,7 +4867,7 @@ PERMANENT, o agota sus reintentos, manda la entrada a la **DLQ de estado**.
   tomados del subject**, `partitionkey` = **la clave**, `dataclassification: "internal"`, las `dlq*`
   (`dlqreason: "poison"`) y `data: { key, revision }`. Lo único que **no** es reproducible byte a
   byte entre dos consumos es lo que depende del reloj y del azar: `id`, `correlationid` y `time`.
-- **`Nats-Msg-Id` de la DLQ de estado:** `dlq-<id>-<dlqconsumer>`, como en los eventos.
+- **`Nats-Msg-Id` de la DLQ de estado:** `dlq-<id>-<dlqconsumer>-<revisión>`, como en los eventos ([04-errors.md §3.1](04-errors.md)).
 
 **El estado no se reproduce desde la DLQ.** Republicar un valor viejo pisaría uno más nuevo —la
 DLQ guarda el *fallo*, no el estado—, y ahora ni siquiera tiene el dato. `flux dlq replay`
@@ -5133,7 +5445,7 @@ const r = await bus.request("clientes.cliente.v1.calcular-descuento",
      · un mensaje de respuesta                       → paso 3
      · se agota el timeout                           → RPC_TIMEOUT
 3. Comprobar que es la respuesta a ESTA petición (§4.3): si no, RPC_INVALID_REPLY.
-   Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY).
+   Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY, SIGNING_KEY_MISMATCH).
 4. Si es un error (`com.flux.rpc.error.v1`): lanzar RetryableError o PermanentError según su `class`.
 5. Si es una respuesta: con L3, validar `data` contra el esquema de la respuesta (INVALID_SCHEMA); devolverla.
 ```
@@ -5243,7 +5555,7 @@ límite efectivo es el del cuerpo.
 3. Interpretar el sobre (01-envelope.md): JSON, atributos obligatorios, extensiones, tipos exactos.
      Falla → error `permanent` con el código del sobre (MALFORMED_JSON, MISSING_REQUIRED_EXTENSION, …). outcome `poison`.
 4. `type` = el de la petición de ESTA operación. Si no → error `permanent` INVALID_RPC_CALL. outcome `poison`.
-5. Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY → error
+5. Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY, SIGNING_KEY_MISMATCH → error
      `permanent`, outcome `invalid_signature`) y comprobar que |ahora − time| ≤ 300 s (si no, STALE_REQUEST, outcome `stale_request`).
 6. Con L3: validar `data` contra el esquema de la petición. Falla → error `permanent` INVALID_SCHEMA con TODAS
      las rutas, el handler NO se invoca. outcome `invalid_schema`. (Modo `warn`: log y métrica, y se sigue.)
@@ -5268,7 +5580,7 @@ para un fallo que no se arregla esperando —el modo de fallo que la taxonomía 
 | Sin subject de respuesta (`nats pub` a mano) | **No se atiende**; log | — | `poison` |
 | JSON roto, falta una extensión, tipo equivocado, `specversion` desconocido | Error `permanent` con el código del sobre | los de [01-envelope.md §3.1](01-envelope.md) | `poison` |
 | `type` que no es el de la petición de esta operación | Error `permanent` | `INVALID_RPC_CALL` | `poison` |
-| Firma ausente, inválida o con clave desconocida (modo `require`) | Error `permanent` | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` | `invalid_signature` |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio (modo `require`) | Error `permanent` | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` | `invalid_signature` |
 | `time` a más de 300 s del reloj (modo `require`) | Error `permanent` | `STALE_REQUEST` | `stale_request` |
 | `data` que no cumple el esquema (L3) | Error `permanent`, **sin invocar al handler**; **todas** las rutas, **ningún valor** | `INVALID_SCHEMA` | `invalid_schema` |
 | La respuesta del handler no cumple su esquema (L3) | Error `permanent`: el fallo es **del que responde**, no de quien llama | `INVALID_SCHEMA` | `invalid_schema` |
@@ -5387,7 +5699,7 @@ cuál.
 | `data` no cumple el esquema de la petición o de la respuesta | `INVALID_SCHEMA` |
 | Clasificación fuera del enum | `INVALID_DATACLASSIFICATION` |
 | La ACL deniega la petición o la suscripción | `PERMISSION_DENIED` ([04-errors.md §5](04-errors.md)) |
-| Firma ausente, inválida o con clave desconocida | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` |
 | Sobre ilegible o incompleto | Los de [01-envelope.md §3.1](01-envelope.md) |
 
 `NOT_PROVISIONED` **no aplica**: no hay streams ni consumidores que aprovisionar. Un dueño sin permiso de
@@ -6058,8 +6370,8 @@ Y los que **solo existen en el borde** (no son códigos del protocolo ni de ning
 - **Cuerpo: 1 MiB** ([01-envelope.md §7](01-envelope.md)). Se comprueba **antes de leer**: un `Content-Length` mayor es `413` sin
   leer el cuerpo, **con `Connection: close` y cerrando el socket**. Medido (A-152): sin cerrarlo, Node **lee y descarta los
   52 428 800 bytes declarados** aunque ya haya respondido `413`; cerrando, lee 65 481. Sin `Content-Length` (*chunked*), se corta al
-  pasar el límite (A-152: a 9 090 bytes del límite). El **evento** también tiene 1 MiB y el sobre ocupa unos 425 bytes: un cuerpo de
-  1 047 673 bytes cabe y uno de 1 048 473, no (A-152), y es `413` igualmente.
+  pasar el límite (A-152: a 9 090 bytes del límite). El **evento** tiene su propio límite, 1 040 384 bytes ([01-envelope.md §7](01-envelope.md)), y
+  el sobre ocupa unos 425: un cuerpo de 1 039 800 bytes cabe y uno de 1 040 400, no, y es `413` igualmente.
 - **Peticiones por token**: un cubo de tokens por token (`requests` por `perSeconds`, con ráfaga), en memoria: con **N
   instancias**, N veces el límite. Al agotarse, `429` con `Retry-After`. Los webhooks, que no llevan token, tienen **su cubo por
   nombre de hook**.

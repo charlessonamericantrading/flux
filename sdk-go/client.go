@@ -330,6 +330,7 @@ type Bus struct {
 	// validate es nil en modo off: un servicio en L2 no compila ningún esquema.
 	validate *schemaValidator
 	metrics  MetricsSink
+	labels   *tenantLabels // el mismo sumidero que metrics
 
 	mu            sync.Mutex
 	subscriptions map[*Subscription]struct{}
@@ -353,6 +354,12 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	if err != nil {
 		return nil, err
 	}
+	if signer != nil && SigningKeyService(signer.KeyID()) != opts.Service {
+		return nil, &SigningKeyError{Message: fmt.Sprintf(
+			"Signing.KeyID = %q no es una clave de este servicio: DEBE ser %q. Quien verifica "+
+				"rechaza un evento firmado con la clave de otro (07-signing.md §5.2)",
+			signer.KeyID(), opts.Service+"-<n>")}
+	}
 	verifier, err := NewVerifier(opts.Signing, opts.Logger)
 	if err != nil {
 		return nil, err
@@ -369,6 +376,8 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	if metrics == nil {
 		metrics = NoMetrics{}
 	}
+	labels := newTenantLabels(metrics)
+	metrics = labels
 
 	natsOpts := []nats.Option{
 		nats.Name(opts.Service + "@" + opts.Environment),
@@ -420,6 +429,7 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 		verifier:      verifier,
 		validate:      validate,
 		metrics:       metrics,
+		labels:        labels,
 		subscriptions: make(map[*Subscription]struct{}),
 		ensured:       make(map[string]struct{}),
 	}, nil
@@ -452,6 +462,9 @@ func (b *Bus) forget(s *Subscription) {
 	b.mu.Lock()
 	delete(b.subscriptions, s)
 	b.mu.Unlock()
+	if b.labels != nil {
+		b.labels.forget(s.Durable)
+	}
 }
 
 // ─── publish ─────────────────────────────────────────────────────────────────
@@ -646,9 +659,15 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 
 	durable := cfg.durable
 	if durable == "" {
-		if durable, err = DurableName(b.opts.Service, subject); err != nil {
+		// Cada tenant, su consumidor: uno compartido se reparte los eventos.
+		if durable, err = DurableNameForTenant(b.opts.Service, subject, tenantFilter); err != nil {
 			return nil, err
 		}
+		label, err := DurableName(b.opts.Service, subject)
+		if err != nil {
+			return nil, err
+		}
+		b.labels.set(durable, label)
 	}
 	maxAckPending := cfg.maxAckPending
 	if maxAckPending == 0 {
@@ -670,6 +689,18 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 	}
 
 	stream := StreamName(parsed.Domain)
+	// Se mira ANTES de crear: CreateOrUpdate cambiaría el filtro de un durable de otro
+	// subject, y su suscripción dejaría de recibir sin que nada fallara (A-262).
+	existing, err := b.js.Consumer(ctx, stream, durable)
+	switch {
+	case errors.Is(err, jetstream.ErrConsumerNotFound): // no existe todavía
+	case err != nil:
+		return nil, fmt.Errorf("flux: no se pudo consultar el consumidor %q en %q: %w", durable, stream, err)
+	case existing.CachedInfo().Config.FilterSubject != subject:
+		return nil, &ConsumerConfigMismatchError{Durable: durable, Differences: []ConfigDifference{
+			{"filter_subject", subject, existing.CachedInfo().Config.FilterSubject},
+		}}
+	}
 	consumer, err := b.js.CreateOrUpdateConsumer(ctx, stream, requested)
 	if err != nil {
 		return nil, fmt.Errorf("flux: no se pudo crear el consumidor %q en %q: %w", durable, stream, err)
@@ -788,7 +819,11 @@ func equalDurations(a, b []time.Duration) bool {
 // No procede con un valor negativo —desactivado explícitamente— ni con el sumidero nulo:
 // sería una petición cada 15 s por consumidor para tirar el resultado.
 func (b *Bus) pendingPollInterval() time.Duration {
-	if _, mudo := b.metrics.(NoMetrics); mudo || b.metrics == nil {
+	sumidero := b.metrics
+	if t, ok := sumidero.(*tenantLabels); ok {
+		sumidero = t.MetricsSink
+	}
+	if _, mudo := sumidero.(NoMetrics); mudo || sumidero == nil {
 		return 0
 	}
 	switch {
@@ -902,9 +937,9 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 
 	// La firma se comprueba ANTES de invocar al handler: si el evento fue manipulado, su
 	// payload puede ser perfectamente válido y aun así no venir del productor que dice
-	// — 07-signing.md §5.1. En modo warn, Check registra y devuelve nil.
+	// — 07-signing.md §5.1. En modo warn se acepta, pero SE CUENTA (§7.1).
 	inicio := time.Now()
-	handlerErr := b.verify(event)
+	avisoFirma, handlerErr := b.verify(event)
 	// L3 al consumir: el evento es sintácticamente válido pero incumple su contrato.
 	// Reintentarlo dará exactamente el mismo resultado, así que la clasificación correcta
 	// es PERMANENT — y la declara el propio error (validation.go), no la política del
@@ -918,7 +953,12 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 	}
 	if handlerErr == nil {
 		_ = msg.Ack()
-		b.metrics.EventConsumed(subject, durable, ConsumeOK)
+		// Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
+		outcome := ConsumeOK
+		if avisoFirma != "" {
+			outcome = ConsumeInvalidSignature
+		}
+		b.metrics.EventConsumed(subject, durable, outcome)
 		b.metrics.HandlerDuration(subject, durable, time.Since(inicio).Seconds())
 		return
 	}
@@ -972,7 +1012,11 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 		return
 	}
 
-	b.metrics.EventConsumed(subject, durable, outcomeFor(reason, c.Code))
+	outcome := outcomeFor(reason, c.Code)
+	if avisoFirma != "" {
+		outcome = ConsumeInvalidSignature
+	}
+	b.metrics.EventConsumed(subject, durable, outcome)
 	b.metrics.EventDLQ(subject, durable, reason, c.Code)
 	b.metrics.HandlerDuration(subject, durable, time.Since(inicio).Seconds())
 
@@ -985,11 +1029,13 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 }
 
 // verify aplica la política de firma, o nil si la extensión está apagada.
-func (b *Bus) verify(event Event) error {
+//
+// El código no vacío es un aviso del modo warn: el evento se acepta, pero hay que contarlo.
+func (b *Bus) verify(event Event) (aviso string, err error) {
 	if b.verifier == nil {
-		return nil
+		return "", nil
 	}
-	return b.verifier.Check(event)
+	return b.verifier.CheckCode(event)
 }
 
 // outcomeFor traduce el motivo de DLQ al valor de la etiqueta `outcome`.
@@ -1000,7 +1046,7 @@ func (b *Bus) verify(event Event) error {
 // enum cerrado de 04-errors.md §1.
 func outcomeFor(reason DLQReason, code string) ConsumeOutcome {
 	switch code {
-	case "MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY":
+	case "MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY", "SIGNING_KEY_MISMATCH":
 		return ConsumeInvalidSignature
 	// Mismo motivo con la validación L3: "este consumidor rechaza el evento" y "el
 	// productor publica payloads que violan su contrato" son dos incidentes con dos
