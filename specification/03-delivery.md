@@ -307,7 +307,7 @@ si la conexión «está cerrada» no sirve: con reconexión indefinida no se cie
 | Situación | Qué hace el SDK |
 |---|---|
 | Sin conexión | Espera hasta 5 s y falla con `NOT_CONNECTED`. **NO DEBE** entregar el mensaje a una librería que lo guarde para después: el error sería falso (A-267, medido en Rust) |
-| El broker contesta que no (permiso, límites del stream, ningún stream captura el subject) | Falla: no está guardado |
+| El broker contesta que no (permiso, límites del stream, ningún stream captura el subject) | Falla: no está guardado. ⚠️ Un stream lleno (`discard: new`) contesta con **503** y `err_code` 10077: es un «no», y no el 503 de «ahora no puedo», que se repite (A-295) |
 | Se envió y el acuse no llega | **DEBE** repetirlo él mismo, con los **mismos bytes** y el **mismo `Nats-Msg-Id`**, hasta que el broker conteste. Un «duplicado» en el reintento es que el primero llegó |
 | Sigue sin contestar a los 60 s, o el servicio se cierra | Falla con `PUBLISH_UNKNOWN`, que dice que **puede** haberse publicado |
 
