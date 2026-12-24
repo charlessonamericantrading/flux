@@ -1032,14 +1032,17 @@ public final class FluxState {
                     Thread.currentThread().interrupt();
                     throw e;
                 }
-                msg.ack();
-                // Una vez por entrada: en `warn`, el aviso de firma ocupa el sitio del `ok` (07-signing.md §7.1).
-                bus.metrics.eventConsumed(subjectLabel, consumerLabel, decoded.signatureWarning
-                        ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE : MetricsSink.ConsumeOutcome.OK);
-                bus.metrics.handlerDuration(subjectLabel, consumerLabel, (System.nanoTime() - start) / 1e9);
             } catch (Throwable e) {
                 fail(msg, e, attempt, maxAttempts, msgTenant, key, revision, start, decoded, o);
+                return;
             }
+            // Fuera del `try`: una entrada ya procesada no es un fallo porque lo sea su `ack` o el sumidero de metricas. Y
+            // primero el `ack`, para que una metrica rota no impida confirmar.
+            msg.ack();
+            // Una vez por entrada: en `warn`, el aviso de firma ocupa el sitio del `ok` (07-signing.md §7.1).
+            bus.metrics.eventConsumed(subjectLabel, consumerLabel, decoded.signatureWarning
+                    ? MetricsSink.ConsumeOutcome.INVALID_SIGNATURE : MetricsSink.ConsumeOutcome.OK);
+            bus.metrics.handlerDuration(subjectLabel, consumerLabel, (System.nanoTime() - start) / 1e9);
         }
 
         private void fail(Message msg, Throwable e, int attempt, int maxAttempts, String msgTenant, String key, long revision,

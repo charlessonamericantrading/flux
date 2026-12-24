@@ -5,6 +5,7 @@
 package com.flux;
 
 import static com.flux.TestSupport.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.nats.client.api.StreamConfiguration;
@@ -36,6 +37,38 @@ class MetricasBusIntegrationTest {
                 ve(cliente, "flux_rpc_client_requests_total");
                 ve(cliente, "flux_rpc_duration_seconds");
                 await("la serie del que responde", 5_000, () -> dueno.render().contains("\nflux_rpc_server_requests_total{"));
+            }
+        }
+    }
+
+    /** El {@code ack} y las metricas van despues del handler: si fallan, la entrada ya esta procesada. */
+    @Test
+    void unSumideroQueLanzaNoConvierteEnFallidaUnaEntradaYaProcesada() throws Exception {
+        try (Broker b = Broker.start()) {
+            b.jsm.addStream(StreamConfiguration.builder().name("STATE_CLIENTES")
+                    .subjects("state.clientes.>").maxMessagesPerSubject(1).allowDirect(true).build());
+            MetricsSink roto = (MetricsSink) java.lang.reflect.Proxy.newProxyInstance(MetricsSink.class.getClassLoader(),
+                    new Class<?>[] {MetricsSink.class}, (proxy, metodo, args) -> {
+                        if (metodo.getName().equals("eventConsumed") && args[2] == MetricsSink.ConsumeOutcome.OK) {
+                            // PERMANENT: tratada como fallo del handler iria a la DLQ sin reintentos.
+                            throw new FluxErrors.PermanentException("sumidero roto");
+                        }
+                        return metodo.getDeclaringClass() == Object.class
+                                ? metodo.getName().equals("equals") ? proxy == args[0] : System.identityHashCode(proxy)
+                                : null;
+                    });
+            try (FluxBus crm = FluxBus.connect(b.options("crm-api").tenantId("acme"));
+                 FluxBus web = FluxBus.connect(b.options("web-api").tenantId("acme").metrics(roto))) {
+                crm.state().put("clientes.cliente.v1", "cli-1", Map.of("clienteId", "cli-1", "aggregateVersion", 1));
+                AtomicInteger vistos = new AtomicInteger();
+                web.state().watch("clientes.cliente.v1", (ctx, e, d) -> vistos.incrementAndGet());
+                await("el estado", 10_000, () -> vistos.get() == 1);
+                Thread.sleep(1_000);
+                var durable = b.consumer("STATE_CLIENTES", "web-api__state_clientes_cliente_v1__acme");
+                assertEquals(0, durable.getNumAckPending(), "confirmada: no se reentregara");
+                assertEquals(0, durable.getRedelivered());
+                assertEquals(1, vistos.get());
+                assertTrue(b.messages("DLQ_CLIENTES") <= 0, "nada en la DLQ");
             }
         }
     }
