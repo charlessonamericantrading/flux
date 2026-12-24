@@ -5,6 +5,7 @@ package com.flux;
 
 import static com.flux.TestSupport.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.flux.TestSupport.CapturingLogger;
@@ -142,6 +143,28 @@ class EntregaIntegrationTest {
             await("tras reabrir", 20_000, () -> ejecuciones.get() >= 3);
         }
     }
+    @Test
+    void subscribeRechazaUnDurableConDosFiltrosOSinNinguno() throws Exception {
+        try (Broker b = Broker.start(); FluxBus fact = FluxBus.connect(b.options("facturacion-api"))) {
+            String durable = "facturacion-api__pedidos_pedido_v1_creado";
+            fact.subscribe(CREADO, (ctx, e, d) -> { }).unsubscribe();
+            ConsumerConfiguration bueno = b.consumer("EVT_PEDIDOS", durable).getConsumerConfiguration();
+            for (List<String> filtros : List.of(List.of(CREADO, "pedidos.pedido.v1.cancelado"), List.<String>of())) {
+                b.jsm.deleteConsumer("EVT_PEDIDOS", durable);
+                ConsumerConfiguration.Builder c = ConsumerConfiguration.builder(bueno).filterSubject(null);
+                if (!filtros.isEmpty()) {
+                    c.filterSubjects(filtros);
+                }
+                b.jsm.addOrUpdateConsumer("EVT_PEDIDOS", c.build());
+                assertEquals(filtros.size(), b.consumer("EVT_PEDIDOS", durable).getConsumerConfiguration()
+                        .getFilterSubjects() == null ? 0
+                        : b.consumer("EVT_PEDIDOS", durable).getConsumerConfiguration().getFilterSubjects().size());
+                assertThrows(ConsumerConfigMismatchException.class, () -> fact.subscribe(CREADO, (ctx, e, d) -> { }),
+                        "filtros " + filtros);
+            }
+        }
+    }
+
     @Test
     void unDurableRecreadoConOtroFiltroNoSeConsume() throws Exception {
         CapturingLogger log = new CapturingLogger();

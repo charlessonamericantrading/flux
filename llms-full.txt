@@ -2170,6 +2170,13 @@ queda ninguna: el evento desaparecía de la cola sin estar en la DLQ, y el log d
 original: sin ella, un evento reproducido que falla otra vez en menos de 2 minutos se descarta por duplicado y su segundo fallo no
 queda en ninguna parte.
 
+### 3.2 Solo un fallo del handler es un fallo
+
+Cuando el handler termina bien, el evento **está procesado**. Lo que falle después —el `ack` que no sale porque se cortó la conexión, un
+contador de métricas del usuario que lanza— **NO DEBE** clasificarse como un fallo suyo: un evento cobrado acabaría en la DLQ, y alguien lo
+reproduciría (A-287). Un SDK **DEBE** confirmar primero, contar después, y dejar ambas cosas fuera de lo que clasifica errores. Si el `ack` no
+salió, el evento se reentrega, y eso lo absorbe la idempotencia.
+
 ## 4. La DLQ no es un cementerio
 
 Una DLQ que nadie mira es una pérdida de datos con pasos extra. El protocolo exige:

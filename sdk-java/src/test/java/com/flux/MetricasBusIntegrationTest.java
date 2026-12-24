@@ -47,16 +47,7 @@ class MetricasBusIntegrationTest {
         try (Broker b = Broker.start()) {
             b.jsm.addStream(StreamConfiguration.builder().name("STATE_CLIENTES")
                     .subjects("state.clientes.>").maxMessagesPerSubject(1).allowDirect(true).build());
-            MetricsSink roto = (MetricsSink) java.lang.reflect.Proxy.newProxyInstance(MetricsSink.class.getClassLoader(),
-                    new Class<?>[] {MetricsSink.class}, (proxy, metodo, args) -> {
-                        if (metodo.getName().equals("eventConsumed") && args[2] == MetricsSink.ConsumeOutcome.OK) {
-                            // PERMANENT: tratada como fallo del handler iria a la DLQ sin reintentos.
-                            throw new FluxErrors.PermanentException("sumidero roto");
-                        }
-                        return metodo.getDeclaringClass() == Object.class
-                                ? metodo.getName().equals("equals") ? proxy == args[0] : System.identityHashCode(proxy)
-                                : null;
-                    });
+            MetricsSink roto = roto();
             try (FluxBus crm = FluxBus.connect(b.options("crm-api").tenantId("acme"));
                  FluxBus web = FluxBus.connect(b.options("web-api").tenantId("acme").metrics(roto))) {
                 crm.state().put("clientes.cliente.v1", "cli-1", Map.of("clienteId", "cli-1", "aggregateVersion", 1));
@@ -70,6 +61,38 @@ class MetricasBusIntegrationTest {
                 assertEquals(1, vistos.get());
                 assertTrue(b.messages("DLQ_CLIENTES") <= 0, "nada en la DLQ");
             }
+        }
+    }
+
+    /** Lanza al contar un consumo con exito; todo lo demas lo ignora. PERMANENT: como fallo del handler iria a la DLQ. */
+    private static MetricsSink roto() {
+        return (MetricsSink) java.lang.reflect.Proxy.newProxyInstance(MetricsSink.class.getClassLoader(),
+                new Class<?>[] {MetricsSink.class}, (proxy, metodo, args) -> {
+                    if (metodo.getName().equals("eventConsumed") && args[2] == MetricsSink.ConsumeOutcome.OK) {
+                        throw new FluxErrors.PermanentException("sumidero roto");
+                    }
+                    return metodo.getDeclaringClass() == Object.class
+                            ? metodo.getName().equals("equals") ? proxy == args[0] : System.identityHashCode(proxy)
+                            : null;
+                });
+    }
+
+    @Test
+    void unSumideroQueLanzaNoConvierteEnFallidoUnEventoYaProcesado() throws Exception {
+        try (Broker b = Broker.start();
+             FluxBus pedidos = FluxBus.connect(b.options("pedidos-api"));
+             FluxBus fact = FluxBus.connect(b.options("facturacion-api").metrics(roto()))) {
+            AtomicInteger vistos = new AtomicInteger();
+            fact.subscribe("pedidos.pedido.v1.creado", (ctx, e, d) -> vistos.incrementAndGet());
+            pedidos.publish("pedidos.pedido.v1.creado", Map.of("v", 1));
+            pedidos.publish("pedidos.pedido.v1.creado", Map.of("v", 2));
+            await("los dos eventos", 10_000, () -> vistos.get() == 2);
+            Thread.sleep(1_000);
+            var durable = b.consumer("EVT_PEDIDOS", "facturacion-api__pedidos_pedido_v1_creado");
+            assertEquals(0, durable.getNumAckPending(), "confirmados antes de contar");
+            assertEquals(0, durable.getRedelivered());
+            assertEquals(2, vistos.get());
+            assertTrue(b.messages("DLQ_PEDIDOS") <= 0, "nada en la DLQ");
         }
     }
 

@@ -212,7 +212,7 @@ final class PullLoop {
         } catch (Throwable t) {
             // Un consumidor muerto con la conexion viva parece sano. El mensaje no se confirma: se deja reentregar.
             log.accept(System.Logger.Level.ERROR, "fallo inesperado despachando " + what + ": " + t
-                    + ". El mensaje no se confirma y sera reentregado.");
+                    + ". Si no llego a confirmarse, sera reentregado.");
         } finally {
             active = null;
         }
