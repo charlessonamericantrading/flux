@@ -156,6 +156,11 @@ bus = await flux.connect(
 - `"strict"`: suscribirse sin tenant configurado lanza `TenantIsolationError` **al
   arrancar**, antes de tocar el broker.
 
+Con filtro, **cada tenant tiene su propio consumidor** (`…__acme`): compartir uno reparte los
+eventos y cada copia perdería los de la otra. Declara el tenant en el manifiesto
+(`"consumes": [{ "subject": "…", "tenants": ["acme"] }]`) o la ACL no lo concede. Al estrenar
+consumidor se vuelve a recibir la historia del stream.
+
 El filtrado ocurre **antes** del handler: un evento de otro tenant se `ack`ea y se
 descarta — no es un fallo, no es para nosotros
 ([09-multitenancy.md §3](../specification/09-multitenancy.md)).

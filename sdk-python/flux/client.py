@@ -284,6 +284,9 @@ class FluxBus:
         self._classify = create_classifier(options.classifier)
         self._source = source_uri(options.environment, options.service)
         self._pumps: set[asyncio.Task[None]] = set()
+        # Durable → etiqueta de métricas (sin el tenant), y lo pendiente de cada uno.
+        self._labels: dict[str, str] = {}
+        self._pending: dict[tuple[str, str], int] = {}
         self._ensured: set[str] = set()
         self._metrics = options.metrics
         # Se construyen aquí y no por evento: parsear un PEM en la ruta caliente sería
@@ -433,11 +436,14 @@ class FluxBus:
         tenant_filter = resolve_tenant_filter(
             subject, self._opts.tenant_id, tenant_id, self._opts.tenant_isolation
         )
+        # Cada tenant, su consumidor: uno compartido se reparte los eventos. La etiqueta de
+        # las métricas va SIN el tenant, o cada tenant nuevo crearía series.
+        etiqueta = durable or durable_name(self._opts.service, subject)
+        durable = durable or durable_name(self._opts.service, subject, tenant_filter)
         await self._ensure_stream(parsed.domain)
         await self._ensure_dlq_stream(parsed.domain)
 
         stream = stream_name(parsed.domain)
-        durable = durable or durable_name(self._opts.service, subject)
 
         requested = ConsumerConfig(
             durable_name=durable,
@@ -463,6 +469,7 @@ class FluxBus:
             effective = (await self._js.consumer_info(stream, durable)).config
 
         self._assert_config_honored(durable, requested, effective)
+        self._labels[durable] = etiqueta
 
         psub = await self._js.pull_subscribe_bind(durable=durable, stream=stream)
 
@@ -493,6 +500,7 @@ class FluxBus:
 
         async def stop() -> None:
             stopped.set()
+            self._pending.pop((subject, durable), None)
             for tarea in tareas:
                 tarea.cancel()
             for tarea in tareas:
@@ -516,6 +524,12 @@ class FluxBus:
         Es la única defensa contra sobrescrituras silenciosas — 03-delivery.md §2.1.
         """
         diffs: list[tuple[str, Any, Any]] = []
+
+        # Un `durable` reutilizado para otro subject entrega los eventos del primero al
+        # handler del segundo, y los suyos no llegan nunca (A-262).
+        filtro = getattr(effective, "filter_subject", None)
+        if filtro != requested.filter_subject:
+            diffs.append(("filter_subject", requested.filter_subject, filtro))
 
         if effective.ack_wait is not None and not _same_duration(
             requested.ack_wait or 0, effective.ack_wait
@@ -595,6 +609,19 @@ class FluxBus:
             return None
         return ms / 1000
 
+    def _label(self, durable: str) -> str:
+        """El valor de `consumer` en las métricas: el durable sin el tenant."""
+        return self._labels.get(durable, durable)
+
+    def _report_pending(self, subject: str, durable: str, pending: int) -> None:
+        """Suma los durables que comparten etiqueta: uno por tenant en el mismo proceso."""
+        label = self._label(durable)
+        self._pending[(subject, durable)] = pending
+        total = sum(
+            n for (s, d), n in self._pending.items() if s == subject and self._label(d) == label
+        )
+        self._metrics.consumer_pending(subject, label, total)
+
     async def _poll_pending(
         self,
         stream: str,
@@ -624,7 +651,7 @@ class FluxBus:
 
             try:
                 info = await self._js.consumer_info(stream, durable)
-                self._metrics.consumer_pending(subject, durable, info.num_pending)
+                self._report_pending(subject, durable, info.num_pending)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -651,7 +678,7 @@ class FluxBus:
         # es exactamente lo contrario de la señal que hace falta (08-observability.md
         # §2.3). Por eso el SDK usa las dos fuentes.
         if pending is not None:
-            self._metrics.consumer_pending(subject, durable, pending)
+            self._report_pending(subject, durable, pending)
 
         # POISON se detecta antes del handler: el mensaje no es interpretable, así que
         # el handler nunca llega a verlo — 04-errors.md §1.3.
@@ -661,8 +688,8 @@ class FluxBus:
             err = e if isinstance(e, PoisonError) else PoisonError(str(e), cause=e)
             if self._opts.on_poison is not None:
                 self._opts.on_poison(PoisonInfo(subject=subject, error=err, raw=m.data))
-            self._metrics.event_consumed(subject, durable, "poison")
-            self._metrics.event_dlq(subject, durable, "poison", err.code or "POISON")
+            self._metrics.event_consumed(subject, self._label(durable), "poison")
+            self._metrics.event_dlq(subject, self._label(durable), "poison", err.code or "POISON")
             self._log("error", "[flux] POISON en %s: %s", subject, err)
             if await self._safely_send_raw_to_dlq(subject, m.data, durable, str(err)):
                 await m.term()
@@ -698,8 +725,8 @@ class FluxBus:
                 if inspect.isawaitable(result):
                     await result
             await m.ack()
-            self._metrics.event_consumed(subject, durable, "ok")
-            self._metrics.handler_duration(subject, durable, time.monotonic() - inicio)
+            self._metrics.event_consumed(subject, self._label(durable), "ok")
+            self._metrics.handler_duration(subject, self._label(durable), time.monotonic() - inicio)
         except asyncio.CancelledError:
             # El SDK se está cerrando: ni ack ni term. El mensaje se reentregará, que es
             # exactamente el caso que cubre la idempotencia del consumidor.
@@ -730,7 +757,7 @@ class FluxBus:
                     budget,
                     delay_ms,
                 )
-                self._metrics.event_retried(subject, durable, attempt)
+                self._metrics.event_retried(subject, self._label(durable), attempt)
                 # ⚠️ El delay solo se honra en la PRIMERA reentrega: con `backoff`
                 # configurado —y flux lo configura siempre— JetStream manda el array a
                 # partir de la segunda y lo ignora sin avisar (03-delivery.md §2.2).
@@ -772,9 +799,9 @@ class FluxBus:
                 outcome = "invalid_signature"
             elif c.code in _SCHEMA_CODES:
                 outcome = "invalid_schema"
-            self._metrics.event_consumed(subject, durable, outcome)
-            self._metrics.event_dlq(subject, durable, reason, c.code)
-            self._metrics.handler_duration(subject, durable, time.monotonic() - inicio)
+            self._metrics.event_consumed(subject, self._label(durable), outcome)
+            self._metrics.event_dlq(subject, self._label(durable), reason, c.code)
+            self._metrics.handler_duration(subject, self._label(durable), time.monotonic() - inicio)
 
             if self._opts.on_dlq is not None:
                 self._opts.on_dlq(DlqInfo(subject=subject, event=event, classification=c))
