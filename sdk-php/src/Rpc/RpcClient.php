@@ -132,8 +132,9 @@ final class RpcClient
         while (true) {
             $attempt++;
             try {
-                $out = $this->attempt($prep);
-                $this->clientRequest($prep->operation, 'ok');
+                $schemaWarned = $prep->schemaWarned;
+                $out = $this->attempt($prep, $schemaWarned);
+                $this->clientRequest($prep->operation, $schemaWarned ? 'invalid_schema' : 'ok');
                 $this->duration($prep->operation, 'client', microtime(true) - $start);
 
                 return $out;
@@ -205,14 +206,17 @@ final class RpcClient
         );
 
         // L3: la petición contra su esquema, ANTES de abrir nada: reporta TODAS las rutas y ningún valor.
+        $schemaWarned = false;
         if ($this->validator !== null) {
             $fallo = $this->validator->check($event, $p->operation);
             if ($fallo !== null) {
-                $this->clientRequest($p->operation, 'invalid_schema');
                 if ($this->validator->isStrict()) {
+                    $this->clientRequest($p->operation, 'invalid_schema');
+
                     throw $this->asRpcSchemaError($fallo, 'petición', $p->operation);
                 }
                 $this->validator->validate($event, $p->operation); // `warn`: lo registra la propia validación, y se sigue
+                $schemaWarned = true;
             }
         }
 
@@ -225,7 +229,7 @@ final class RpcClient
             throw $e;
         }
 
-        return new RpcPrepared($p->operation, 'rpc.' . $p->operation, $bytes, $event, $this->schemaFor($p->operation, 'reply'), $timeout, $retries);
+        return new RpcPrepared($p->operation, 'rpc.' . $p->operation, $bytes, $event, $this->schemaFor($p->operation, 'reply'), $timeout, $retries, $schemaWarned);
     }
 
     /**
@@ -234,7 +238,7 @@ final class RpcClient
      *
      * @return array<string,mixed>
      */
-    private function attempt(RpcPrepared $p): array
+    private function attempt(RpcPrepared $p, bool &$schemaWarned): array
     {
         // La conexión compite el `-ERR` con la respuesta (`Connection::awaitReply`): una denegación llega en milisegundos y no se ve como un
         // `RPC_TIMEOUT` (RETRYABLE) que el handler que llama reintentaría 51 minutos para algo que nunca va a funcionar (§7.1).
@@ -287,7 +291,7 @@ final class RpcClient
                     throw $this->asRpcSchemaError($fallo, 'respuesta', $p->operation);
                 }
                 $this->options->logger?->warning('[flux] ' . $fallo->getMessage());
-                $this->clientRequest($p->operation, 'invalid_schema');
+                $schemaWarned = true;
             }
         }
 
@@ -641,6 +645,7 @@ final class RpcClient
 
         // 6. Con L3: `data` contra el esquema de la petición. Falla → error `permanent` INVALID_SCHEMA con TODAS las rutas.
         $v = $this->validator;
+        $schemaWarned = false;
         if ($v !== null) {
             $fallo = $v->checkData($r->requestUri, $event->data, $op);
             if ($fallo !== null) {
@@ -654,7 +659,7 @@ final class RpcClient
                 }
                 // `warn`: queda en el log y en la métrica, y el handler SE EJECUTA.
                 $this->options->logger?->warning('[flux] ' . $fallo->getMessage());
-                $this->serverRequest($op, 'invalid_schema');
+                $schemaWarned = true;
             }
         }
 
@@ -694,7 +699,7 @@ final class RpcClient
                     return 'invalid_schema';
                 }
                 $this->options->logger?->warning('[flux] ' . $fallo->getMessage());
-                $this->serverRequest($op, 'invalid_schema');
+                $schemaWarned = true;
             }
         }
 
@@ -721,7 +726,7 @@ final class RpcClient
         }
         $this->publishReply($reply, $bytes, $op);
 
-        return 'ok';
+        return $schemaWarned ? 'invalid_schema' : 'ok';
     }
 
     /**

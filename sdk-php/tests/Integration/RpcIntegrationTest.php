@@ -630,6 +630,25 @@ final class RpcIntegrationTest extends BrokerTestCase
         self::assertStringContainsString('outcome="invalid_schema"} 1', $stats['metrics']);
     }
 
+    /** 08-observability.md §2.5: en `warn` la llamada sigue, y `invalid_schema` ocupa el sitio del `ok`: una cuenta, no dos. */
+    public function testL3EnWarnCuentaInvalidSchemaUnaVez(): void
+    {
+        $bundle = dirname(__DIR__, 3) . '/schemas/bundle.json';
+        $w = $this->worker([self::OP => 'echo'], ['bundle' => $bundle, 'validation' => 'warn']);
+        $w->waitLine('ready');
+        $metricas = new \Flux\Metrics\InMemoryMetrics();
+        $caller = $this->bus('pedidos-api', [
+            'validation' => new ValidationOptions(ValidationMode::Warn, SchemaBundle::fromFile($bundle)),
+            'schemaBaseUrl' => null,
+            'metrics' => $metricas,
+        ]);
+        $caller->request(self::OP, ['clienteId' => 'cli-1']);
+        foreach (['client' => $metricas->render(), 'server' => $w->stopAndStats()['metrics']] as $quien => $texto) {
+            self::assertStringContainsString("flux_rpc_{$quien}_requests_total{operation=\"" . self::OP . '",outcome="invalid_schema"} 1', $texto);
+            self::assertStringNotContainsString('outcome="ok"', $texto);
+        }
+    }
+
     public function testL3UnaPeticionQueNoCumpleSuEsquemaNoInvocaAlHandlerDeQuienResponde(): void
     {
         $bundle = dirname(__DIR__, 3) . '/schemas/bundle.json';

@@ -17,6 +17,8 @@ final readonly class RpcPrepared
         public string $replyUri,
         public int $timeoutMs,
         public int $retries,
+        /** En `warn`, la petición incumple su esquema: la llamada cuenta `invalid_schema` en vez de `ok`. */
+        public bool $schemaWarned,
     ) {
     }
 }
