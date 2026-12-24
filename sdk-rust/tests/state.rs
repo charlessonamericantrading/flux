@@ -3713,13 +3713,14 @@ async fn varios_servidores_la_reconexion_usa_la_lista() {
     // Mata el servidor al que está conectado.
     let _ = cae.child.kill();
     let _ = cae.child.wait();
+    // Los dos lados: el servidor lista al cliente con su CONNECT, y el cliente se da por conectado un
+    // instante después, con el PONG.
     espera(
-        || conectado(queda),
+        || conectado(queda) && bus.is_connected(),
         Duration::from_secs(20),
-        "el cliente debe reconectarse al otro servidor de la lista",
+        "el cliente debe reconectarse al otro servidor de la lista, y saberlo",
     )
     .await;
-    assert!(bus.is_connected());
     // Y sigue sirviendo: publica por JetStream en el que queda (sin streams de estado: crea uno de eventos).
     let ops = Ops::new(&format!(
         "nats://127.0.0.1:{}",
