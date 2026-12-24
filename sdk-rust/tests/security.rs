@@ -89,6 +89,22 @@ macro_rules! broker_bin {
 static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
 static NEXT_DIR: AtomicU16 = AtomicU16::new(0);
 
+/// ¿Contesta un `nats-server` en `port`? Se exige su saludo: que la conexión se abra no prueba que sea él.
+/// El sondeo de otra prueba puede seguir escuchando ahí un instante (lo hereda el proceso que está
+/// lanzando) y entonces el primer cliente recibía «connection refused».
+fn saluda(port: u16) -> bool {
+    use std::io::Read;
+    let plazo = Duration::from_millis(500);
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), plazo)
+    else {
+        return false;
+    };
+    let mut saludo = [0u8; 5];
+    c.set_read_timeout(Some(plazo)).is_ok()
+        && c.read_exact(&mut saludo).is_ok()
+        && &saludo == b"INFO "
+}
+
 /// Un puerto libre del rango propio. Se comprueba con un `bind` real: otros procesos usan
 /// otros rangos, pero un servidor anterior que no terminó de morir no debe romper este.
 fn free_port() -> u16 {
@@ -174,12 +190,7 @@ impl Broker {
 
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if std::net::TcpStream::connect_timeout(
-                &([127, 0, 0, 1], port).into(),
-                Duration::from_millis(200),
-            )
-            .is_ok()
-            {
+            if saluda(port) {
                 break;
             }
             if let Ok(Some(status)) = child.try_wait() {

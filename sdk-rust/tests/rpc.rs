@@ -139,15 +139,26 @@ fn temp_dir(prefijo: &str) -> PathBuf {
     dir
 }
 
+/// ¿Contesta un `nats-server` en `port`? Se exige su saludo: que la conexión se abra no prueba que sea él.
+/// El sondeo de otra prueba puede seguir escuchando ahí un instante (lo hereda el proceso que está
+/// lanzando) y entonces el primer cliente recibía «connection refused».
+fn saluda(port: u16) -> bool {
+    use std::io::Read;
+    let plazo = Duration::from_millis(500);
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), plazo)
+    else {
+        return false;
+    };
+    let mut saludo = [0u8; 5];
+    c.set_read_timeout(Some(plazo)).is_ok()
+        && c.read_exact(&mut saludo).is_ok()
+        && &saludo == b"INFO "
+}
+
 fn espera_puerto(child: &mut Child, port: u16, dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if std::net::TcpStream::connect_timeout(
-            &([127, 0, 0, 1], port).into(),
-            Duration::from_millis(200),
-        )
-        .is_ok()
-        {
+        if saluda(port) {
             return;
         }
         if let Ok(Some(status)) = child.try_wait() {
