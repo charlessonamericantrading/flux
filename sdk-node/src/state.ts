@@ -1165,9 +1165,6 @@ export class StateClient {
       await runWithContext(contextFromEvent(event), async () =>
         w.handler(entry, { ack: () => {}, attempt, maxAttempts, subject: m.subject, contract: w.contract }),
       );
-      m.ack();
-      h.metrics.eventConsumed(w.subjectLabel, w.consumerLabel, avisoFirma ? "invalid_signature" : "ok");
-      h.metrics.handlerDuration(w.subjectLabel, w.consumerLabel, (Date.now() - inicio) / 1000);
     } catch (e) {
       const c = h.classify(e);
       const budget = Math.min(maxAttempts, c.maxAttempts ?? maxAttempts);
@@ -1242,7 +1239,12 @@ export class StateClient {
       h.metrics.handlerDuration(w.subjectLabel, w.consumerLabel, (Date.now() - inicio) / 1000);
       h.options.onDlq?.({ subject: m.subject, event: dlqEvent, classification: c });
       m.term();
+      return;
     }
+    // Fuera del `try`: ni un ACK que no sale ni una métrica que lanza son un fallo del handler.
+    m.ack();
+    h.metrics.eventConsumed(w.subjectLabel, w.consumerLabel, avisoFirma ? "invalid_signature" : "ok");
+    h.metrics.handlerDuration(w.subjectLabel, w.consumerLabel, (Date.now() - inicio) / 1000);
   }
 
   /**
