@@ -258,13 +258,14 @@ def test_al_parar_se_devuelve_lo_pedido_sin_empezar():
 def test_al_parar_se_devuelve_tambien_lo_que_aun_viaja():
     async def caso():
         async with servidor() as srv, bus(srv) as b, crudo(srv) as nc:
-            for vuelta in range(10):
+            # La carrera no sale siempre: con la baja de `drain()` sola, más vueltas la enseñan antes.
+            for vuelta in range(40):
                 entregado = []
                 sub = await b.subscribe(SUBJECT, _apunta(entregado, 0.001))
                 await _publica(b, vuelta * 30, vuelta * 30 + 5)
                 await until(lambda: entregado)
                 publicando = asyncio.create_task(_publica(b, vuelta * 30 + 5, vuelta * 30 + 30))
-                await asyncio.sleep(0.002 * vuelta)
+                await asyncio.sleep(0.002 * (vuelta % 10))
                 await sub.unsubscribe()
                 await publicando
                 resto = []

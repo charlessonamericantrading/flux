@@ -46,6 +46,27 @@ def test_sin_conexion_falla_a_los_5_s_y_no_se_publica_al_volver():
     asyncio.run(caso())
 
 
+def test_si_se_cae_entre_mirar_la_conexion_y_enviar_tampoco_se_guarda(monkeypatch):
+    async def caso():
+        async with servidor() as srv, bus(srv) as b:
+            await b.publish(SUBJECT, DATOS)
+
+            async def cree_que_hay_conexion(*_):
+                return True
+
+            monkeypatch.setattr(flux.publish, "wait_connected", cree_que_hay_conexion)
+            srv.stop()
+            await until(lambda: not b.connected)
+            await _falla_con(b.publish(SUBJECT, DATOS), "NOT_CONNECTED")
+            srv.start()
+            await until(lambda: b.connected, 10)
+            await asyncio.sleep(0.5)
+            async with crudo(srv) as nc:
+                assert await cuantos(nc, STREAM) == 1
+
+    asyncio.run(caso())
+
+
 def test_si_la_conexion_vuelve_antes_de_5_s_se_publica():
     async def caso():
         async with servidor() as srv, bus(srv) as b:

@@ -10,7 +10,6 @@ import pytest
 
 pytest.importorskip("nats", reason="necesita nats-py")
 
-from broker import until  # noqa: E402
 from flux.classify import ClassifierOptions  # noqa: E402
 from flux.errors import PermanentError, RetryableError  # noqa: E402
 from flux.metrics import InMemoryMetrics  # noqa: E402
@@ -90,18 +89,24 @@ def test_metricas_avisos_y_reglas_que_lanzan_no_cambian_que_pasa_con_un_evento(a
                     js = nc.jetstream()
                     await js.publish(SUBJECT, b"esto no es un evento")
 
+                    esperado = {"bien": 1, "permanente": 1, "desconocido": 1, "reintento": 2}
+
+                    # No basta con «nada pendiente»: el broker cuenta lo recién publicado con retraso.
                     async def resuelto():
                         i = await js.consumer_info(STREAM, DURABLE)
-                        return i.num_pending + i.num_ack_pending == 0
+                        return (
+                            veces == esperado
+                            and len(avisos) == 3
+                            and i.num_pending + i.num_ack_pending == 0
+                        )
 
                     for _ in range(200):
                         if await resuelto():
                             break
                         await asyncio.sleep(0.05)
-                    assert await resuelto(), registro.lineas
-                    assert veces == {"bien": 1, "permanente": 1, "desconocido": 1, "reintento": 2}
+                    assert veces == esperado, registro.lineas
                     assert await cuantos(nc, DLQ_STREAM) == 3, registro.lineas
-                    await until(lambda: len(avisos) == 3)
+                    assert await resuelto(), registro.lineas
         assert sorted(avisos) == ["dlq", "dlq", "poison"]
         assert registro.dice(ROTO)
         # Una línea la primera vez y luego una de cada mil, no una por evento.
