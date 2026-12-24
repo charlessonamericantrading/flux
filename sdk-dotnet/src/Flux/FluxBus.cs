@@ -391,6 +391,7 @@ public sealed class FluxBus : IAsyncDisposable
     private readonly string _inboxPrefix;
     private readonly ConcurrentDictionary<object, Func<Task>> _tracked = new();
     private volatile bool _closing;
+    private int _down;
 
     private FluxBus(
         NatsConnection connection,
@@ -408,6 +409,9 @@ public sealed class FluxBus : IAsyncDisposable
         _metrics = new TenantLabels(options.Metrics ?? NoMetrics.Instance);
         _source = Protocol.SourceUri(options.Environment, options.Service);
         _metrics.ConnectionState(Flux.ConnectionState.Connected);
+        _connection.ConnectionDisconnected += OnDisconnected;
+        _connection.ReconnectFailed += OnReconnectFailed;
+        _connection.ConnectionOpened += OnReconnected;
         _denials.Recorded += ReportDenial;
         State = new StateClient(this);
         Rpc = new RpcClient(this);
@@ -659,6 +663,45 @@ public sealed class FluxBus : IAsyncDisposable
     /// 03-delivery.md §6.
     /// </summary>
     public bool Connected => _connection.ConnectionState == NatsConnectionState.Open;
+
+    // Un aviso por caída y otro por vuelta; la métrica, en cada cambio — 08-observability.md §2.1.
+    private ValueTask OnDisconnected(object? sender, NatsEventArgs e)
+    {
+        if (!_closing)
+        {
+            _metrics.ConnectionState(Flux.ConnectionState.Disconnected);
+            if (Interlocked.Exchange(ref _down, 1) == 0)
+            {
+                _options.Logger?.Warn("[flux] se perdió la conexión con el broker; se reintenta sin límite.");
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private ValueTask OnReconnectFailed(object? sender, NatsEventArgs e)
+    {
+        if (!_closing)
+        {
+            _metrics.ConnectionState(Flux.ConnectionState.Reconnecting);
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private ValueTask OnReconnected(object? sender, NatsEventArgs e)
+    {
+        if (!_closing)
+        {
+            _metrics.ConnectionState(Flux.ConnectionState.Connected);
+            if (Interlocked.Exchange(ref _down, 0) == 1)
+            {
+                _options.Logger?.Warn("[flux] conexión con el broker recuperada.");
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
 
     private async Task WaitConnectedAsync(string subject, CancellationToken cancellationToken)
     {

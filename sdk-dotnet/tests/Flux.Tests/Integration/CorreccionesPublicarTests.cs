@@ -115,4 +115,39 @@ public partial class CorreccionesTests
         Assert.InRange(t.ElapsedMilliseconds, 0, 3000);
         Assert.DoesNotContain(log.Lines, l => l.Contains("sin acuse", StringComparison.Ordinal));
     }
+
+    // ─── F: el estado de la conexión ─────────────────────────────────────────
+
+    [BrokerFact]
+    public async Task F_ElEstadoDeLaConexionCambiaConCadaCaidaYVuelta_YCerrarTerminaSinBroker()
+    {
+        var dir = Directory.CreateTempSubdirectory("flux-disco-").FullName;
+        var broker = await BrokerConDisco(null, dir);
+        await using (var preparar = Abrir(broker))
+        {
+            await preparar.Js.CreateStreamAsync(new StreamConfig(Stream, ["pedidos.>"]) { AllowMsgTTL = true });
+        }
+
+        var log = new CapturingLogger();
+        var metricas = new InMemoryMetrics();
+        var bus = await FluxBus.ConnectAsync(Opciones(broker) with { Logger = log, Metrics = metricas });
+        await bus.SubscribeAsync(Subject, Nada);
+        double Valor() => metricas.Gauges().Single(g => g.Key.StartsWith("flux_connection_state", StringComparison.Ordinal)).Value;
+        Assert.Equal(1, Valor());
+
+        await broker.StopAsync();
+        Assert.True(await EsperarAsync(() => !bus.Connected && Valor() is 0 or 2), $"quedó en {Valor()}");
+        await using (await BrokerConDisco(broker.Port, dir))
+        {
+            Assert.True(await EsperarAsync(() => bus.Connected && Valor() == 1), $"quedó en {Valor()}");
+        }
+
+        Assert.True(await EsperarAsync(() => Valor() is 0 or 2), $"la segunda caída no se ve: {Valor()}");
+        Assert.Equal(2, log.Lines.Count(l => l.Contains("se perdió la conexión", StringComparison.Ordinal)));
+        Assert.Single(log.Lines, l => l.Contains("recuperada", StringComparison.Ordinal));
+
+        var t = Stopwatch.StartNew();
+        await bus.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.InRange(t.ElapsedMilliseconds, 0, 8000);
+    }
 }
