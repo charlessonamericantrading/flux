@@ -169,6 +169,19 @@ public static class Protocol
     /// </summary>
     public static readonly TimeSpan DuplicateWindow = TimeSpan.FromMinutes(2);
 
+    /// <summary>Cabecera con la que un evento sensible caduca antes que su stream — 06-security.md §5.</summary>
+    public const string TtlHeader = "Nats-TTL";
+
+    /// <summary>Segundos que vive un evento de esa clasificación, o <see langword="null"/> si basta con la edad del stream.</summary>
+    /// <param name="classification">La clasificación del evento.</param>
+    /// <returns>Los segundos, o <see langword="null"/>.</returns>
+    public static int? TtlSeconds(DataClassification? classification) => classification switch
+    {
+        DataClassification.Confidential => 604_800,
+        DataClassification.Restricted => 86_400,
+        _ => null,
+    };
+
     // ─── Naming ──────────────────────────────────────────────────────────────
 
     /// <summary>Valida <c>&lt;dominio&gt;.&lt;agregado&gt;.v&lt;major&gt;.&lt;evento&gt;</c> — 02-naming.md §1.</summary>

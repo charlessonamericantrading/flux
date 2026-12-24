@@ -437,8 +437,9 @@ public sealed class FluxBus : IAsyncDisposable
 
     internal void Untrack(object key) => _tracked.TryRemove(key, out _);
 
+    /// <summary>La DLQ de estado: sin <c>Nats-TTL</c>, porque su entrada no lleva el dato.</summary>
     internal Task PublishToDlqRawAsync(string dlqSubject, FluxEvent dlqEvent, string msgId, CancellationToken cancellationToken) =>
-        PublishToDlqAsync(dlqSubject[4..], dlqEvent, msgId, cancellationToken);
+        PublishToDlqAsync(dlqSubject[4..], dlqEvent, msgId, caduca: false, cancellationToken);
 
     /// <summary>
     /// Abre la conexión al bus.
@@ -767,11 +768,17 @@ public sealed class FluxBus : IAsyncDisposable
                     subject: subject,
                     data: payload,
                     opts: new NatsJSPubOpts { MsgId = evento.Id },
+                    headers: TtlHeaders(evento.DataClassification),
                     cancellationToken: token).AsTask(),
                 "publicar el evento",
                 cancellationToken).ConfigureAwait(false);
 
             ack.EnsureSuccess();
+        }
+        catch (NatsJSApiException e) when (e.Error.ErrCode == TtlDisabled)
+        {
+            _metrics.EventPublished(subject, PublishOutcome.Error);
+            throw TtlNotProvisioned(Protocol.StreamName(parsed.Domain), evento, e);
         }
         catch
         {
@@ -1133,7 +1140,7 @@ public sealed class FluxBus : IAsyncDisposable
 
         try
         {
-            await PublishToDlqAsync(subject, dlqEvent, "dlq-" + evento.Id + "-" + durable, cancellationToken)
+            await PublishToDlqAsync(subject, dlqEvent, "dlq-" + evento.Id + "-" + durable, caduca: true, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (Exception e)
@@ -1229,9 +1236,11 @@ public sealed class FluxBus : IAsyncDisposable
         string subject,
         FluxEvent dlqEvent,
         string msgId,
+        bool caduca,
         CancellationToken cancellationToken)
     {
         var payload = Envelope.Serialize(dlqEvent);
+        var headers = caduca ? TtlHeaders(dlqEvent.DataClassification) : null;
         var dlqSubject = Protocol.DlqSubject(subject);
         try
         {
@@ -1243,6 +1252,7 @@ public sealed class FluxBus : IAsyncDisposable
                     // El msgID incluye el consumidor: dos consumidores distintos del mismo evento
                     // producen dos entradas de DLQ, y son dos hechos distintos.
                     opts: new NatsJSPubOpts { MsgId = msgId },
+                    headers: headers,
                     cancellationToken: token).AsTask(),
                 "enrutar el evento a la DLQ",
                 cancellationToken).ConfigureAwait(false);
@@ -1253,6 +1263,57 @@ public sealed class FluxBus : IAsyncDisposable
             // NATS.Net lanza donde Node y Rust devuelven `duplicate: true`. Un duplicado aquí NO es un fallo: es la reentrega de un mensaje
             // cuya entrada de DLQ ya se guardó y cuyo `term()` no llegó a confirmarse. Tratarlo como error lo dejaría sin terminar
             // y se reentregaría hasta `max_deliver` con la DLQ ya escrita.
+        }
+        catch (NatsJSApiException e) when (e.Error.ErrCode == TtlDisabled)
+        {
+            throw TtlNotProvisioned(Protocol.DlqStreamName(Protocol.ParseSubject(subject).Domain), dlqEvent, e);
+        }
+    }
+
+    /// <summary>10166: el stream no tiene <c>allow_msg_ttl</c> y el broker rechaza el mensaje (A-260).</summary>
+    private const int TtlDisabled = 10166;
+
+    private static NatsHeaders? TtlHeaders(DataClassification? classification) =>
+        Protocol.TtlSeconds(classification) is { } s
+            ? new NatsHeaders { [Protocol.TtlHeader] = s.ToString(CultureInfo.InvariantCulture) }
+            : null;
+
+    // No se publica sin la cabecera: sería guardar 30 días lo que se prometió guardar 7.
+    private NotProvisionedException TtlNotProvisioned(string stream, FluxEvent evento, Exception causa) =>
+        new(
+            ResourceKind.Stream,
+            stream,
+            null,
+            _options.Service,
+            "$JS.API.STREAM.UPDATE." + stream,
+            causa,
+            $"el stream \"{stream}\" no admite caducidad por mensaje (`allow_msg_ttl`), y un evento " +
+            $"`{evento.DataClassification?.ToString().ToLowerInvariant()}` debe borrarse a las " +
+            $"{Protocol.TtlSeconds(evento.DataClassification) / 3600} h (06-security.md §5). No se ha guardado. " +
+            "Actualízalo con `flux provision <services.json>`, con credenciales de operación; no toca los mensajes que ya tiene.");
+
+    /// <summary>La clasificación que declara un cuerpo que no es un evento válido, si se puede leer.</summary>
+    private static DataClassification? DeclaredClassification(byte[] raw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("dataclassification", out var c) &&
+                   c.ValueKind == JsonValueKind.String
+                ? c.GetString() switch
+                {
+                    "public" => DataClassification.Public,
+                    "internal" => DataClassification.Internal,
+                    "confidential" => DataClassification.Confidential,
+                    "restricted" => DataClassification.Restricted,
+                    _ => null,
+                }
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 
@@ -1301,7 +1362,8 @@ public sealed class FluxBus : IAsyncDisposable
             CorrelationId = eventId,
             TenantId = "system",
             ProducerVersion = _options.Version,
-            DataClassification = DataClassification.Internal,
+            // Lleva el cuerpo entero, así que hereda lo que diga de sí mismo; si no lo dice, puede ser también PII.
+            DataClassification = DeclaredClassification(raw) ?? DataClassification.Confidential,
             DlqReason = DlqReason.Poison,
             DlqAttempts = 1,
             DlqConsumer = consumer,
@@ -1310,7 +1372,7 @@ public sealed class FluxBus : IAsyncDisposable
             Data = data,
         };
 
-        await PublishToDlqAsync(subject, envelope, "poison-" + eventId, cancellationToken).ConfigureAwait(false);
+        await PublishToDlqAsync(subject, envelope, "poison-" + eventId, caduca: true, cancellationToken).ConfigureAwait(false);
     }
 
     // ─── provisión de streams ────────────────────────────────────────────────
@@ -1331,6 +1393,8 @@ public sealed class FluxBus : IAsyncDisposable
                 // Duplicates solo aplica a PUBLICACIONES. Ver Protocol.DuplicateWindow.
                 DuplicateWindow = Protocol.DuplicateWindow,
                 NumReplicas = _options.StreamReplicas,
+                // Sin esto el broker rechaza un evento `confidential` — 06-security.md §5.
+                AllowMsgTTL = true,
             },
             cancellationToken);
     }
@@ -1350,6 +1414,8 @@ public sealed class FluxBus : IAsyncDisposable
                 // Más larga a propósito: la DLQ es material forense — 02-naming.md §3.3.
                 MaxAge = Protocol.DlqStreamMaxAge,
                 NumReplicas = _options.StreamReplicas,
+                // Sin esto el broker rechaza un evento `confidential` — 06-security.md §5.
+                AllowMsgTTL = true,
             },
             cancellationToken);
     }

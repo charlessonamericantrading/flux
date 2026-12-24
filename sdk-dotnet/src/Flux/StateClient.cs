@@ -852,6 +852,8 @@ public sealed class StateClient
                             Discard = StreamConfigDiscard.Old,
                             MaxAge = Protocol.DlqStreamMaxAge,
                             NumReplicas = o.StreamReplicas,
+                            // La comparten los eventos muertos, que sí caducan — 06-security.md §5.
+                            AllowMsgTTL = true,
                         },
                         token).AsTask(),
                     "crear el stream `" + name + "`",
