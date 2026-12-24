@@ -28,7 +28,7 @@ const MUTANTES = [
   { id: "primera-conexion-de-la-libreria", que: "esperar al broker con `connectReconnectOnConnect` en vez del bucle propio (A-200): se cuelga ante lo que esperar no arregla",
     archivo: "FluxBus.java", de: "return Nats.connect(built);", a: "return Nats.connectReconnectOnConnect(built);", pruebas: ["TlsIntegrationTest#caQueNoFirmo"], cuelga: true },
   { id: "auth-como-transitorio", que: "una credencial rechazada se reintenta en vez de fallar con CONNECTION_REJECTED",
-    archivo: "Security.java", de: "if (thrown instanceof AuthenticationException) {", a: "if (false && thrown instanceof AuthenticationException) {", pruebas: ["TlsIntegrationTest#usuarioYContrasena"] },
+    archivo: "Security.java", de: "if (thrown instanceof AuthenticationException) {", a: "if (false && thrown instanceof AuthenticationException) {", pruebas: ["TlsIntegrationTest#usuarioYContrasena"], cuelga: true },
   { id: "host-sin-verificar", que: "no exigir que el certificado cubra el host (la libreria sola no lo hace)",
     archivo: "Security.java", de: '                p.setEndpointIdentificationAlgorithm("HTTPS");\n                ssl.setSSLParameters(p);', a: "                ssl.setSSLParameters(p);", pruebas: ["TlsIntegrationTest#hostFueraDeLosSan"] },
   { id: "mtls-sin-diagnostico", que: "no distinguir un broker que exige certificado de cliente de uno mudo: espera para siempre",
@@ -106,6 +106,8 @@ const MUTANTES = [
   // ── correcciones 1.1 ──
   { id: "dlq-sin-contar-cabeceras", que: "decidir si la copia cabe sin contar las cabeceras: una de 1 MiB justo no entra nunca (A-278)",
     archivo: "Dlq.java", de: "return max - HEADERS_BYTES - msgId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;", a: "return max;", pruebas: ["DlqIntegrationTest#laCopiaQueMideUnMiBJustoNoCabePorLasCabeceras"] },
+  { id: "pull-latido-al-limite", que: "un latido de 5 s: una peticion perdida se nota a los 15 s justos, fuera de plazo (A-285)",
+    archivo: "PullLoop.java", de: "HEARTBEAT_MILLIS = 4_000;", a: "HEARTBEAT_MILLIS = 5_000;", pruebas: ["EntregaIntegrationTest#cadaPeticionLlevaLatidoYUnaPerdidaSeNotaEn15s"] },
   { id: "metricas-de-estado-tragadas", que: "el envoltorio por tenant no reenvia una metrica al sumidero del usuario",
     archivo: "TenantLabels.java", de: "        sink.stateWrite(contract, outcome);", a: "        ;", pruebas: ["MetricasBusIntegrationTest#lasSeriesDeEstadoYDeRpcLleganAlSumideroDelUsuario"] },
   { id: "firma-de-otro-servicio", que: "aceptar la firma de una clave que no es del servicio de `source`",

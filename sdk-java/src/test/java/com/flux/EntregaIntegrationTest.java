@@ -10,8 +10,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.flux.TestSupport.CapturingLogger;
 import io.nats.client.api.ConsumerConfiguration;
 import io.nats.client.api.ConsumerInfo;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -96,6 +100,25 @@ class EntregaIntegrationTest {
             await("los 40", 60_000, () -> vistos.size() == 40);
             assertEquals(0, enElOtro.get(), "a la otra copia no le llega nada de lo que la primera tiene en la mano");
             assertTrue(vistos.values().stream().allMatch(v -> v.get() == 1), "sin repeticiones");
+        }
+    }
+
+    @Test
+    void cadaPeticionLlevaLatidoYUnaPerdidaSeNotaEn15s() throws Exception {
+        try (Broker b = Broker.start(); FluxBus fact = FluxBus.connect(b.options("facturacion-api"))) {
+            List<String> peticiones = new CopyOnWriteArrayList<>();
+            b.nc.createDispatcher(m -> {
+                String cuerpo = new String(m.getData(), StandardCharsets.UTF_8);
+                if (cuerpo.contains("\"batch\"")) { // no la sonda de permisos
+                    peticiones.add(cuerpo);
+                }
+            }).subscribe("$JS.API.CONSUMER.MSG.NEXT.>");
+            b.nc.flush(Duration.ofSeconds(2));
+            fact.subscribe(CREADO, (ctx, e, d) -> { });
+            await("la peticion", 5_000, () -> !peticiones.isEmpty());
+            long latido = Envelope.mapper().readTree(peticiones.get(0)).path("idle_heartbeat").asLong() / 1_000_000;
+            // El bucle espera a que falten tres, y lo mira cada 100 ms.
+            assertTrue(latido > 0 && 3 * latido + 100 < 15_000, "latido de " + latido + " ms");
         }
     }
 

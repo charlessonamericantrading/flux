@@ -27,7 +27,8 @@ final class PullLoop {
     static final int MAX_BATCH = 100;
     static final double TARGET_BATCH_MILLIS = 1_000;
     static final long EXPIRES_MILLIS = 30_000;
-    static final long HEARTBEAT_MILLIS = 5_000;
+    /** A los tres que faltan se da la peticion por perdida: 12 s, dentro de los 15 s de 03-delivery.md §2.3 (A-285). */
+    static final long HEARTBEAT_MILLIS = 4_000;
     static final long SHUTDOWN_WAIT_MILLIS = 25_000;
     /** Lo que se espera a lo que ya viaja cuando se deja de pedir: un viaje de ida y vuelta, con tope. */
     private static final long IN_FLIGHT_WAIT_MILLIS = 2_000;
