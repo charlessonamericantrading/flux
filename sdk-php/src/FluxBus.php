@@ -9,7 +9,10 @@ use Flux\Metrics\ConsumeOutcome;
 use Flux\Metrics\MetricsSink;
 use Flux\Metrics\NoMetrics;
 use Flux\Metrics\PublishOutcome;
+use Flux\Metrics\TenantLabels;
+use Flux\Signing\Keys;
 use Flux\Signing\Signer;
+use Flux\Signing\SigningKeyException;
 use Flux\Signing\Verifier;
 use Flux\Transport\Ack;
 use Flux\Transport\NatsTransport;
@@ -44,7 +47,7 @@ final class FluxBus
 {
     private readonly Classifier $classifier;
     private readonly string $source;
-    private readonly MetricsSink $metrics;
+    private readonly TenantLabels $metrics;
     private readonly ?Signer $signer;
     private readonly ?Verifier $verifier;
     private readonly ?Validator $validator;
@@ -68,13 +71,20 @@ final class FluxBus
     ) {
         $this->classifier = new Classifier($options->classifier);
         $this->source = Protocol::sourceUri($options->environment, $options->service);
-        $this->metrics = $options->metrics ?? new NoMetrics();
+        $this->metrics = new TenantLabels($options->metrics ?? new NoMetrics());
 
         // El firmante y el verificador se construyen al CONECTAR, no al primer evento: una
         // clave mal configurada es un fallo de arranque. Si se construyeran perezosamente,
         // un servicio con la clave equivocada pasaría el healthcheck y solo fallaría al
         // llegar el primer mensaje — 07-signing.md §7.
         $this->signer = Signer::fromOptions($options->signing);
+        if ($this->signer !== null && Keys::serviceOf($this->signer->keyId) !== $options->service) {
+            throw new SigningKeyException(
+                "signing.keyId = \"{$this->signer->keyId}\" no es una clave de este servicio: DEBE ser "
+                . "\"{$options->service}-<n>\". Quien verifica rechaza un evento firmado con la clave de "
+                . 'otro (07-signing.md §5.2)'
+            );
+        }
         $this->verifier = Verifier::fromOptions($options->signing, $options->logger);
 
         // Los esquemas se compilan UNA vez, aquí, y no por evento: parsear un JSON Schema
@@ -97,7 +107,7 @@ final class FluxBus
      */
     public function metrics(): MetricsSink
     {
-        return $this->metrics;
+        return $this->options->metrics ?? new NoMetrics();
     }
 
     /**
@@ -312,7 +322,11 @@ final class FluxBus
         $this->ensureDlqStream($parsed->domain);
 
         $stream = Protocol::streamName($parsed->domain);
-        $durable ??= Protocol::durableName($this->options->service, $subject);
+        if ($durable === null) {
+            // Cada tenant, su consumidor: uno compartido se reparte los eventos.
+            $durable = Protocol::durableNameForTenant($this->options->service, $subject, $tenantFilter);
+            $this->metrics->set($durable, Protocol::durableName($this->options->service, $subject));
+        }
 
         $requested = [
             'durable_name' => $durable,
@@ -394,7 +408,9 @@ final class FluxBus
         /** @var list<array{field: string, requested: mixed, effective: mixed}> $differences */
         $differences = [];
 
-        foreach (['ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
+        // `filter_subject`: un durable que ya es de otro subject entregaría los eventos del
+        // otro a este handler, y los suyos no llegarían nunca (A-262).
+        foreach (['filter_subject', 'ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
             // Un campo ausente en la respuesta se ignora: significa "el servidor no lo
             // reporta", no "lo cambió". Tratar la ausencia como desajuste haría fallar el
             // arranque de todo servicio contra una versión de NATS ligeramente distinta.
@@ -468,6 +484,13 @@ final class FluxBus
             }
             if ($shouldStop !== null && $shouldStop()) {
                 return $processed;
+            }
+
+            // Los pendientes de una suscripción cancelada no siguen sumando.
+            foreach ($this->subscriptions as $s) {
+                if (!$s->active) {
+                    $this->metrics->forget($s->durable);
+                }
             }
 
             $active = array_values(array_filter(
@@ -848,7 +871,7 @@ final class FluxBus
     {
         return in_array(
             $code,
-            ['MISSING_SIGNATURE', 'INVALID_SIGNATURE', 'UNKNOWN_SIGNING_KEY'],
+            ['MISSING_SIGNATURE', 'INVALID_SIGNATURE', 'UNKNOWN_SIGNING_KEY', 'SIGNING_KEY_MISMATCH'],
             true,
         );
     }

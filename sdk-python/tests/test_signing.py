@@ -8,7 +8,10 @@ verifica en Node y no en Python (o al revés) rompería la premisa entera de la 
 
 from __future__ import annotations
 
+import asyncio
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -101,6 +104,47 @@ class TestFirma:
         original = evento()
         signer.sign(original)
         assert original.signature is None and original.signkeyid is None
+
+
+EJEMPLOS = json.loads(
+    (Path(__file__).resolve().parents[2] / "protocol.json").read_text(encoding="utf-8")
+)["signing"]["sourceBinding"]["examples"]
+
+
+class TestLaClaveEsDelServicioDeSource:
+    """07-signing.md §5.2, con los ejemplos de protocol.json. La firma es BUENA en todos."""
+
+    @pytest.mark.parametrize(
+        ("key_id", "source", "codigo"),
+        [(*c, None) for c in EJEMPLOS["accepted"]]
+        + [(*c, "SIGNING_KEY_MISMATCH") for c in EJEMPLOS["rejected"]],
+    )
+    def test_ejemplos(self, key_id, source, codigo):
+        e = create_signer(SigningOptions(private_key_pem=PAR.private_key_pem, key_id=key_id)).sign(
+            build_event(**{**BASE, "source": source}, data={"pedidoId": "ped-123"})
+        )
+        claves = {key_id: PAR.public_key_pem}
+        estricto = create_verifier(SigningOptions(public_keys=claves, verify="require"))
+        if codigo is None:
+            assert estricto.check(e) is None
+        else:
+            with pytest.raises(PoisonError) as exc:
+                estricto.check(e)
+            assert exc.value.code == codigo
+        # En `warn` se acepta, pero el código sale para poder contarlo — §7.1.
+        assert create_verifier(SigningOptions(public_keys=claves, verify="warn")).check(e) == codigo
+
+    def test_connect_rechaza_la_clave_de_otro_servicio(self):
+        client = pytest.importorskip("flux.client")
+        intento = client.connect(
+            servers="nats://127.0.0.1:1",
+            service="pagos-api",
+            environment="produccion",
+            version="1.0.0",
+            signing=SigningOptions(private_key_pem=PAR.private_key_pem, key_id=KEY_ID),
+        )
+        with pytest.raises(SigningKeyError, match="pagos-api-<n>"):
+            asyncio.run(intento)
 
 
 class TestDeteccionDeManipulacion:

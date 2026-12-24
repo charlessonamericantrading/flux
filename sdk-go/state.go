@@ -187,7 +187,7 @@ func newState(b *Bus) *State {
 func (b *Bus) State() *State { return b.state }
 
 func (s *State) metrics() StateMetricsSink {
-	if m, ok := s.bus.metrics.(StateMetricsSink); ok {
+	if m, ok := bareSink(s.bus.metrics).(StateMetricsSink); ok {
 		return m
 	}
 	return nil
@@ -683,17 +683,16 @@ func (s *State) decode(raw []byte, c decodeCtx, holder *Event) (decoded, error) 
 
 	// La firma antes que el esquema: un evento manipulado puede validar perfectamente y no ser del productor que dice
 	// (07-signing.md §5).
-	warning := false
-	if s.bus.verifier != nil {
-		if err := s.bus.verifier.Check(ev); err != nil {
-			return decoded{}, err
-		}
+	aviso, err := s.bus.verify(ev)
+	if err != nil {
+		return decoded{}, err
 	}
+	warning := aviso != ""
 
 	// 5. Si hay L3 al consumir: `data` contra su esquema.
 	if s.bus.opts.Validation.OnConsume {
 		if err := s.validate(ev, c.subject); err != nil {
-			return decoded{}, err
+			return decoded{signatureWarning: warning}, err
 		}
 	}
 
@@ -1088,7 +1087,8 @@ func (s *State) process(m jetstream.Msg, md *jetstream.MsgMetadata, mdErr error,
 	}
 	if err == nil {
 		_ = m.Ack()
-		b.metrics.EventConsumed(w.subjectLabel, w.consumerLabel, ConsumeOK)
+		// Una vez por entrada, y el aviso de firma ocupa el sitio del `ok` — 07-signing.md §7.1.
+		b.metrics.EventConsumed(w.subjectLabel, w.consumerLabel, firmaODe(d.signatureWarning, ConsumeOK))
 		b.metrics.HandlerDuration(w.subjectLabel, w.consumerLabel, time.Since(inicio).Seconds())
 		return
 	}
@@ -1156,7 +1156,7 @@ func (s *State) process(m jetstream.Msg, md *jetstream.MsgMetadata, mdErr error,
 		return
 	}
 
-	outcome := outcomeFor(reason, c.Code)
+	outcome := firmaODe(d.signatureWarning, outcomeFor(reason, c.Code))
 	if c.Class == ClassPoison {
 		// POISON es lo que despierta a alguien: term() + DLQ + ALERTA. `Raw` va vacío a propósito: el cuerpo de una entrada de
 		// estado puede llevar datos personales (10-state.md §6).
@@ -1196,8 +1196,7 @@ func (s *State) ensureConsumer(ctx context.Context, stream string, cfg jetstream
 	return s.bus.ensureConsumer(ctx, stream, cfg)
 }
 
-// assertStateConfigHonored es assertConfigHonored más lo propio del estado: la política de entrega y el filtro. Un durable
-// aprovisionado con otro filtro entregaría un conjunto distinto del pedido (otro tenant, todos los tenants) sin ningún error.
+// assertStateConfigHonored es assertConfigHonored más la política de entrega, que en estado es parte del contrato.
 func assertStateConfigHonored(durable string, requested, effective jetstream.ConsumerConfig) error {
 	err := assertConfigHonored(durable, requested, effective)
 	var mismatch *ConsumerConfigMismatchError
@@ -1210,13 +1209,6 @@ func assertStateConfigHonored(durable string, requested, effective jetstream.Con
 	}
 	if effective.DeliverPolicy != requested.DeliverPolicy {
 		diffs = append(diffs, ConfigDifference{"deliver_policy", requested.DeliverPolicy, effective.DeliverPolicy})
-	}
-	efectivo := effective.FilterSubject
-	if efectivo == "" && len(effective.FilterSubjects) == 1 {
-		efectivo = effective.FilterSubjects[0]
-	}
-	if efectivo != requested.FilterSubject || len(effective.FilterSubjects) > 1 {
-		diffs = append(diffs, ConfigDifference{"filter_subject", requested.FilterSubject, effective.FilterSubjects})
 	}
 	if len(diffs) > 0 {
 		return &ConsumerConfigMismatchError{Durable: durable, Differences: diffs}

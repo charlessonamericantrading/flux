@@ -540,6 +540,14 @@ async function seccionGenerador(subjectsBundle) {
     ["un servicio que consume su propio dominio", { ...base, services: [{ name: "a-api", owns: ["pedidos"], consumes: ["pedidos.pedido.v1.>"] }] }, /su propio dominio/],
     ["un nombre de servicio repetido", { ...base, services: [base.services[0], { name: "a-api", owns: ["x"] }] }, /aparece dos veces/],
     ["`consumes` que no es una lista", consume("pedidos.pedido.v1.creado"), /debe ser una lista/],
+    ["`tenants` vacío en `consumes`", consume([{ subject: "pedidos.pedido.v1.creado", tenants: [] }]), /lista NO vacía/],
+    ["`tenant` en singular en `consumes`", consume([{ subject: "pedidos.pedido.v1.creado", tenant: "acme" }]), /campo desconocido «tenant»/],
+    ["un tenant que no cabe en el nombre de un durable", consume([{ subject: "pedidos.pedido.v1.creado", tenants: ["acme.corp"] }]), /tenant inválido/],
+    ["un `from` desconocido (una errata no puede ser «toda la historia»)", consume([{ subject: "pedidos.pedido.v1.creado", from: "ahora" }]), /`from` vale "ahora"[\s\S]*"all" o "new"/],
+    ["un objeto sin `subject`", consume([{ tenants: ["acme"] }]), /falta `subject`/],
+    ["el mismo subject con dos configuraciones", consume(["pedidos.pedido.v1.>", { subject: "pedidos.pedido.v1.creado", from: "new" }]), /con dos configuraciones/],
+    ["un `environment` que inyecta configuración (A-273)", { ...base, environment: "prod: { users: [ { user: x, password: y } ] }, z" }, /`environment` inválido/],
+    ["un `environment` en mayúsculas", { ...base, environment: "Produccion" }, /`environment` inválido/],
   ];
   for (const [que, m, patron] of casos) {
     const r = gen(await manifiestoTemporal(m), "--check");
@@ -551,6 +559,19 @@ async function seccionGenerador(subjectsBundle) {
     bueno.codigo === 0 && JSON.parse(bueno.salida)[1].durables.length === 2,
     "acepta un subject exacto que existe: UN durable de eventos (más el de la DLQ propia)",
     bueno.errores,
+  );
+
+  // Con `tenants`: un durable por cada uno, y ni un permiso sobre el que no lleva sufijo (A-261).
+  const porTenant = gen(await manifiestoTemporal(consume([{ subject: "pedidos.pedido.v1.creado", tenants: ["globex", "acme-corp"], from: "new" }])), "--json");
+  const suyo = porTenant.codigo === 0 ? JSON.parse(porTenant.salida)[1] : null;
+  const eventosDe = (x) => x.durables.filter((d) => d.kind === "events");
+  afirmar(
+    !!suyo &&
+      eventosDe(suyo).map((d) => `${d.durable}:${d.from}`).join() === "b-api__pedidos_pedido_v1_creado__acme_corp:new,b-api__pedidos_pedido_v1_creado__globex:new" &&
+      !suyo.publish.some((x) => /b-api__pedidos_pedido_v1_creado(\.|$)/.test(x)) &&
+      suyo.publish.filter((x) => x.startsWith("$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.")).length === 2,
+    "con `tenants`, un durable por tenant con sus permisos exactos, y NINGÚN permiso sobre el durable sin sufijo",
+    porTenant.errores + (suyo ? suyo.publish.join("\n") : ""),
   );
 
   // Dos subjects distintos que dan el mismo durable (los guiones pasan a `_`).
@@ -827,6 +848,9 @@ function seccionGeneradorEstado(json, dev) {
     ["un comodín como tenant", base([{ contract: "clientes.cliente.v1", tenants: ["*"] }]), /tenant inválido/],
     ["un tenant de 65 caracteres", base([{ contract: "clientes.cliente.v1", tenants: ["a".repeat(65)] }]), /tenant inválido/],
     ["tenants repetidos", base([{ contract: "clientes.cliente.v1", tenants: ["acme", "acme"] }]), /repetidos/],
+    ["`replicas: 0`", base([{ contract: "clientes.cliente.v1", replicas: 0 }]), /`replicas` debe ser un entero de 1 a 1000/],
+    ["`replicas` de más de 1000", base([{ contract: "clientes.cliente.v1", replicas: 1001 }]), /`replicas` debe ser un entero de 1 a 1000/],
+    ["`replicas` como texto", base([{ contract: "clientes.cliente.v1", replicas: "2" }]), /`replicas` debe ser un entero de 1 a 1000/],
     ["el mismo contrato dos veces", base(["clientes.cliente.v1", { contract: "clientes.cliente.v1", tenants: ["acme"] }]), /observa dos veces/],
     ["`watches` que no es una lista", base("clientes.cliente.v1"), /debe ser una lista/],
     ["una clave de servicio desconocida (`watch`)", base([], { watch: ["clientes.cliente.v1"] }), /clave desconocida «watch»[\s\S]*watches/],
@@ -1343,7 +1367,7 @@ async function main() {
   const dominiosDueños = [...new Set(json.flatMap((s) => s.owns))];
   const dominiosEstado = [...new Set(json.flatMap((s) => s.stateOwns))];
   const nDurables = json.reduce((n, s) => n + s.durables.length, 0);
-  const nStreams = 2 * dominiosDueños.length + dominiosEstado.length;
+  const nStreams = 2 * dominiosDueños.length + dominiosEstado.length + 1; // + SYS_ADVISORIES
   const nRecursos = nStreams + nDurables;
   const dry = provision(EJEMPLO, "--dry-run");
   afirmar(dry.codigo === 0 && new RegExp(`${nRecursos} se crearía`).test(dry.salida), `--dry-run cuenta lo que crearía (${nStreams} streams y ${nDurables} durables) y sale con 0`, dry.salida + dry.errores);
@@ -1354,8 +1378,9 @@ async function main() {
   const esperadosStreams = [
     ...dominiosDueños.flatMap((d) => [streamName(d), dlqStreamName(d)]),
     ...dominiosEstado.map(stateStreamName),
+    "SYS_ADVISORIES",
   ].sort();
-  afirmar(JSON.stringify(await nombresStreams()) === JSON.stringify(esperadosStreams), `crea exactamente los streams EVT_/DLQ_ de cada dominio y STATE_ de cada dominio con estado: ${esperadosStreams.join(", ")}`);
+  afirmar(JSON.stringify(await nombresStreams()) === JSON.stringify(esperadosStreams), `crea exactamente los streams EVT_/DLQ_ de cada dominio, STATE_ de cada dominio con estado y SYS_ADVISORIES: ${esperadosStreams.join(", ")}`);
   let faltan = [];
   for (const s of json) {
     for (const d of s.durables) {
@@ -1417,7 +1442,7 @@ async function main() {
   afirmar(JSON.stringify((await opsA.jsm.streams.info("DLQ_PEDIDOS")).config.subjects) === '["dlq.pedidos.>"]', "…y la de un dominio SIN estado no cambia: 1.1 es aditiva");
 
   // Una DLQ de la 1.0 (solo dlq.<dom>.>) que gana estado se AMPLÍA, sin perder mensajes: es lo único
-  // que provision cambia en un recurso existente (A-44).
+  // que provision cambia en un recurso existente (A-44), además de activar `allow_msg_ttl`.
   await opsA.jsm.streams.update("DLQ_CLIENTES", { subjects: ["dlq.clientes.>"] });
   await opsA.js.publish("dlq.clientes.cliente.v1.registrado", enc.encode('{"muerto":"antes de ampliar"}'));
   const mensajesAntes = (await opsA.jsm.streams.info("DLQ_CLIENTES")).state.messages;
@@ -1893,7 +1918,7 @@ async function seccionTenants(json) {
   seccion("8. Modelo B (--tenants): una account por tenant, mismos permisos, aislamiento real");
   const tenants = ["acme", "globex"];
   const nRecursosB =
-    2 * new Set(json.flatMap((s) => s.owns)).size + new Set(json.flatMap((s) => s.stateOwns)).size + json.reduce((n, s) => n + s.durables.length, 0);
+    2 * new Set(json.flatMap((s) => s.owns)).size + new Set(json.flatMap((s) => s.stateOwns)).size + 1 + json.reduce((n, s) => n + s.durables.length, 0); // + SYS_ADVISORIES
   const ids = tenants.flatMap((t) => json.map((s) => `${s.name}@${t}`));
   const pares = Object.fromEntries(ids.map((id) => [id, nuevaClave()]));
   const opsPorTenant = Object.fromEntries(tenants.map((t) => [t, nuevaClave()]));

@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "@nats-io/transport-node";
 
-import { arrancaBroker, conecta, creaDlq, creaEvt, creaStreamEstado, detectarBroker, dormir, flux, REQUIRE, vaciaBroker } from "./helpers.mjs";
+import { arrancaBroker, conecta, creaAvisos, creaDlq, creaEvt, creaStreamEstado, detectarBroker, dormir, flux, REQUIRE, vaciaBroker } from "./helpers.mjs";
 import { sirve } from "./rpc-helpers.mjs";
 import { auditarStreamsRpc } from "../src/doctor-rpc.mjs";
 import { solapan } from "../src/rpc-model.mjs";
@@ -69,8 +69,9 @@ conBroker("flux doctor: ningún stream captura una operación (11-request-reply.
     await vaciaBroker(ctx.conn.jsm);
   });
 
-  /** Un dominio sano: su stream de eventos y su DLQ. */
+  /** Un dominio sano: su stream de eventos, su DLQ y los avisos del broker. */
   const sano = async (dom = "pedidos") => {
+    await creaAvisos(ctx.conn.jsm);
     await creaEvt(ctx.conn.jsm, dom);
     await creaDlq(ctx.conn.jsm, dom, [`dlq.${dom}.>`]);
   };
@@ -90,13 +91,12 @@ conBroker("flux doctor: ningún stream captura una operación (11-request-reply.
   });
 
   test("un stream `EVT_X` normal (y su DLQ): sale 0, el veredicto de rpc es «ningún stream captura»", async () => {
-    await creaEvt(ctx.conn.jsm, "x");
-    await creaDlq(ctx.conn.jsm, "x", ["dlq.x.>"]);
+    await sano("x");
     const h = await flux(ctx.url, ["doctor"]);
     assert.equal(h.code, 0, h.out);
-    assert.match(h.out, /✓ ningún stream captura rpc\.\*\.\*\.\*\.\* .*\(2 stream\(s\) revisados\)/);
+    assert.match(h.out, /✓ ningún stream captura rpc\.\*\.\*\.\*\.\* .*\(3 stream\(s\) revisados\)/);
     const j = json(await flux(ctx.url, ["doctor", "--json"]));
-    assert.deepEqual([j.ok, j.rpc.ok, j.rpc.revisados, j.streams], [true, true, 2, 2]);
+    assert.deepEqual([j.ok, j.rpc.ok, j.rpc.revisados, j.streams], [true, true, 3, 3]);
   });
 
   // Cada uno de los filtros que capturan una operación: el doctor FALLA, dice QUÉ stream y CÓMO se arregla.
@@ -168,7 +168,7 @@ conBroker("flux doctor: ningún stream captura una operación (11-request-reply.
     await crea("DOS", ["rpc.b.>"], true);
     const j = json(await flux(ctx.url, ["doctor", "--json"]));
     assert.deepEqual(j.rpc.capturas.map((c) => c.stream).sort(), ["DOS", "UNO"]);
-    assert.equal(j.rpc.revisados, 5);
+    assert.equal(j.rpc.revisados, 6);
     const h = await flux(ctx.url, ["doctor"]);
     assert.match(h.out, /✗ 2 stream\(s\) capturan operaciones: /);
   });

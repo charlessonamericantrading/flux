@@ -290,6 +290,29 @@ func DurableName(service, subject string) (string, error) {
 	return service + "__" + flat, nil
 }
 
+// tenantInNamePattern: ni puntos, ni comodines, ni mayúsculas — 02-naming.md §4.
+var tenantInNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
+const tenantMaxLength = 64
+
+// DurableNameForTenant devuelve el durable de una suscripción filtrada por tenant:
+// `facturacion-api__pedidos_pedido_v1_creado__acme`. Con tenantID vacío, DurableName.
+//
+// Un durable compartido REPARTE los mensajes: dos copias del servicio, una por tenant,
+// confirmaban y descartaban cada una los de la otra — 24 de 100 perdidos sin error (A-261).
+func DurableNameForTenant(service, subject, tenantID string) (string, error) {
+	base, err := DurableName(service, subject)
+	if err != nil || tenantID == "" {
+		return base, err
+	}
+	if len(tenantID) > tenantMaxLength || !tenantInNamePattern.MatchString(tenantID) {
+		return "", fmt.Errorf("flux: el tenant %q no puede ir en el nombre de un consumidor: "+
+			"minúsculas, dígitos y guiones, %d caracteres como máximo (02-naming.md §4). Si no "+
+			"puedes cambiarlo, usa WithDurable con un nombre distinto por tenant", tenantID, tenantMaxLength)
+	}
+	return base + "__" + strings.ReplaceAll(tenantID, "-", "_"), nil
+}
+
 // DLQSubject antepone `dlq.` al subject original.
 //
 // PREFIJO, nunca sufijo. Un sufijo (`pedidos.pedido.v1.creado.dlq`) encajaría con

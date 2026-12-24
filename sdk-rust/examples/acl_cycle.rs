@@ -50,7 +50,6 @@ fn opciones(url: &str, ca: &str, servicio: &str, semilla: String, log: &LogFn) -
     )
     .with_credentials(Credentials::NkeySeed(semilla))
     .with_tls(TlsOptions::new().with_ca_file(ca))
-    .with_tenant_id("acme")
     .with_schema_base_url("https://schemas.internal")
     .with_logger(Arc::clone(log))
 }
@@ -84,13 +83,18 @@ async fn main() {
         &log,
     ))
     .await;
-    let productor = connect(opciones(
-        &url,
-        &ca,
-        &env("FLUX_ACL_PRODUCER"),
-        env("FLUX_ACL_PRODUCER_SEED"),
-        &log,
-    ))
+    // Solo el productor conecta con tenant. El consumidor atiende a todos —su manifiesto no
+    // declara `tenants`—: con uno pediría un durable que su ACL no concede (06-security.md §3.0).
+    let productor = connect(
+        opciones(
+            &url,
+            &ca,
+            &env("FLUX_ACL_PRODUCER"),
+            env("FLUX_ACL_PRODUCER_SEED"),
+            &log,
+        )
+        .with_tenant_id("acme"),
+    )
     .await;
 
     match (&consumidor, &productor) {

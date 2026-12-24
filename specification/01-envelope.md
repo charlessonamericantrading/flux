@@ -456,6 +456,8 @@ Un objeto JSON con las mismas claves en otro orden es equivalente como dato y
 ## 7. Límite de tamaño
 
 - El mensaje serializado **NO DEBE** superar **1 MiB**.
+- Un **evento**, al publicarse, **NO DEBE** superar **1 040 384 bytes**: 1 MiB menos 8 KiB, el sitio de las extensiones `dlq*`. Uno de
+  1 MiB exacto se publicaría y, si muriera, no cabría en la DLQ ([04-errors.md §3.1](04-errors.md)).
 - Un SDK L2 **DEBE** fallar en `publish()` al superarlo, con un error accionable.
 - Para payloads mayores, aplicar **claim-check**: subir el contenido a
   almacenamiento de objetos y publicar la referencia.

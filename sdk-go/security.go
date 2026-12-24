@@ -135,6 +135,8 @@ type PermissionDeniedError struct {
 	// Subject es el subject denegado, COMPLETO y sin normalizar (04-errors.md §5.2).
 	Subject string
 	hint    string
+	// note dice de qué tenant es el durable, si es de uno.
+	note string
 }
 
 func (e *PermissionDeniedError) Error() string {
@@ -152,7 +154,7 @@ func (e *PermissionDeniedError) Error() string {
 			"Ver «Seguridad: permisos, inbox, TLS y credenciales» en sdk-go/README.md (06-security.md §3)."
 	}
 	return fmt.Sprintf("el broker denegó %s %q a %q: su ACL no concede ese permiso. %s",
-		accion, e.Subject, e.Service, explicacion)
+		accion, e.Subject, e.Service, explicacion) + e.note
 }
 
 func newPermissionDenied(service, operation, subject, hint string, cause error) *PermissionDeniedError {
@@ -185,11 +187,12 @@ type NotProvisionedError struct {
 	Service       string
 	DeniedSubject string
 	detail        string
+	note          string
 }
 
 func (e *NotProvisionedError) Error() string {
 	if e.detail != "" {
-		return e.detail
+		return e.detail + e.note
 	}
 	que := fmt.Sprintf("el stream %q", e.Name)
 	if e.Resource == ResourceConsumer {
@@ -197,7 +200,7 @@ func (e *NotProvisionedError) Error() string {
 	}
 	return fmt.Sprintf("%s no existe y %q no tiene permiso para crearlo (el broker denegó publicar en %q). "+
 		"En producción se aprovisiona con `flux provision <services.json>`, usando credenciales de "+
-		"operación, no las del servicio (06-security.md §3).", que, e.Service, e.DeniedSubject)
+		"operación, no las del servicio (06-security.md §3).", que, e.Service, e.DeniedSubject) + e.note
 }
 
 func newNotProvisioned(kind ResourceKind, name, stream, service, denied, detail string, cause error) *NotProvisionedError {
@@ -205,6 +208,19 @@ func newNotProvisioned(kind ResourceKind, name, stream, service, denied, detail 
 		baseError: baseError{CodeNotProvisioned, ClassPermanent, cause},
 		Resource:  kind, Name: name, Stream: stream, Service: service, DeniedSubject: denied, detail: detail,
 	}
+}
+
+// delTenant añade a NOT_PROVISIONED y PERMISSION_DENIED de un durable de tenant cuál es y dónde se declara.
+func delTenant(err error, note string) error {
+	var np *NotProvisionedError
+	var pd *PermissionDeniedError
+	switch {
+	case errors.As(err, &np):
+		np.note = note
+	case errors.As(err, &pd):
+		pd.note = note
+	}
+	return err
 }
 
 // ─── Inbox privado ───────────────────────────────────────────────────────────

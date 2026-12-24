@@ -375,6 +375,39 @@ type testEnv struct {
 	wg      sync.WaitGroup
 }
 
+// tenantManifest es examples/services.json con cada `consumes` para el tenant `acme`, que es con el que conectan
+// estos tests: cada tenant tiene su durable, y solo existe el que el manifiesto declara.
+func tenantManifest(t testing.TB, dir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "examples", "services.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range m["services"].([]any) {
+		svc := s.(map[string]any)
+		consumes, _ := svc["consumes"].([]any)
+		for i, c := range consumes {
+			if subject, ok := c.(string); ok {
+				consumes[i] = map[string]any{"subject": subject, "tenants": []string{"acme"}}
+			}
+		}
+	}
+	// gen-acl resuelve los esquemas desde la raíz del repo, que es su cwd.
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "services.json")
+	if err := os.WriteFile(p, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 // startEnv monta el entorno: PKI, nkeys, ACL generada, servidor, y `flux provision`.
 func startEnv(t *testing.T, opts envOptions) *testEnv {
 	t.Helper()
@@ -382,7 +415,7 @@ func startEnv(t *testing.T, opts envOptions) *testEnv {
 	dir := t.TempDir()
 	manifest := opts.Manifest
 	if manifest == "" {
-		manifest = filepath.Join(repoRoot(t), "examples", "services.json")
+		manifest = tenantManifest(t, dir)
 	}
 	env := &testEnv{t: t, dir: dir, Manif: manifest, Keys: map[string]testKey{}, ops: newKey(t), service: map[string]string{}}
 	env.PKI = newPKI(t, dir)

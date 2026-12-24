@@ -343,6 +343,7 @@ type Bus struct {
 	// validate es nil en modo off: un servicio en L2 no compila ningún esquema.
 	validate *schemaValidator
 	metrics  MetricsSink
+	labels   *tenantLabels // el mismo sumidero que metrics
 
 	// denials reparte las denegaciones de permisos que `nats.go` solo entrega de forma asíncrona. Ver denials.go.
 	denials *denialHub
@@ -395,6 +396,12 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	if err != nil {
 		return nil, err
 	}
+	if signer != nil && SigningKeyService(signer.KeyID()) != opts.Service {
+		return nil, &SigningKeyError{Message: fmt.Sprintf(
+			"Signing.KeyID = %q no es una clave de este servicio: DEBE ser %q. Quien verifica "+
+				"rechaza un evento firmado con la clave de otro (07-signing.md §5.2)",
+			signer.KeyID(), opts.Service+"-<n>")}
+	}
 	verifier, err := NewVerifier(opts.Signing, opts.Logger)
 	if err != nil {
 		return nil, err
@@ -411,6 +418,8 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	if metrics == nil {
 		metrics = NoMetrics{}
 	}
+	labels := newTenantLabels(metrics)
+	metrics = labels
 	denials := newDenialHub(opts.Service, opts.Logger)
 
 	const reconnectWait = 1 * time.Second
@@ -465,6 +474,7 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 		verifier:      verifier,
 		validate:      validate,
 		metrics:       metrics,
+		labels:        labels,
 		denials:       denials,
 		subscriptions: make(map[*Subscription]struct{}),
 		ensured:       make(map[string]struct{}),
@@ -537,6 +547,9 @@ func (b *Bus) forget(s *Subscription) {
 	b.mu.Lock()
 	delete(b.subscriptions, s)
 	b.mu.Unlock()
+	if b.labels != nil {
+		b.labels.forget(s.Durable)
+	}
 }
 
 // ─── publish ─────────────────────────────────────────────────────────────────
@@ -754,9 +767,15 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 
 	durable := cfg.durable
 	if durable == "" {
-		if durable, err = DurableName(b.opts.Service, subject); err != nil {
+		// Cada tenant, su consumidor: uno compartido se reparte los eventos.
+		if durable, err = DurableNameForTenant(b.opts.Service, subject, tenantFilter); err != nil {
 			return nil, err
 		}
+		label, err := DurableName(b.opts.Service, subject)
+		if err != nil {
+			return nil, err
+		}
+		b.labels.set(durable, label)
 	}
 	maxAckPending := cfg.maxAckPending
 	if maxAckPending == 0 {
@@ -778,12 +797,20 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 	}
 
 	stream := StreamName(parsed.Domain)
+	// El durable de un tenant existe solo si el manifiesto lo declara — 04-errors.md §5.
+	note := ""
+	if tenantFilter != "" && cfg.durable == "" {
+		note = fmt.Sprintf(" Esta suscripción filtra por el tenant %q y tiene su propio durable: decláralo en "+
+			"\"consumes\": [{ \"subject\": %q, \"tenants\": [%q] }], regenera la ACL y ejecuta `flux provision` "+
+			"(06-security.md §3.0).", tenantFilter, subject, tenantFilter)
+	}
 	// Info ANTES de crear: en producción el consumidor lo aprovisiona `flux provision`, y entonces el SDK no
 	// necesita permiso de creación (06-security.md §3.4). Si no existe y crearlo está denegado, es
-	// NOT_PROVISIONED y no un timeout.
+	// NOT_PROVISIONED y no un timeout. Uno que ya existe no se toca: si es de otro subject, lo rechaza
+	// assertConfigHonored (A-262).
 	consumer, effective, err := b.ensureConsumer(ctx, stream, requested)
 	if err != nil {
-		return nil, err
+		return nil, delTenant(err, note)
 	}
 
 	// El servidor no siempre devuelve lo que se le pide. Requisito L2.
@@ -794,7 +821,7 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 	// Un pull denegado no da error y deja un consumidor inerte que parece sano: `subscribe()` DEBE fallar
 	// (06-security.md §3.7). Antes de arrancar el consumo: si falla, no queda nada abierto.
 	if err := b.ensurePullAllowed(ctx, stream, durable); err != nil {
-		return nil, err
+		return nil, delTenant(err, note)
 	}
 
 	sub := &Subscription{Subject: subject, Durable: durable, bus: b}
@@ -867,6 +894,19 @@ func assertConfigHonored(durable string, requested, effective jetstream.Consumer
 		diffs = append(diffs, ConfigDifference{"backoff", requested.BackOff, effective.BackOff})
 	}
 
+	// Con otro filtro, el durable entrega el subject de otra suscripción y el propio no llega a nadie (A-262).
+	filtro := effective.FilterSubject
+	if filtro == "" && len(effective.FilterSubjects) == 1 {
+		filtro = effective.FilterSubjects[0]
+	}
+	if filtro != requested.FilterSubject || len(effective.FilterSubjects) > 1 {
+		var efectivo any = filtro
+		if len(effective.FilterSubjects) > 1 {
+			efectivo = effective.FilterSubjects
+		}
+		diffs = append(diffs, ConfigDifference{"filter_subject", requested.FilterSubject, efectivo})
+	}
+
 	// Invariante del protocolo, no solo del SDK: aunque el servidor haya devuelto lo
 	// mismo que se le pidió, ack_wait y backoff[0] tienen que coincidir. Si alguien
 	// cambia CanonicalBackOff y olvida DefaultAckWait, esto lo caza aquí y no en
@@ -901,7 +941,8 @@ func equalDurations(a, b []time.Duration) bool {
 // No procede con un valor negativo —desactivado explícitamente— ni con el sumidero nulo:
 // sería una petición cada 15 s por consumidor para tirar el resultado.
 func (b *Bus) pendingPollInterval() time.Duration {
-	if _, mudo := b.metrics.(NoMetrics); mudo || b.metrics == nil {
+	sumidero := bareSink(b.metrics)
+	if _, mudo := sumidero.(NoMetrics); mudo || sumidero == nil {
 		return 0
 	}
 	switch {
@@ -1015,9 +1056,9 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 
 	// La firma se comprueba ANTES de invocar al handler: si el evento fue manipulado, su
 	// payload puede ser perfectamente válido y aun así no venir del productor que dice
-	// — 07-signing.md §5.1. En modo warn, Check registra y devuelve nil.
+	// — 07-signing.md §5.1. En modo warn se acepta, pero SE CUENTA (§7.1).
 	inicio := time.Now()
-	handlerErr := b.verify(event)
+	avisoFirma, handlerErr := b.verify(event)
 	// L3 al consumir: el evento es sintácticamente válido pero incumple su contrato.
 	// Reintentarlo dará exactamente el mismo resultado, así que la clasificación correcta
 	// es PERMANENT — y la declara el propio error (validation.go), no la política del
@@ -1031,7 +1072,8 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 	}
 	if handlerErr == nil {
 		_ = msg.Ack()
-		b.metrics.EventConsumed(subject, durable, ConsumeOK)
+		// Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
+		b.metrics.EventConsumed(subject, durable, firmaODe(avisoFirma != "", ConsumeOK))
 		b.metrics.HandlerDuration(subject, durable, time.Since(inicio).Seconds())
 		return
 	}
@@ -1085,7 +1127,8 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 		return
 	}
 
-	b.metrics.EventConsumed(subject, durable, outcomeFor(reason, c.Code))
+	outcome := firmaODe(avisoFirma != "", outcomeFor(reason, c.Code))
+	b.metrics.EventConsumed(subject, durable, outcome)
 	b.metrics.EventDLQ(subject, durable, reason, c.Code)
 	b.metrics.HandlerDuration(subject, durable, time.Since(inicio).Seconds())
 
@@ -1098,11 +1141,13 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 }
 
 // verify aplica la política de firma, o nil si la extensión está apagada.
-func (b *Bus) verify(event Event) error {
+//
+// El código no vacío es un aviso del modo warn: el evento se acepta, pero hay que contarlo.
+func (b *Bus) verify(event Event) (aviso string, err error) {
 	if b.verifier == nil {
-		return nil
+		return "", nil
 	}
-	return b.verifier.Check(event)
+	return b.verifier.CheckCode(event)
 }
 
 // outcomeFor traduce el motivo de DLQ al valor de la etiqueta `outcome`.
@@ -1113,7 +1158,7 @@ func (b *Bus) verify(event Event) error {
 // enum cerrado de 04-errors.md §1.
 func outcomeFor(reason DLQReason, code string) ConsumeOutcome {
 	switch code {
-	case "MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY":
+	case "MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY", "SIGNING_KEY_MISMATCH":
 		return ConsumeInvalidSignature
 	// Mismo motivo con la validación L3: "este consumidor rechaza el evento" y "el
 	// productor publica payloads que violan su contrato" son dos incidentes con dos
@@ -1130,6 +1175,14 @@ func outcomeFor(reason DLQReason, code string) ConsumeOutcome {
 	default:
 		return ConsumePermanent
 	}
+}
+
+// firmaODe: en `warn`, `invalid_signature` ocupa el sitio del resultado.
+func firmaODe(aviso bool, outcome ConsumeOutcome) ConsumeOutcome {
+	if aviso {
+		return ConsumeInvalidSignature
+	}
+	return outcome
 }
 
 // invoke aísla el pánico del handler.

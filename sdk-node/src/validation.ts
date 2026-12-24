@@ -102,16 +102,60 @@ export class SchemaNotFoundError extends PermanentError {
 type ValidateFn = (data: unknown) => string[] | null;
 
 /**
+ * `write`: el esquema exacto, tal cual. `read`: si el bundle no tiene ese `dataschema` pero sí otro del mismo contrato y
+ * mayor, se valida con el MINOR más alto en **modo lector** — 05-compatibility.md §2.
+ */
+export type ValidationUse = "write" | "read";
+
+/**
  * El validador que devuelve `createValidator`. Se invoca como siempre —`strict` lanza, `warn` registra y
  * sigue—, y además expone **`check`**: el mismo resultado como valor, sin lanzar ni registrar. La
  * petición/respuesta lo necesita porque en `warn` hay que *contar* el fallo (`invalid_schema`) y seguir, y
  * en `strict` hay que reescribir el mensaje («la petición no cumple…» / «la respuesta no cumple…»): con
  * solo «lanza o no», un fallo en `warn` es indistinguible de un éxito.
  */
-export type Validator = ((event: FluxEvent, subject: string) => void) & {
+export type Validator = ((event: FluxEvent, subject: string, use?: ValidationUse) => void) & {
   readonly mode: "warn" | "strict";
-  check(event: FluxEvent, subject: string): SchemaValidationError | SchemaNotFoundError | null;
+  check(event: FluxEvent, subject: string, use?: ValidationUse): SchemaValidationError | SchemaNotFoundError | null;
 };
+
+/** `…/pedidos/pedido/creado/1.2.0.json` → el contrato con su mayor (`…/pedidos/pedido/creado/1`) y su MINOR.PATCH. */
+function familyOf(dataschema: string): { family: string; minor: number; patch: number } | undefined {
+  const m = /^(.+\/[0-9]+)\.([0-9]+)\.([0-9]+)\.json$/.exec(dataschema);
+  return m ? { family: m[1], minor: Number(m[2]), patch: Number(m[3]) } : undefined;
+}
+
+/** ¿Son dos versiones del mismo contrato y mayor? */
+export function sameSchemaFamily(a: string, b: string): boolean {
+  const f = familyOf(a);
+  return f !== undefined && f.family === familyOf(b)?.family;
+}
+
+const SCHEMA_MAPS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"];
+const SCHEMA_LISTS = ["allOf", "anyOf", "oneOf", "prefixItems"];
+const SCHEMA_VALUES = ["items", "contains", "not", "if", "then", "else", "propertyNames", "additionalProperties", "unevaluatedProperties", "unevaluatedItems"];
+
+/**
+ * El mismo esquema, como lo lee quien puede recibir un MINOR posterior al suyo: acepta las propiedades que no conoce y, en
+ * un enum con `x-extensible-enum`, los valores que no conoce. Todo lo demás se exige igual. Recorre el esquema por sus
+ * palabras clave y no a ciegas: un campo de `data` puede llamarse `enum`.
+ */
+export function readerSchema(schema: unknown): unknown {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return schema;
+  const s = { ...(schema as Record<string, unknown>) };
+  if (s.additionalProperties === false) delete s.additionalProperties;
+  if (s.unevaluatedProperties === false) delete s.unevaluatedProperties;
+  if (s["x-extensible-enum"] === true) delete s.enum;
+  for (const k of SCHEMA_MAPS) {
+    const v = s[k];
+    if (v !== null && typeof v === "object") {
+      s[k] = Object.fromEntries(Object.entries(v).map(([nombre, sub]) => [nombre, readerSchema(sub)]));
+    }
+  }
+  for (const k of SCHEMA_LISTS) if (Array.isArray(s[k])) s[k] = (s[k] as unknown[]).map(readerSchema);
+  for (const k of SCHEMA_VALUES) if (k in s) s[k] = readerSchema(s[k]);
+  return s;
+}
 
 /**
  * Compila los validadores del bundle.
@@ -154,27 +198,48 @@ export async function createValidator(options: ValidationOptions): Promise<Valid
   // allErrors: un payload con tres campos mal debe reportar los tres. Reportar solo
   // el primero convierte arreglarlo en tres despliegues.
   const ajv = new Ajv({ allErrors: true, strict: false });
-  const compiled = new Map<string, ValidateFn>();
-
-  for (const [uri, schema] of Object.entries(options.bundle.schemas)) {
-    const fn = ajv.compile(schema);
-    compiled.set(uri, (data) => {
+  // Otra instancia: el esquema de lectura conserva su `$id`, y ajv no admite dos con el mismo.
+  const ajvLector = new Ajv({ allErrors: true, strict: false });
+  const compila = (con: typeof ajv, schema: unknown): ValidateFn => {
+    const fn = con.compile(schema as object);
+    return (data) => {
       if (fn(data)) return null;
       return (fn.errors ?? []).map(
         (e) => `${e.instancePath || "(raíz)"} ${e.message ?? "inválido"}`,
       );
-    });
+    };
+  };
+  const compiled = new Map<string, ValidateFn>();
+  /** Contrato y mayor → su versión más alta del bundle, que es la que se usa para leer una que no está. */
+  const familias = new Map<string, { uri: string; minor: number; patch: number }>();
+  for (const [uri, schema] of Object.entries(options.bundle.schemas)) {
+    compiled.set(uri, compila(ajv, schema));
+    const f = familyOf(uri);
+    if (!f) continue;
+    const alta = familias.get(f.family);
+    if (!alta || f.minor > alta.minor || (f.minor === alta.minor && f.patch > alta.patch)) {
+      familias.set(f.family, { uri, minor: f.minor, patch: f.patch });
+    }
   }
+  const lectores = new Map<string, ValidateFn>();
+  const lectorDe = (dataschema: string): ValidateFn | undefined => {
+    const familia = familyOf(dataschema)?.family;
+    const alta = familia === undefined ? undefined : familias.get(familia);
+    if (!alta) return undefined;
+    let fn = lectores.get(alta.uri);
+    if (!fn) lectores.set(alta.uri, (fn = compila(ajvLector, readerSchema(options.bundle!.schemas[alta.uri]))));
+    return fn;
+  };
 
-  const check: Validator["check"] = (event, subject) => {
-    const validate = compiled.get(event.dataschema);
+  const check: Validator["check"] = (event, subject, use = "write") => {
+    const validate = compiled.get(event.dataschema) ?? (use === "read" ? lectorDe(event.dataschema) : undefined);
     if (!validate) return new SchemaNotFoundError(subject, event.dataschema);
     const errors = validate(event.data);
     return errors ? new SchemaValidationError(subject, event.dataschema, errors) : null;
   };
 
-  const validar = (event: FluxEvent, subject: string): void => {
-    const err = check(event, subject);
+  const validar = (event: FluxEvent, subject: string, use: ValidationUse = "write"): void => {
+    const err = check(event, subject, use);
     if (!err) return;
     if (mode === "strict") throw err;
     console.warn(

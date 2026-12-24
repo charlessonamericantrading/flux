@@ -209,6 +209,26 @@ DLQ_PEDIDOS
   discard:      old
 ```
 
+**`allow_msg_ttl: true` en `EVT_<DOM>` y `DLQ_<DOM>`.** Sin ello el broker rechaza un mensaje con `Nats-TTL` (error 10166, A-260), y la
+retención por clasificación de [06-security.md §5](06-security.md) no se podría cumplir. Se puede activar en un stream que ya existe,
+sin tocar sus mensajes (A-260), y no se puede desactivar. `flux provision` lo hace en los dos casos.
+
+### 3.4 El stream de avisos: `SYS_ADVISORIES`
+
+```
+SYS_ADVISORIES
+  subjects:     $JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>
+  storage:      file
+  retention:    limits
+  max_age:      90d
+```
+
+Cuando un mensaje agota `max_deliver` sin `ack` ni `term`, JetStream **deja de entregarlo** y publica un aviso. El aviso es un
+mensaje de core NATS: si nadie lo guarda, desaparece, y con él la única señal de que un evento se ha quedado sin procesar. Este
+stream lo guarda, y `flux dlq rescue` lo convierte en una entrada de la DLQ ([04-errors.md §4.2](04-errors.md)). Lo crea `flux
+provision`; ningún servicio tiene permiso sobre él. `system` es un dominio reservado ([§1.3](#13-dominios-reservados)), así que
+el nombre no choca con el de ningún dominio.
+
 ## 4. Durable consumers
 
 ```
@@ -234,6 +254,27 @@ consuma los dos ([06-security.md §3.0](06-security.md)).
 Un SDK L1 **DEBE** derivar este nombre automáticamente a partir del nombre de servicio
 de `connect()` y del subject de `subscribe()`.
 
+**Con filtro de tenant, el durable lleva el tenant:**
+
+```
+<servicio>__<subject…>__<tenant>          facturacion-api__pedidos_pedido_v1_creado__acme
+```
+
+Una suscripción que filtra por tenant ([09-multitenancy.md §3](09-multitenancy.md)) **DEBE** añadir `__<tenant>`, con los guiones a
+`_`, igual que un `watch` de estado (§4.1). Un durable compartido **reparte** los mensajes entre quienes lo usan (A-47): sin el
+sufijo, dos copias de un servicio, una por tenant, reciben cada una la mitad de todo y confirman y descartan lo que no es suyo. Con
+50 eventos por tenant se procesaron 38 y 38, y los otros 24 se perdieron sin ningún error (A-261). El tenant de un filtro
+**DEBE** cumplir `^[a-z0-9]+(-[a-z0-9]+)*$` y medir 64 caracteres como máximo, porque forma parte de un nombre; uno que no lo
+cumpla es un error de configuración al suscribirse. Quien da un `durable` explícito decide el nombre, y también asume esto.
+
+El manifiesto lo declara en `consumes`: `{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme", "globex"] }`
+([06-security.md §3.0](06-security.md)).
+
+**Un durable, un subject.** Al abrir un durable que ya existe, el SDK **DEBE** comprobar que su filtro es el subject pedido y fallar
+si no lo es: dos `subscribe()` con el mismo `durable` explícito y distinto subject dejaban a uno recibiendo los eventos del otro (A-262).
+**DEBE** comprobarlo **antes** de pedir la creación: una petición de crear o actualizar le cambia el filtro al durable que ya
+existe, y la suscripción que lo usaba deja de recibir sin ningún error (A-277).
+
 ### 4.1 Durables de estado
 
 ```
@@ -252,6 +293,17 @@ durable compartido reparte los mensajes entre quienes lo usan (A-47), así que d
 mismo servicio con tenants distintos **necesitan** durables distintos. Con `__` como separador
 caben tres partes sin ambigüedad: ni el servicio (`[a-z0-9-]`) ni los tokens del contrato pueden
 contener `__`.
+
+**Varias copias del mismo servicio.** Con el nombre de arriba, las copias comparten el durable y se **reparten** las claves: 40 claves
+entre dos copias quedaron 20 y 20 (A-263). Es lo correcto si todas escriben en **la misma** base de datos, y es un error si cada
+una guarda su réplica **en memoria** o en un fichero propio. En ese caso cada copia abre su `watch` con un número de réplica, y el
+durable termina en `__R<n>`, en mayúscula para que no se confunda con un tenant:
+
+```
+tienda-web__state_clientes_cliente_v1__acme__R0     tienda-web__state_clientes_cliente_v1__acme__R1
+```
+
+Ver [10-state.md §5.2](10-state.md) y `replicas` en [06-security.md §3.8](06-security.md).
 
 El dueño de un dominio con estado lee su DLQ de estado con
 `<servicio>__dlq_state_<dominio>` sobre `DLQ_<DOMINIO>` (filtro `dlq.state.<dominio>.>`), el

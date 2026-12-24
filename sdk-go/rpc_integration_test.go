@@ -868,7 +868,7 @@ func firmadoPor(clave KeyPair, id string, publicas map[string]string) func(*Conn
 // peticionBruta construye a mano el sobre de una petición (lo que haría un cliente que no usa el SDK) con el `time` que se pida.
 func peticionBruta(t *testing.T, op, id, tiempo string, data any) Event {
 	t.Helper()
-	e, err := BuildRPCRequest(RPCRequestInput{Operation: op, TenantID: "acme", ID: id, Source: "/test/otro", Time: tiempo,
+	e, err := BuildRPCRequest(RPCRequestInput{Operation: op, TenantID: "acme", ID: id, Source: "/test/pedidos-api", Time: tiempo,
 		CorrelationID: id, ProducerVersion: "1.0.0", Classification: ClassificationInternal, Data: data})
 	if err != nil {
 		t.Fatal(err)
@@ -890,7 +890,7 @@ func TestRPCFirmaRequireALosDosLadosYUnaPeticionVieja(t *testing.T) {
 	env := startEnv(t, envOptions{})
 	kp1, _ := GenerateKeyPair()
 	kp2, _ := GenerateKeyPair()
-	publicas := map[string]string{"pedidos-api-1": kp1.PublicKeyPEM, "crm-api-1": kp2.PublicKeyPEM}
+	publicas := map[string]string{"pedidos-api-1": kp1.PublicKeyPEM, "crm-api-1": kp2.PublicKeyPEM, "facturacion-api-1": kp1.PublicKeyPEM}
 	metricas := NewInMemoryMetrics()
 	var ejecuciones atomic.Int32
 	crm, _, _ := env.connectAs("crm-api", func(o *ConnectOptions) { firmadoPor(kp2, "crm-api-1", publicas)(o); o.Metrics = metricas })
@@ -972,6 +972,21 @@ func TestRPCFirmaRequireALosDosLadosYUnaPeticionVieja(t *testing.T) {
 		}
 	}
 
+	// La firma es buena, pero la clave no es del servicio que dice llamar (07-signing.md §5.2).
+	ajena := peticionBruta(t, opCalcular, "01924f91-5d0b-7c1a-8e22-9a4b3c2d1e12", FormatTime(time.Now()), peticionCalcular())
+	ajena.Source = "/test/pagos-api"
+	ajena, _ = firmante.Sign(ajena)
+	bytes, _ = Serialize(ajena)
+	antes = ejecuciones.Load()
+	respuesta, err = spy.Request("rpc."+opCalcular, bytes, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _ = ParseEvent(respuesta.Data)
+	if d := datosDeError(t, ev); d.Code != "SIGNING_KEY_MISMATCH" || ejecuciones.Load() != antes {
+		t.Errorf("clave de otro servicio en rpc: %+v", d)
+	}
+
 	// Quien llama VERIFICA la respuesta: una respuesta sin firma de un responder en bruto es un fallo PERMANENT.
 	raw, _ := env.opsConn()
 	if _, err := raw.Subscribe("rpc."+opObtener, func(m *nats.Msg) {
@@ -984,7 +999,7 @@ func TestRPCFirmaRequireALosDosLadosYUnaPeticionVieja(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw.Flush()
-	fac, _, _ := env.connectAs("facturacion-api", firmadoPor(kp1, "pedidos-api-1", publicas))
+	fac, _, _ := env.connectAs("facturacion-api", firmadoPor(kp1, "facturacion-api-1", publicas))
 	_, err = fac.Request(ctx, opObtener, map[string]any{"clienteId": "cli-1"})
 	if !errors.As(err, &rr) || rr.FluxCode() != "MISSING_SIGNATURE" || rr.FluxClass() != ClassPermanent {
 		t.Errorf("una respuesta sin firma con `require`: %v", err)

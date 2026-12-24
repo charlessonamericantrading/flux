@@ -76,6 +76,8 @@
  *       { "name": "informes-api",    "watches": ["clientes.cliente.v1"] }
  *     ]
  *   }
+ *   Una entrada de `consumes` también puede ser `{ "subject": …, "tenants": ["acme"], "from": "new" }`: un durable por
+ *   tenant y ninguno sin sufijo, y desde dónde empieza al crearse (06-security.md §3.0).
  *   (en el ejemplo real, `crm-api` también lleva `serves` y `pedidos-api` y `facturacion-api`, `calls`)
  *
  * Estado replicado (specification/10-state.md; permisos en 06-security.md §3.8):
@@ -86,7 +88,8 @@
  *     sin evento: `clientes.cliente.v1`). Cada entrada es el contrato a secas —observa TODOS los
  *     tenants— o `{ "contract": …, "tenants": ["acme"] }`, que CONFINA al servicio a esos tenants:
  *     el filtro de su durable y su DIRECT.GET llevan el tenant, y el que lo aplica es el broker.
- *     `tenants` nunca puede ser una lista vacía (sería «ninguno» escrito como «todos»).
+ *     `tenants` nunca puede ser una lista vacía (sería «ninguno» escrito como «todos»). Con `"replicas": n`, un
+ *     durable por copia (`…__R0`…), para el servicio que guarda en cada una su propia réplica.
  *   · Un servicio no observa su propio dominio, y el estado NO va en `consumes`.
  *   · Una clave desconocida en un servicio (`watch` por `watches`) es un error: una errata no puede
  *     ser «un servicio sin permisos».
@@ -120,6 +123,7 @@ import {
   DOMAIN_RE,
   NKEY_USER_RE,
   analizarManifiesto,
+  describirConsume,
   loadBundle,
   permisosDe,
 } from "./lib/manifest.mjs";
@@ -293,6 +297,7 @@ if (args.json) {
         subscribe: perm.subscribe,
         owns: s.owns,
         consumes: s.subjects,
+        subscriptions: s.subscriptions,
         stateOwns: s.stateOwns,
         watches: s.watches,
         calls: s.calls,
@@ -325,9 +330,8 @@ function renderUsuario(svc, { id, placeholder, titulo }) {
   if (svc.owns.length) l.push(`      #   dueño de: ${svc.owns.join(", ")}`);
   if (svc.consumes.length) {
     l.push(`      #   consume: ${svc.consumes.join(", ")}`);
-    if (svc.consumes.join(",") !== svc.subjects.join(",")) {
-      l.push(`      #     → ${svc.subjects.join(", ")}`);
-    }
+    const expandido = svc.subscriptions.map(describirConsume);
+    if (svc.consumes.join(",") !== expandido.join(",")) l.push(`      #     → ${expandido.join(", ")}`);
   }
   if (svc.stateOwns.length) l.push(`      #   estado de: ${svc.stateOwns.join(", ")} (escribe state.<dominio>.>)`);
   if (svc.serves.length) l.push(`      #   atiende: ${svc.serves.join(", ")} (rpc.${svc.rpcDomains.join(".>, rpc.")}.> y allow_responses)`);
@@ -335,7 +339,7 @@ function renderUsuario(svc, { id, placeholder, titulo }) {
   if (svc.watches.length) {
     l.push(
       `      #   observa estado: ` +
-        svc.watches.map((w) => `${w.contract} (${w.tenants ? `tenant ${w.tenants.join(", ")}` : "todos los tenants"})`).join("; "),
+        svc.watches.map((w) => `${w.contract} (${w.tenants ? `tenant ${w.tenants.join(", ")}` : "todos los tenants"}${w.replicas ? `; ${w.replicas} copias, cada una con su réplica` : ""})`).join("; "),
     );
   }
   l.push(`      {`);

@@ -242,3 +242,4 @@ Declarado explícitamente para evitar scope creep:
 | [09-multitenancy.md](09-multitenancy.md) | Modelos de aislamiento entre tenants |
 | [10-state.md](10-state.md) | Estado replicado — extensión **opcional**: `put`, `delete`, `get`, `watch` |
 | [11-request-reply.md](11-request-reply.md) | Petición/respuesta — extensión **opcional**: `request`, `respond`, core NATS, sin stream |
+| [12-edge.md](12-edge.md) | El borde HTTP: entrega saliente firmada e `id` determinista de un hecho importado — extensión **opcional** |

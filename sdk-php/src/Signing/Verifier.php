@@ -21,6 +21,7 @@ use Psr\Log\LoggerInterface;
  * | Falta `signature` en modo `require` | `MISSING_SIGNATURE` |
  * | La firma no verifica | `INVALID_SIGNATURE` |
  * | `signkeyid` desconocido | `UNKNOWN_SIGNING_KEY` |
+ * | La clave es de otro servicio que el `source` | `SIGNING_KEY_MISMATCH` |
  */
 final class Verifier
 {
@@ -135,6 +136,16 @@ final class Verifier
                 "la firma del evento {$event->id} no verifica con la clave "
                 . "\"{$event->signkeyid}\". El evento fue alterado después de firmarse, o no lo "
                 . 'emitió quien dice'
+            );
+        }
+
+        // La firma es buena, pero ¿de quién? Sin esto, cualquier servicio con una clave
+        // válida puede firmar eventos en nombre de otro — 07-signing.md §5.2.
+        if (!Keys::ownsSource($event->signkeyid, $event->source)) {
+            return $this->fail(
+                'SIGNING_KEY_MISMATCH',
+                "el evento {$event->id} dice ser de \"{$event->source}\", pero está firmado con "
+                . "\"{$event->signkeyid}\", que es la clave de otro servicio: alguien publica en su nombre"
             );
         }
 

@@ -40,6 +40,8 @@ export function contextFromEvent(event: FluxEvent): EventContext {
   };
 }
 
+let otelApi: Promise<any> | undefined;
+
 /**
  * Lee `traceparent` de un span de OpenTelemetry activo, si lo hay.
  *
@@ -49,7 +51,10 @@ export function contextFromEvent(event: FluxEvent): EventContext {
  */
 export async function activeTraceparent(): Promise<string | undefined> {
   try {
-    const otel = await import("@opentelemetry/api" as string).catch(() => null);
+    // UNA vez por proceso: sin OpenTelemetry instalado, resolver el módulo en cada publicación recorría `node_modules` cada
+    // vez y era entre 2/3 y 5/6 de lo que costaba una petición (A-170).
+    otelApi ??= import("@opentelemetry/api" as string).catch(() => null);
+    const otel = await otelApi;
     if (!otel) return undefined;
     const span = otel.trace?.getActiveSpan?.();
     if (!span) return undefined;

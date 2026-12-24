@@ -249,6 +249,11 @@ El filtrado ocurre **antes** del handler: un evento de otro tenant se `Ack`ea y 
 — no es un fallo, no es para nosotros
 ([09-multitenancy.md §3](../specification/09-multitenancy.md)).
 
+Con filtro, **cada tenant tiene su propio consumidor** (`…__acme`): compartir uno reparte los
+eventos y cada copia perdería los de la otra. Declara el tenant en el manifiesto
+(`"consumes": [{ "subject": "…", "tenants": ["acme"] }]`) o la ACL no lo concede. Al estrenar
+consumidor se vuelve a recibir la historia del stream.
+
 El modo estricto es el punto que importa. Un filtro que hay que acordarse de poner es un
 filtro que alguien olvidará, y el fallo —ver los datos de otro tenant— **no produce ningún
 error**: produce un incidente de privacidad que se descubre semanas después.
@@ -291,6 +296,8 @@ bus, err := flux.Connect(ctx, flux.ConnectOptions{
   canonicalización aparte**: es el mismo `Serialize` del productor, y funciona porque
   [01-envelope.md](../specification/01-envelope.md) §1.1, §2.2 y §6 fijan una única
   representación en bytes.
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - `SignKeyID` va **dentro** de lo firmado. Si quedara fuera, un atacante lo cambiaría para
   que la verificación buscara otra clave.
 - Un evento que pasa por la DLQ **sigue verificando**: las `dlq*` se añaden después de
@@ -300,12 +307,13 @@ bus, err := flux.Connect(ctx, flux.ConnectOptions{
 |---|---|---|
 | `VerifyOff` (default) | Se acepta | Se acepta (no se mira) |
 | `VerifyWarn` | Se registra y se acepta | Se registra y se acepta |
-| `VerifyRequire` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` |
+| `VerifyRequire` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` / `SIGNING_KEY_MISMATCH` |
 
 `VerifyWarn` existe porque adoptar la firma en un ecosistema en marcha exige un periodo en
 el que unos productores firman y otros no. Pasar directo a `VerifyRequire` convierte en
 POISON todo evento de un servicio aún no migrado. Registra en el `Logger` de
-`ConnectOptions`; sin logger, acepta en silencio.
+`ConnectOptions` y, con o sin logger, cuenta el evento como
+`flux_events_consumed_total{outcome="invalid_signature"}`.
 
 > **Conserva las claves públicas retiradas** mientras exista algún evento firmado con ellas
 > — mínimo 90 días, la retención de la DLQ. Retirar una clave impide **emitir** con ella, no
@@ -649,7 +657,7 @@ Node usa `node:crypto`; aquí `crypto/ed25519` de la stdlib. Ninguno de los dos 
 dependencia — el SDK de Python sí la necesita, porque su stdlib no trae Ed25519.
 
 Donde Node escribe el aviso del modo `warn` con `console.warn`, aquí va al `*slog.Logger`
-de `ConnectOptions` (nil = silencio, como el resto del SDK). `NewVerifier` lo recibe como
+de `ConnectOptions` (nil = silencio, como el resto del SDK; la métrica se emite igual). `NewVerifier` lo recibe como
 segundo parámetro para que un verificador construido a mano en un test sea observable sin
 tocar variables globales.
 

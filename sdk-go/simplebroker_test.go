@@ -35,7 +35,7 @@ type simpleBroker struct {
 	logPath string
 }
 
-// newSimpleBroker prepara un broker de un tipo (sin arrancarlo): plain, tls, tls-san, mtls, tls-userpass, tls-token, jwt.
+// newSimpleBroker prepara un broker de un tipo (sin arrancarlo): plain, js (JetStream sin TLS), tls, tls-san, mtls, tls-userpass, tls-token, jwt.
 func newSimpleBroker(t *testing.T, kind string) *simpleBroker {
 	t.Helper()
 	bin := requireInfra(t)
@@ -49,6 +49,8 @@ func newSimpleBroker(t *testing.T, kind string) *simpleBroker {
 	body := ""
 	switch kind {
 	case "plain":
+	case "js":
+		body = fmt.Sprintf("jetstream {\n  store_dir: %q\n}\n", filepath.Join(dir, "js"))
 	case "tls":
 		body = tlsBlock(b.PKI.ServerCert, b.PKI.ServerKey, "")
 	case "tls-san":

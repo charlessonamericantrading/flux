@@ -18,9 +18,9 @@ import (
 
 const (
 	subjectCreado = "pedidos.pedido.v1.creado"
-	pullCreado    = "$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado"
-	ackCreado     = "$JS.ACK.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado.>"
-	infoCreado    = "$JS.API.CONSUMER.INFO.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado"
+	pullCreado    = "$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado__acme"
+	ackCreado     = "$JS.ACK.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado__acme.>"
+	infoCreado    = "$JS.API.CONSUMER.INFO.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado__acme"
 )
 
 func ctxT(t *testing.T, d time.Duration) context.Context {
@@ -194,7 +194,7 @@ func TestG_SinPermisoParaConsultarElStreamDeLaDLQEsPermissionDenied(t *testing.T
 func TestG_UnConsumidorQueFaltaYNoSePuedeCrearEsNotProvisioned_ConDevSeCrea(t *testing.T) {
 	env := startEnv(t, envOptions{Variants: []variant{{Name: "fact-dev", Base: "facturacion-api", Dev: true}}})
 	_, ops := env.opsConn()
-	if err := ops.DeleteConsumer(ctxT(t, 10*time.Second), "EVT_PEDIDOS", "facturacion-api__pedidos_pedido_v1_creado"); err != nil {
+	if err := ops.DeleteConsumer(ctxT(t, 10*time.Second), "EVT_PEDIDOS", "facturacion-api__pedidos_pedido_v1_creado__acme"); err != nil {
 		t.Fatalf("no se pudo borrar el durable aprovisionado: %v", err)
 	}
 
@@ -210,10 +210,10 @@ func TestG_UnConsumidorQueFaltaYNoSePuedeCrearEsNotProvisioned_ConDevSeCrea(t *t
 	if !errors.As(err, &np) {
 		t.Fatalf("err = %v (%T), se esperaba *NotProvisionedError", err, err)
 	}
-	if np.Resource != ResourceConsumer || np.Name != "facturacion-api__pedidos_pedido_v1_creado" || np.Stream != "EVT_PEDIDOS" {
+	if np.Resource != ResourceConsumer || np.Name != "facturacion-api__pedidos_pedido_v1_creado__acme" || np.Stream != "EVT_PEDIDOS" {
 		t.Errorf("recurso = %s %q en %q", np.Resource, np.Name, np.Stream)
 	}
-	if !strings.Contains(np.DeniedSubject, "$JS.API.CONSUMER.CREATE.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado") {
+	if !strings.Contains(np.DeniedSubject, "$JS.API.CONSUMER.CREATE.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado__acme") {
 		t.Errorf("subject denegado = %q", np.DeniedSubject)
 	}
 	if !strings.Contains(np.Error(), "flux provision") || !strings.Contains(np.Error(), "operación") {
@@ -223,7 +223,7 @@ func TestG_UnConsumidorQueFaltaYNoSePuedeCrearEsNotProvisioned_ConDevSeCrea(t *t
 		t.Errorf("tardó %v: no es un timeout", d)
 	}
 	// Un durable que falta NO se recrea en producción (reentregaría hasta 30 días de eventos con deliver_policy all).
-	if _, err := ops.Consumer(ctxT(t, 5*time.Second), "EVT_PEDIDOS", "facturacion-api__pedidos_pedido_v1_creado"); err == nil {
+	if _, err := ops.Consumer(ctxT(t, 5*time.Second), "EVT_PEDIDOS", "facturacion-api__pedidos_pedido_v1_creado__acme"); err == nil {
 		t.Error("el SDK recreó un durable sin permiso para ello")
 	}
 
@@ -237,7 +237,7 @@ func TestG_UnConsumidorQueFaltaYNoSePuedeCrearEsNotProvisioned_ConDevSeCrea(t *t
 		t.Fatalf("con CONSUMER.CREATE concedido (--dev) debe crearlo: %v", err)
 	}
 	s.Unsubscribe()
-	if _, err := ops.Consumer(ctxT(t, 5*time.Second), "EVT_PEDIDOS", "facturacion-api__pedidos_pedido_v1_creado"); err != nil {
+	if _, err := ops.Consumer(ctxT(t, 5*time.Second), "EVT_PEDIDOS", "facturacion-api__pedidos_pedido_v1_creado__acme"); err != nil {
 		t.Errorf("el durable no se creó: %v", err)
 	}
 }
@@ -305,7 +305,7 @@ func TestG_UnAckDenegadoSoloDejaRastroEnElLogger_UnaVezPorSubject(t *testing.T) 
 	}
 	time.Sleep(500 * time.Millisecond)
 
-	if n := sink.Count("$JS.ACK.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado.>"); n != 1 {
+	if n := sink.Count("$JS.ACK.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado__acme.>"); n != 1 {
 		t.Errorf("el ack denegado debe avisarse UNA vez por subject (3 eventos): %d líneas:\n%s", n, sink.text())
 	}
 	if !sink.Contains("REENTREGA") || !sink.Contains("ERROR") {
