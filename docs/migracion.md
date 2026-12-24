@@ -40,9 +40,9 @@ NODE_EXTRA_CA_CERTS=.dev-secure/ca.pem node cli/src/index.mjs provision services
 NATS_SERVER=/ruta/a/nats-server node examples/ecosistema/run.mjs
 ```
 
-**Qué lenguaje.** Hoy solo los SDKs de **Node y Rust** tienen estado, petición/respuesta y la configuración segura (columna *Capacidades* del
-[`README.md`](../README.md)). Un servicio en PHP, Python, Go, Java o .NET **no es compatible con la configuración segura** de forma nativa: tiene que ser un **cliente
-de borde** (`"via": "gateway"`, §3 filas 8 a 10), con los mismos permisos que cualquier servicio. La paridad de los otros cinco SDKs es la Fase 6 del plan.
+**Qué lenguaje.** Mira la columna *Capacidades* del [`README.md`](../README.md): un SDK que no declara `security` **no es compatible con la configuración segura**
+de forma nativa, y uno sin `state` o `rpc` no tiene estado o petición/respuesta. Un servicio en ese lenguaje tiene que ser un **cliente de borde**
+(`"via": "gateway"`, §3 filas 8 a 10), con los mismos permisos que cualquier servicio.
 
 ## 2. Qué primitiva uso
 
@@ -658,7 +658,7 @@ flux sustituye las **integraciones entre tus sistemas**. Sigue siendo HTTP:
 - **Las llamadas salientes a APIs de terceros** (cobrar con la API de la pasarela, enviar un correo). El gateway entrega *eventos* a una URL (fila 9), no hace llamadas arbitrarias. Esa llamada la hace un servicio tuyo, y es un efecto: la idempotencia (`Idempotency-Key` derivada del `id` del evento) es tuya.
 - **Tiempo real hacia el navegador** (fila 12) y **la transferencia de ficheros grandes** (fila 11).
 - **Consultas ad hoc** (buscar, filtrar, agregar). El estado es *un valor por clave*, no una base de datos consultable: no hay «lista los clientes de Madrid». Lo que necesites consultar, lo consultas **en tu copia local** (la fila 4: la mantienes tú, en tu base de datos).
-- **Un servicio escrito en un lenguaje sin SDK con estado/petición/respuesta** (todos menos Node y Rust, hoy): va por el gateway como cliente de borde hasta la Fase 6.
+- **Un servicio escrito en un lenguaje sin SDK con estado/petición/respuesta** (columna *Capacidades* del [`README.md`](../README.md)): va por el gateway como cliente de borde.
 
 ## 6. Lista de comprobación de seguridad
 

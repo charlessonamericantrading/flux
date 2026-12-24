@@ -7,6 +7,7 @@ import { PoisonError } from "./errors.js";
 import { MAX_MESSAGE_BYTES, subjectToType } from "./protocol.js";
 import { InvalidDataClassificationError } from "./state-errors.js";
 import { truncateUtf8Bytes } from "./text.js";
+import { aJson, mismoData, recordarTexto } from "./raw.js";
 import { canonicalTime } from "./time.js";
 
 export type DataClassification =
@@ -225,7 +226,7 @@ export function buildEvent<T>(input: BuildEventInput<T>): FluxEvent<T> {
 const encoder = new TextEncoder();
 
 export function serialize(event: FluxEvent, limit: number = MAX_MESSAGE_BYTES): Uint8Array {
-  const bytes = encoder.encode(JSON.stringify(event));
+  const bytes = encoder.encode(aJson(event));
   if (bytes.byteLength > limit) {
     // Fallar aquí y no en el broker: el mensaje del broker no dice qué hacer.
     throw new EnvelopeError(
@@ -253,9 +254,11 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
  * llega al handler (04-errors.md §1.3).
  */
 export function parseEvent(bytes: Uint8Array): FluxEvent {
+  let texto: string;
   let raw: unknown;
   try {
-    raw = JSON.parse(decoder.decode(bytes));
+    texto = decoder.decode(bytes);
+    raw = JSON.parse(texto);
   } catch (cause) {
     throw new PoisonError("el cuerpo del mensaje no es JSON válido", {
       code: "MALFORMED_JSON",
@@ -348,6 +351,7 @@ export function parseEvent(bytes: Uint8Array): FluxEvent {
     );
   }
 
+  recordarTexto(e, texto);
   return e as unknown as FluxEvent;
 }
 
@@ -393,7 +397,7 @@ export function toDlqEvent(
   // Ninguna es incorrecta como JSON, pero rompe el replay verbatim y cualquier firma
   // futura sobre el evento serializado.
   const { data, ...rest } = event;
-  return {
+  return mismoData(event, {
     ...rest,
     dlqreason: info.reason,
     dlqattempts: info.attempts,
@@ -405,7 +409,7 @@ export function toDlqEvent(
         ? tiempoCanonico(dlqtime, (m) => new InvalidEnvelopeInputError(m, "WRONG_ATTRIBUTE_TYPE"))
         : new Date().toISOString(),
     data,
-  };
+  });
 }
 
 /** Quita las extensiones `dlq*`. El `id` original se conserva — 04-errors.md §4.1. */
@@ -414,5 +418,5 @@ export function stripDlqExtensions(event: FluxEvent): FluxEvent {
     dlqreason: _r, dlqattempts: _a, dlqconsumer: _c,
     dlqerror: _e, dlqtime: _t, ...rest
   } = event;
-  return rest as FluxEvent;
+  return mismoData(event, rest as FluxEvent);
 }
