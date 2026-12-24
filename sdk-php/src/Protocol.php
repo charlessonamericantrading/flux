@@ -20,6 +20,25 @@ final class Protocol
     /** 1 MiB. Ver 01-envelope.md §7. */
     public const MAX_MESSAGE_BYTES = 1_048_576;
 
+    /** Lo más que mide un evento al publicar: 1 MiB menos 8 KiB, el sitio de las extensiones `dlq*` — 04-errors.md §3.1. */
+    public const MAX_EVENT_BYTES = self::MAX_MESSAGE_BYTES - 8_192;
+
+    public const TTL_HEADER = 'Nats-TTL';
+
+    /** Retención que aplica el broker por mensaje, en segundos — 06-security.md §5. Lo que no está dura lo que el stream. */
+    public const RETENTION_SECONDS = ['confidential' => 604_800, 'restricted' => 86_400];
+
+    /** Código de JetStream: el stream no tiene `allow_msg_ttl`. */
+    public const ERR_TTL_DISABLED = 10166;
+
+    /** @return array<string,string> la cabecera `Nats-TTL` de la clasificación, o nada */
+    public static function ttlHeaders(string $classification): array
+    {
+        $s = self::RETENTION_SECONDS[$classification] ?? null;
+
+        return $s === null ? [] : [self::TTL_HEADER => (string) $s];
+    }
+
     // ─── Configuración canónica de consumidor — 03-delivery.md §2 ─────────────
 
     public const ACK_POLICY = 'explicit';

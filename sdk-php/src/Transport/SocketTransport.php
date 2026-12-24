@@ -182,6 +182,8 @@ final class SocketTransport implements StateTransport
             'max_age' => Protocol::nanos($maxAgeMs),
             // Con 3 réplicas no arrancaría contra un NATS de un solo nodo, y crear streams desde el SDK es comodidad de desarrollo.
             'num_replicas' => Protocol::STREAM_REPLICAS_SDK_DEFAULT,
+            // Sin esto el broker rechaza un mensaje con `Nats-TTL` (06-security.md §5).
+            'allow_msg_ttl' => true,
         ];
         if ($duplicateWindowMs !== null) {
             $config['duplicate_window'] = Protocol::nanos($duplicateWindowMs);
@@ -478,6 +480,9 @@ final class SocketTransport implements StateTransport
             );
         }
         if (isset($ack['error'])) {
+            if (self::errorCode($ack) === Protocol::ERR_TTL_DISABLED) {
+                throw new TtlRejectedException($subject);
+            }
             throw new \RuntimeException(
                 "JetStream rechazó la publicación en \"{$subject}\": " . self::errorText($ack) . '. Si dice «no stream», ningún stream captura '
                 . 'ese subject: revisa las mayúsculas (NATS es case-sensitive) y que el stream del dominio exista.'

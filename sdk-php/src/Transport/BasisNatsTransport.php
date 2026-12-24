@@ -88,6 +88,7 @@ final class BasisNatsTransport implements NatsTransport
             // Con 3 réplicas no arrancaría contra un NATS de un solo nodo, y crear streams
             // desde el SDK es comodidad de desarrollo — 02-naming.md §3.2.
             'num_replicas' => Protocol::STREAM_REPLICAS_SDK_DEFAULT,
+            'allow_msg_ttl' => true,
         ];
 
         if ($duplicateWindowMs !== null) {
@@ -255,6 +256,9 @@ final class BasisNatsTransport implements NatsTransport
         }
 
         if (is_array($response) && isset($response['error'])) {
+            if (($response['error']['err_code'] ?? null) === Protocol::ERR_TTL_DISABLED) {
+                throw new TtlRejectedException($subject);
+            }
             $error = is_array($response['error'])
                 ? json_encode($response['error'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
                 : (string) $response['error'];

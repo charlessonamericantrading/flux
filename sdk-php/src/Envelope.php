@@ -267,16 +267,17 @@ final class Envelope
      *
      * @throws EnvelopeException
      */
-    public static function serialize(FluxEvent $event): string
+    public static function serialize(FluxEvent $event, int $limit = Protocol::MAX_MESSAGE_BYTES): string
     {
         $json = self::encode($event);
 
         $bytes = strlen($json);
-        if ($bytes > Protocol::MAX_MESSAGE_BYTES) {
+        if ($bytes > $limit) {
             // Fallar aquí y no en el broker: el mensaje del broker no dice qué hacer.
             throw new EnvelopeException(
-                "evento de {$bytes} bytes supera el límite de " . Protocol::MAX_MESSAGE_BYTES
-                . ' (1 MiB). Aplica claim-check: sube el contenido a almacenamiento de objetos '
+                "evento de {$bytes} bytes supera el límite de {$limit} (1 MiB"
+                . ($limit === Protocol::MAX_MESSAGE_BYTES ? '' : ' menos el sitio de las extensiones dlq*')
+                . '). Aplica claim-check: sube el contenido a almacenamiento de objetos '
                 . 'y publica { uri, sha256, bytes } en su lugar (01-envelope.md §7).'
             );
         }

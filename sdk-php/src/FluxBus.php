@@ -297,10 +297,12 @@ final class FluxBus
             // `duplicate_window`. NO deduplica reentregas de consumo — 03-delivery.md §3.
             // Es el malentendido más común del protocolo y nunca sustituye a la
             // idempotencia del consumidor.
-            $this->transport->publish(
+            $this->send(
                 $subject,
-                Envelope::serialize($event),
+                Envelope::serialize($event, Protocol::MAX_EVENT_BYTES),
                 [Protocol::MSG_ID_HEADER => $event->id],
+                $event->dataclassification,
+                Protocol::streamName($parsed->domain),
             );
         } catch (\Throwable $e) {
             $this->metrics->eventPublished($subject, PublishOutcome::Error);
@@ -311,6 +313,31 @@ final class FluxBus
         $this->metrics->eventPublished($subject, PublishOutcome::Ok);
 
         return $event;
+    }
+
+    /**
+     * Publica con la caducidad de su clasificación. Si el stream no la admite NO se publica sin ella: sería guardar 30 días
+     * lo que se prometió guardar 7 (06-security.md §5).
+     *
+     * @param array<string,string> $headers
+     */
+    private function send(string $subject, string $payload, array $headers, string $classification, string $stream): void
+    {
+        try {
+            $this->transport->publish($subject, $payload, $headers + Protocol::ttlHeaders($classification));
+        } catch (Transport\TtlRejectedException $e) {
+            throw new NotProvisionedException(
+                'stream',
+                $stream,
+                null,
+                $this->options->service,
+                '$JS.API.STREAM.UPDATE.' . $stream,
+                "el stream \"{$stream}\" no admite caducidad por mensaje (`allow_msg_ttl`), y un evento `{$classification}` debe borrarse a las "
+                . (Protocol::RETENTION_SECONDS[$classification] / 3600) . ' h (06-security.md §5). No se ha publicado. Actualízalo con '
+                . '`flux provision <services.json>`, con credenciales de operación; no toca los mensajes que ya tiene.',
+                $e,
+            );
+        }
     }
 
     private function schemaFor(string $subject): string
@@ -1057,12 +1084,14 @@ final class FluxBus
     ): void {
         $dead = Envelope::toDlqEvent($event, $reason, $attempts, $consumer, $error);
 
-        $this->transport->publish(
+        $this->send(
             Protocol::dlqSubject($subject),
             Envelope::serialize($dead),
             // El id lleva el consumidor: dos consumidores distintos del mismo evento tienen
             // derecho a un registro cada uno en la DLQ.
             [Protocol::MSG_ID_HEADER => "dlq-{$event->id}-{$consumer}"],
+            $event->dataclassification,
+            Protocol::dlqStreamName(Protocol::parseSubject($subject)->domain),
         );
     }
 
@@ -1078,6 +1107,7 @@ final class FluxBus
     {
         $id = Protocol::uuid7();
         $now = Envelope::now();
+        $classification = self::declaredClassification($raw) ?? 'confidential';
 
         // Se construye a mano y no con Envelope::build porque no hay subject de dominio del
         // que derivar el `type`. El orden de las claves es el normativo: `data` el último y
@@ -1093,7 +1123,7 @@ final class FluxBus
             'correlationid' => $id,
             'tenantid' => 'system',
             'producerversion' => $this->options->version,
-            'dataclassification' => 'internal',
+            'dataclassification' => $classification,
             'dlqreason' => ErrorClass::Poison->value,
             'dlqattempts' => 1,
             'dlqconsumer' => $consumer,
@@ -1109,10 +1139,12 @@ final class FluxBus
         ];
 
         try {
-            $this->transport->publish(
+            $this->send(
                 Protocol::dlqSubject($subject),
                 Json::encode($envelope),
                 [Protocol::MSG_ID_HEADER => "poison-{$id}"],
+                $classification,
+                Protocol::dlqStreamName(Protocol::parseSubject($subject)->domain),
             );
 
             return true;
@@ -1122,6 +1154,15 @@ final class FluxBus
 
             return false;
         }
+    }
+
+    /** La clasificación que declara un cuerpo que no es un evento válido, si se puede leer y es una de las cuatro. */
+    private static function declaredClassification(string $raw): ?string
+    {
+        $tree = json_decode($raw, false, 64);
+        $c = $tree instanceof \stdClass ? ($tree->dataclassification ?? null) : null;
+
+        return is_string($c) && in_array($c, Envelope::VALID_CLASSIFICATIONS, true) ? $c : null;
     }
 
     // ─── provisión de streams ─────────────────────────────────────────────────
