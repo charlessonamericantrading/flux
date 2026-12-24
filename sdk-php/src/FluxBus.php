@@ -1149,18 +1149,23 @@ final class FluxBus
     ): bool {
         $subject = $subscription->subject;
         $sequence = Ack::streamSequence($message->replyTo) ?? 0;
+        // El id lleva el consumidor: dos consumidores del mismo evento tienen derecho a un registro cada uno.
+        $msgId = DlqStore::msgId($event->id, $subscription->durable, $sequence);
         $dead = DlqStore::fit(
             Envelope::toDlqEvent($event, $reason, $attempts, $subscription->durable, $error),
             $subscription->stream,
             $sequence,
+            $msgId,
+            $this->transport instanceof Transport\SocketTransport
+                ? $this->transport->connection()->maxPayload()
+                : Protocol::MAX_MESSAGE_BYTES,
         );
 
         return $this->storeInDlq(
             $subject,
             $message,
             Envelope::encode($dead),
-            // El id lleva el consumidor: dos consumidores del mismo evento tienen derecho a un registro cada uno.
-            DlqStore::msgId($event->id, $subscription->durable, $sequence),
+            $msgId,
             $event->dataclassification,
             $attempts,
             "el evento {$event->id} de {$subject} ({$reason->value})",

@@ -18,8 +18,8 @@ final class DlqStore
     /** En una entrega que no es la última basta con esto: si la DLQ sigue sin contestar, el mensaje se reentrega. */
     public const NOT_LAST_BUDGET_MS = 15_000;
 
-    /** Lo que se deja para las cabeceras: el límite del broker las cuenta. */
-    private const HEADERS_ROOM = 512;
+    /** Las cabeceras cuentan en `max_payload` (A-278): el `Nats-Msg-Id` y, de sobra, el resto. */
+    private const HEADERS_ROOM = 128;
 
     /** La secuencia distingue el evento reproducido del original, que si no se descarta por duplicado. */
     public static function msgId(string $id, string $consumer, int $sequence): string
@@ -31,9 +31,9 @@ final class DlqStore
      * Un evento que con sus extensiones `dlq*` ya no cabe en el broker se guarda sin su `data`, con la referencia a dónde
      * está el original. `publish()` deja sitio para ellas: solo ocurre con un productor que no lo hace.
      */
-    public static function fit(FluxEvent $dead, string $stream, int $sequence): FluxEvent
+    public static function fit(FluxEvent $dead, string $stream, int $sequence, string $msgId, int $maxPayload): FluxEvent
     {
-        if (strlen(Envelope::encode($dead)) <= Protocol::MAX_MESSAGE_BYTES - self::HEADERS_ROOM) {
+        if (strlen(Envelope::encode($dead)) <= min(Protocol::MAX_MESSAGE_BYTES, $maxPayload) - self::HEADERS_ROOM - strlen($msgId)) {
             return $dead;
         }
 

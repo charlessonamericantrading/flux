@@ -129,4 +129,23 @@ final class CorreccionesDlqTest extends CorreccionesTestCase
         self::assertSame('data', array_key_last($muerto), '`data` sigue siendo el último');
         self::assertSame(0, $this->sinConfirmar());
     }
+
+    /** A-278: las cabeceras cuentan en `max_payload`, así que una copia de 1 MiB justo no entra nunca. */
+    public function testUnaCopiaDeUnMibJustoSeGuardaSinSuData(): void
+    {
+        $bus = $this->bus('facturacion-api');
+        $bus->subscribe(self::SUBJECT, self::rechaza());
+        $modelo = $bus->publish(self::SUBJECT, ['x' => '']);
+        $bus->run(maxMessages: 1, maxSeconds: 10, idleTimeoutMs: 500);
+        $sinRelleno = strlen((string) base64_decode($this->ops->api('$JS.API.STREAM.MSG.GET.DLQ_PEDIDOS', ['seq' => 1])['message']['data']));
+
+        $justo = $modelo->withData(['x' => str_repeat('a', 1_048_576 - $sinRelleno)]);
+        // Otro `id` de la misma longitud: si no, la copia se descarta por duplicada.
+        $bytes = str_replace($modelo->id, strrev($modelo->id), \Flux\Envelope::encode($justo));
+        $this->ops->publish(self::SUBJECT, $bytes);
+        $bus->run(maxMessages: 1, maxSeconds: 20, idleTimeoutMs: 500);
+
+        self::assertSame('data', $this->guardado('DLQ_PEDIDOS', 2)['data']['data']['omitido'] ?? null);
+        self::assertSame(0, $this->sinConfirmar());
+    }
 }
