@@ -158,6 +158,10 @@ El SDK no puede saber cuál de los dos es, así que lo dice el manifiesto:
 Al cerrar, el SDK **DEBE**, en este orden: dejar de pedir; **esperar al handler en curso** y a su `ack`, con un tope de 25 s; devolver con `nak`
 lo que tenía pedido y sin empezar, para que otra copia lo tome ya y no dentro de 30 s; y solo entonces cerrar la conexión.
 
+«Lo que tenía pedido» incluye **lo que aún viaja**: el broker lo da por entregado al enviarlo, y si el SDK deja de escuchar en el acto nadie lo
+devuelve. **DEBE** darse de baja, seguir escuchando un viaje de ida y vuelta, y mandar los `nak` después de la baja: antes, el broker se los
+devuelve a quien los suelta (A-274). `close()` **DEBE** terminar también con el broker caído, y dejar de reconectar (A-275).
+
 ## 3. Deduplicación de productor
 
 Un SDK L1 **DEBE** establecer la cabecera NATS:
@@ -281,9 +285,10 @@ Un SDK L2 **DEBE**:
 - Reconectar indefinidamente con backoff exponencial **con jitter** — sin jitter,
   mil servicios reconectan en el mismo milisegundo y tiran el cluster que acaba de
   levantarse.
-- Encolar los `publish()` en memoria durante la desconexión, con un límite explícito,
-  y **fallar en alto** al alcanzarlo. Encolar sin límite convierte un corte de red en
-  un OOM.
+- Hacer que un `publish()` durante la desconexión **espere** a que vuelva la conexión con un
+  límite explícito —`publish.connectWaitMs`, 5 s— y **falle en alto** al alcanzarlo. Una cola
+  sin límite convierte un corte de red en un OOM, y una que se vacía al volver publica lo que
+  ya se dio por fallido.
 - **NO DEBE** perder acks pendientes en silencio: un mensaje sin ack antes de la caída
   se reentregará, y eso es correcto — es exactamente el caso que la idempotencia
   cubre.
@@ -294,9 +299,19 @@ estado y en `flux_connection_state` ([08-observability.md §2.1](08-observabilit
 si la conexión «está cerrada» no sirve: con reconexión indefinida no se cierra nunca, y con el broker muerto el SDK de Node y el
 `/healthz` del gateway seguían en verde (A-266).
 
-**Un `publish()` que falla no ha publicado, o reintenta con el mismo `id`.** Si la librería guarda el mensaje durante la caída y lo envía al
-volver, el error es falso, y el reintento de la aplicación crea un segundo hecho con otro `id` que nadie puede deduplicar (A-267, medido
-en Rust). El SDK **DEBE** evitarlo: no dejar mensajes en la cola de una conexión caída, o repetir él mismo con los mismos bytes.
+**Un `publish()` que falla no ha publicado.** Es lo que la aplicación entiende, y lo que hace después es publicar otra vez: con otro
+`id`, que es un segundo hecho que nadie puede deduplicar. Un SDK **DEBE** cumplirlo así (`protocol.json` → `publish`):
+
+| Situación | Qué hace el SDK |
+|---|---|
+| Sin conexión | Espera hasta 5 s y falla con `NOT_CONNECTED`. **NO DEBE** entregar el mensaje a una librería que lo guarde para después: el error sería falso (A-267, medido en Rust) |
+| El broker contesta que no (permiso, límites del stream, ningún stream captura el subject) | Falla: no está guardado |
+| Se envió y el acuse no llega | **DEBE** repetirlo él mismo, con los **mismos bytes** y el **mismo `Nats-Msg-Id`**, hasta que el broker conteste. Un «duplicado» en el reintento es que el primero llegó |
+| Sigue sin contestar a los 60 s, o el servicio se cierra | Falla con `PUBLISH_UNKNOWN`, que dice que **puede** haberse publicado |
+
+El tope es la mitad de `duplicate_window` (2 min): más allá, repetir puede guardar dos copias. Son copias con el mismo `id` y el
+consumidor las descarta, pero no hay motivo para crearlas. Quien necesite repetir después de un `PUBLISH_UNKNOWN` publica con
+`externalKey` y `time` ([01-envelope.md §2.6.1](01-envelope.md)): el `id` será el mismo.
 
 ### 6.1 La primera conexión: esperar al broker, no a lo que no cambia
 

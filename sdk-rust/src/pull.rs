@@ -28,6 +28,8 @@ const TARGET_BATCH: Duration = Duration::from_secs(1);
 /// Cuánto guarda el broker una petición sin contestar. Corto a propósito: si la petición se pierde
 /// en una reconexión, el consumo se detiene como mucho este tiempo (más el margen del cliente).
 const PULL_EXPIRES: Duration = Duration::from_secs(5);
+/// Lo que se espera, al parar, a los mensajes que el broker ya envió.
+const IN_FLIGHT_WAIT: Duration = Duration::from_secs(2);
 /// Tope de la parada ordenada — `protocol.json` → `consumer.shutdown.maxWaitMs`.
 pub(crate) const SHUTDOWN_WAIT: Duration = Duration::from_secs(25);
 
@@ -100,13 +102,98 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Recoge sin esperar lo que la petición en curso ya tenga recibido y la abandona.
-fn drain_batch(batch: &mut Option<consumer::pull::Batch>, queue: &mut VecDeque<Message>) {
-    if let Some(mut b) = batch.take() {
-        while let Some(Some(Ok(m))) = b.next().now_or_never() {
-            queue.push_back(m);
+/// Una petición de lote en curso.
+///
+/// Es el `Batch` de `async-nats` con lo único que le falta: poder **dejar de pedir sin dejar de
+/// escuchar** ([`abandon`]). Soltar un `Batch` cancela la suscripción en el acto, y lo que el broker
+/// ya había enviado y aún viajaba se queda sin dueño hasta que vence su `ack_wait`, 30 s.
+struct Pull {
+    subscriber: async_nats::Subscriber,
+    context: jetstream::Context,
+    left: usize,
+    /// El broker avisa cuando la petición caduca; esto es por si ese aviso se pierde.
+    lost: Pin<Box<tokio::time::Sleep>>,
+}
+
+type PullError = Box<dyn std::error::Error + Send + Sync>;
+
+impl Pull {
+    async fn open(bus: &Bus, consumer: &PullConsumer, size: usize) -> Result<Self, PullError> {
+        let client = &bus.inner.client;
+        let inbox = async_nats::Subject::from(client.new_inbox());
+        let subscriber = client.subscribe(inbox.clone()).await?;
+        let config = consumer::pull::BatchConfig {
+            batch: size,
+            expires: Some(PULL_EXPIRES),
+            ..Default::default()
+        };
+        consumer.request_batch(config, inbox).await?;
+        Ok(Self {
+            subscriber,
+            context: bus.inner.js.clone(),
+            left: size,
+            lost: Box::pin(tokio::time::sleep(PULL_EXPIRES + Duration::from_secs(5))),
+        })
+    }
+
+    /// El siguiente mensaje. `None`: la petición ha terminado, servida o caducada.
+    async fn next(&mut self) -> Option<Result<Message, PullError>> {
+        use async_nats::StatusCode;
+        while self.left > 0 {
+            let message = tokio::select! {
+                m = self.subscriber.next() => m?,
+                () = &mut self.lost => return None,
+            };
+            match message.status.unwrap_or(StatusCode::OK) {
+                StatusCode::OK => {
+                    self.left -= 1;
+                    return Some(Ok(Message {
+                        message,
+                        context: self.context.clone(),
+                    }));
+                }
+                StatusCode::IDLE_HEARTBEAT => {}
+                // Caducada, o sin nada que dar.
+                StatusCode::TIMEOUT | StatusCode::NOT_FOUND => return None,
+                status => {
+                    self.left = 0;
+                    let why = message.description.unwrap_or_default();
+                    return Some(Err(format!("el broker contestó {status}: {why}").into()));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Deja de pedir y recoge en `queue` lo que el broker ya había enviado.
+///
+/// Se sigue escuchando mientras una consulta va y vuelve por la misma conexión: lo que el broker
+/// envió antes de contestarla llega antes que la respuesta. (`Subscriber::drain()` no sirve: en
+/// `async-nats` 0.50 suelta la suscripción sin esperar al `PONG`.) La baja va **antes** de los
+/// `nak`: al revés, el broker nos devolvería a nosotros lo que soltamos.
+async fn abandon<S: Sink>(
+    bus: &Bus,
+    sink: &S,
+    batch: &mut Option<Pull>,
+    queue: &mut VecDeque<Message>,
+) {
+    let Some(mut pull) = batch.take() else { return };
+    if bus.is_connected() {
+        let round_trip = tokio::time::timeout(IN_FLIGHT_WAIT, sink.reopen());
+        tokio::pin!(round_trip);
+        loop {
+            tokio::select! {
+                biased;
+                item = pull.next() => match item {
+                    Some(Ok(m)) => queue.push_back(m),
+                    _ => break,
+                },
+                _ = &mut round_trip => break,
+            }
         }
     }
+    let _ = pull.subscriber.unsubscribe().await;
 }
 
 /// El bucle de un consumidor, hasta que se pide parar.
@@ -121,7 +208,7 @@ pub(crate) async fn run<S: Sink>(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut queue: VecDeque<Message> = VecDeque::new();
-    let mut batch: Option<consumer::pull::Batch> = None;
+    let mut batch: Option<Pull> = None;
     let mut sizer = Sizer::default();
     let mut wip = tokio::time::interval(ack_wait / 2);
     wip.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -166,7 +253,7 @@ pub(crate) async fn run<S: Sink>(
                         }
                         () = stopped(&mut stop_rx), if !draining => {
                             draining = true;
-                            drain_batch(&mut batch, &mut queue);
+                            abandon(&bus, &sink, &mut batch, &mut queue).await;
                             deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_WAIT);
                         }
                         // El handler no termina a tiempo: lo que no ha empezado no tiene por qué
@@ -196,13 +283,7 @@ pub(crate) async fn run<S: Sink>(
                     continue;
                 }
             }
-            let request = consumer
-                .batch()
-                .max_messages(sizer.batch())
-                .expires(PULL_EXPIRES)
-                .messages()
-                .await;
-            match request {
+            match Pull::open(&bus, &consumer, sizer.batch()).await {
                 Ok(b) => batch = Some(b),
                 Err(e) => {
                     recover(
@@ -240,15 +321,13 @@ pub(crate) async fn run<S: Sink>(
     }
 
     // Parada: dejar de pedir y devolver lo pedido sin empezar, para que otra copia lo tome ya.
-    drain_batch(&mut batch, &mut queue);
+    abandon(&bus, &sink, &mut batch, &mut queue).await;
     nak_all(&mut queue).await;
 }
 
-async fn next_of(
-    batch: &mut Option<consumer::pull::Batch>,
-) -> Option<Result<Message, Box<dyn std::error::Error + Send + Sync>>> {
+async fn next_of(batch: &mut Option<Pull>) -> Option<Result<Message, PullError>> {
     match batch {
-        Some(b) => b.next().await,
+        Some(pull) => pull.next().await,
         None => std::future::pending().await,
     }
 }

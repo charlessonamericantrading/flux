@@ -9,6 +9,7 @@
 import { after, afterEach, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import { connect as abrir, createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -53,6 +54,36 @@ const PEDIDO = {
   aggregateVersion: 1,
   lineas: [{ sku: "a", cantidad: 1, precioUnitarioCents: 100 }],
 };
+
+/** Un intermediario que puede tragarse lo que contesta el broker y cortar las conexiones. */
+async function intermediario(destino: number) {
+  const vivos = new Set<Socket>();
+  const p = {
+    mudo: false,
+    /** Lo que tarda en llegar al cliente lo que envía el broker. */
+    retrasoMs: 0,
+    port: 0,
+    corta: () => vivos.forEach((s) => s.destroy()),
+    cierra: () => (p.corta(), servidor.close()),
+  };
+  const servidor = createServer((cliente) => {
+    const broker = abrir(destino, "127.0.0.1");
+    for (const [s, otro] of [[cliente, broker], [broker, cliente]] as const) {
+      vivos.add(s);
+      s.on("error", () => {});
+      s.on("close", () => (vivos.delete(s), otro.destroy()));
+    }
+    cliente.pipe(broker);
+    broker.on("data", (d) => {
+      if (p.mudo) return;
+      if (p.retrasoMs) setTimeout(() => cliente.destroyed || cliente.write(d), p.retrasoMs);
+      else cliente.write(d);
+    });
+  });
+  await new Promise<void>((r) => servidor.listen(0, "127.0.0.1", r));
+  p.port = (servidor.address() as { port: number }).port;
+  return p;
+}
 
 describeBroker("entrega sin pérdidas silenciosas", () => {
   let broker: Broker;
@@ -204,6 +235,51 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
     assert.deepEqual([...resto].sort((a, b) => a - b), [101, 102, 103, 104, 105, 106, 107, 108, 109]);
   });
 
+  test("lo que ya viaja hacia una copia que se cierra lo toma otra YA, no a los 30 s", { timeout: 30_000 }, async () => {
+    const paso = await intermediario(broker.port);
+    try {
+      const productor = await abrir("pedidos-api");
+      const bus = await abrir("facturacion-api", {}, `nats://127.0.0.1:${paso.port}`);
+      let n = 0;
+      await bus.subscribe<{ i: number }>(SUBJECT, async () => void n++);
+      for (let i = 0; i < 30; i++) await productor.publish(SUBJECT, { i });
+      assert.ok(await esperarHasta(() => n === 30, 5_000));
+      const durable = "facturacion-api__pedidos_pedido_v1_creado";
+      await esperarHasta(async () => (await jsm.consumers.info("EVT_PEDIDOS", durable)).num_ack_pending === 0, 2_000);
+      paso.retrasoMs = 400;
+      for (let i = 100; i < 110; i++) await productor.publish(SUBJECT, { i });
+      const { num_ack_pending } = await jsm.consumers.info("EVT_PEDIDOS", durable);
+      assert.ok(num_ack_pending > 0, "el broker ya los ha enviado");
+      assert.equal(n, 30, "y aún no han llegado");
+      await bus.close();
+
+      const otra = await abrir("facturacion-api");
+      const resto: number[] = [];
+      await otra.subscribe<{ i: number }>(SUBJECT, async (e) => void resto.push(e.data.i));
+      const faltan = 10 - (n - 30);
+      assert.ok(await esperarHasta(() => resto.length >= faltan, 5_000), `llegaron ${resto.length} de ${faltan}`);
+    } finally {
+      paso.cierra();
+    }
+  });
+
+  test("`close()` con el broker caído termina, y deja de reconectar", { timeout: 20_000 }, async () => {
+    const paso = await intermediario(broker.port);
+    const bus = await abrir("facturacion-api", {}, `nats://127.0.0.1:${paso.port}`);
+    await bus.subscribe(SUBJECT, async () => {});
+    paso.cierra();
+    assert.ok(await esperarHasta(() => !bus.connected, 5_000));
+    const t0 = Date.now();
+    await bus.close();
+    assert.ok(Date.now() - t0 < 5_000, `${Date.now() - t0} ms`);
+    let intentos = 0;
+    const oyente = createServer((s) => void (intentos++, s.destroy()));
+    await new Promise<void>((r) => oyente.listen(paso.port, "127.0.0.1", r));
+    await dormir(2_500);
+    oyente.close();
+    assert.equal(intentos, 0, "sigue intentando conectar después de cerrarse");
+  });
+
   test("un handler que cierra su propia suscripción no se espera a sí mismo", { timeout: 15_000 }, async () => {
     const bus = await abrir("facturacion-api");
     let cerrada = false;
@@ -241,6 +317,26 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
   });
 
   // ─── retención ─────────────────────────────────────────────────────────────
+
+  test("un acuse perdido lo resuelve `publish()` con el mismo id: una sola copia y ningún error falso (A-267)", { timeout: 40_000 }, async () => {
+    const paso = await intermediario(broker.port);
+    try {
+      const { l, logger } = logs();
+      const bus = await abrir("pedidos-api", { logger }, `nats://127.0.0.1:${paso.port}`);
+      await bus.publish(SUBJECT, { i: 1 });
+      paso.mudo = true;
+      const envio = bus.publish(SUBJECT, { i: 2 }); // llega al broker; la contestación, no
+      assert.ok(await esperarHasta(() => l.some((m) => /sin acuse/.test(m)), 10_000), l.join("\n"));
+      paso.mudo = false;
+      paso.corta();
+      const evento = await envio;
+      const guardados = await mensajesDe(jsm, "EVT_PEDIDOS");
+      assert.deepEqual(guardados.map((m) => m.data.i), [1, 2]);
+      assert.equal(guardados[1]?.id, evento.id);
+    } finally {
+      paso.cierra();
+    }
+  });
 
   test("`confidential` y `restricted` caducan solos, también en la DLQ; lo demás no lleva caducidad (A-260)", { timeout: 30_000 }, async () => {
     const bus = await abrir("pedidos-api");

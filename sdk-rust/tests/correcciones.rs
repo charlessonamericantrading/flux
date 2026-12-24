@@ -414,22 +414,60 @@ async fn un_durable_borrado_se_vuelve_a_abrir_y_se_avisa() {
 /// Antes: `Err` por timeout y, al volver el broker, el mensaje encolado se publicaba.
 #[tokio::test]
 async fn publish_sin_broker_falla_y_no_publica_despues() {
+    use futures::StreamExt;
     let mut broker = broker!();
     let productor = bus(&broker.url(), "pedidos-api").await;
     productor.publish(SUBJECT, &json!({})).await.unwrap();
     broker.mata();
     espera(|| !productor.is_connected(), 10, "no detecta la caída").await;
-    assert!(productor.publish(SUBJECT, &json!({})).await.is_err());
+    let err = productor.publish(SUBJECT, &json!({})).await.unwrap_err();
+    assert_eq!(err.code(), Some("NOT_CONNECTED"), "{err}");
+    // Una petición que se da por perdida tampoco se ejecuta cuando el broker vuelve.
+    let peticion = productor
+        .request_with(
+            "pedidos.pedido.v1.obtener",
+            &json!({}),
+            flux::RequestOptions::default().with_timeout(Duration::from_millis(300)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(peticion.code(), Some("RPC_TIMEOUT"), "{peticion}");
     broker.arranca();
+    let oyente = async_nats::connect(broker.url()).await.unwrap();
+    let mut tarde = oyente.subscribe("rpc.>").await.unwrap();
+    oyente.flush().await.unwrap();
     espera(|| productor.is_connected(), 20, "no reconecta").await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), tarde.next())
+            .await
+            .is_err(),
+        "la petición llegó después de darse por perdida"
+    );
     assert_eq!(mensajes(&broker.js().await, "EVT_PEDIDOS").await, 1);
+}
+
+/// Un corte más corto que la espera no le cuesta nada a quien publica.
+#[tokio::test]
+async fn publish_espera_a_una_conexion_que_vuelve_pronto() {
+    let mut broker = broker!();
+    let productor = bus(&broker.url(), "pedidos-api").await;
+    productor.publish(SUBJECT, &json!({})).await.unwrap();
+    broker.mata();
+    espera(|| !productor.is_connected(), 10, "no detecta la caída").await;
+    let vacio = json!({});
+    let (envio, ()) = tokio::join!(productor.publish(SUBJECT, &vacio), async {
+        broker.arranca();
+    });
+    envio.unwrap();
+    assert_eq!(mensajes(&broker.js().await, "EVT_PEDIDOS").await, 2);
 }
 
 /// Un intermediario que puede tragarse lo que contesta el broker y cortar las conexiones.
 struct Proxy {
     port: u16,
     mudo: Arc<AtomicBool>,
+    /// Milisegundos que tarda en llegar al cliente lo que envía el broker.
+    retraso: Arc<AtomicU32>,
     corte: tokio::sync::watch::Sender<u32>,
 }
 
@@ -441,8 +479,9 @@ impl Proxy {
             .await
             .unwrap();
         let mudo = Arc::new(AtomicBool::new(false));
+        let retraso = Arc::new(AtomicU32::new(0));
         let corte = tokio::sync::watch::Sender::new(0);
-        let (m, c) = (Arc::clone(&mudo), corte.clone());
+        let (m, r, c) = (Arc::clone(&mudo), Arc::clone(&retraso), corte.clone());
         tokio::spawn(async move {
             while let Ok((cliente, _)) = listener.accept().await {
                 let broker = tokio::net::TcpStream::connect(("127.0.0.1", destino))
@@ -451,16 +490,29 @@ impl Proxy {
                 let (mut cr, mut cw) = cliente.into_split();
                 let (mut br, mut bw) = broker.into_split();
                 let mut cortado = c.subscribe();
-                let m = Arc::clone(&m);
+                let (m, r) = (Arc::clone(&m), Arc::clone(&r));
                 tokio::spawn(async move {
                     let subida = tokio::io::copy(&mut cr, &mut bw);
-                    let bajada = async {
+                    // Un retraso, no un cuello de botella: cada trozo sale a su hora.
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let lee = async move {
                         let mut buf = [0u8; 8192];
                         while let Ok(n @ 1..) = br.read(&mut buf).await {
-                            if !m.load(Ordering::SeqCst) && cw.write_all(&buf[..n]).await.is_err() {
+                            let retraso = Duration::from_millis(r.load(Ordering::SeqCst).into());
+                            let hora = tokio::time::Instant::now() + retraso;
+                            let _ = tx.send((hora, buf[..n].to_vec()));
+                        }
+                    };
+                    let escribe = async {
+                        while let Some((hora, trozo)) = rx.recv().await {
+                            tokio::time::sleep_until(hora).await;
+                            if !m.load(Ordering::SeqCst) && cw.write_all(&trozo).await.is_err() {
                                 break;
                             }
                         }
+                    };
+                    let bajada = async {
+                        tokio::join!(lee, escribe);
                     };
                     tokio::select! {
                         _ = subida => {}
@@ -470,7 +522,12 @@ impl Proxy {
                 });
             }
         });
-        Self { port, mudo, corte }
+        Self {
+            port,
+            mudo,
+            retraso,
+            corte,
+        }
     }
 }
 
@@ -818,6 +875,86 @@ async fn close_espera_al_handler_y_devuelve_lo_no_empezado() {
 }
 
 // ─── 9. Credenciales ─────────────────────────────────────────────────────────
+
+/// Lo que el broker ya envió a una copia que se cierra lo toma otra enseguida. Antes: 30 s.
+#[tokio::test]
+async fn lo_que_viaja_hacia_una_copia_que_se_cierra_lo_toma_otra_ya() {
+    let broker = broker!();
+    let proxy = Proxy::nuevo(broker.port).await;
+    let productor = bus(&broker.url(), "pedidos-api").await;
+    let copia = bus(
+        &format!("nats://127.0.0.1:{}", proxy.port),
+        "facturacion-api",
+    )
+    .await;
+    let vistos = Arc::new(AtomicUsize::new(0));
+    let v = Arc::clone(&vistos);
+    let sub = copia
+        .subscribe(SUBJECT, move |_: Event, _: Delivery| {
+            let v = Arc::clone(&v);
+            async move {
+                v.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    // Un calentamiento rápido hace que se pidan lotes grandes.
+    for i in 0..30 {
+        productor
+            .publish(SUBJECT, &json!({ "i": i }))
+            .await
+            .unwrap();
+    }
+    espera(|| vistos.load(Ordering::SeqCst) == 30, 10, "calentamiento").await;
+    let js = broker.js().await;
+    let durable = sub.durable.clone();
+    while pendientes_sin_ack(&js, "EVT_PEDIDOS", &durable).await > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    proxy.retraso.store(400, Ordering::SeqCst);
+    for i in 100..110 {
+        productor
+            .publish(SUBJECT, &json!({ "i": i }))
+            .await
+            .unwrap();
+    }
+    assert!(pendientes_sin_ack(&js, "EVT_PEDIDOS", &durable).await > 0);
+    copia.close().await.unwrap();
+
+    let faltan = 40 - vistos.load(Ordering::SeqCst);
+    assert!(faltan > 0, "no había nada en camino");
+    let otra = bus(&broker.url(), "facturacion-api").await;
+    let resto = Arc::new(AtomicUsize::new(0));
+    let r = Arc::clone(&resto);
+    otra.subscribe(SUBJECT, move |_: Event, _: Delivery| {
+        let r = Arc::clone(&r);
+        async move {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    espera(
+        || resto.load(Ordering::SeqCst) >= faltan,
+        5,
+        "los que viajaban",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn close_con_el_broker_caido_termina() {
+    let mut broker = broker!();
+    let servicio = bus(&broker.url(), "facturacion-api").await;
+    servicio.subscribe(SUBJECT, acepta).await.unwrap();
+    broker.mata();
+    espera(|| !servicio.is_connected(), 10, "no detecta la caída").await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), servicio.close())
+        .await
+        .expect("close no termina con el broker caído");
+}
 
 /// Antes: la clave de la URL salía en `Debug`, en el log de reintento y en el error.
 #[tokio::test]

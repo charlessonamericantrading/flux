@@ -1410,9 +1410,19 @@ struct BusIo<'a> {
 impl RequestIo for BusIo<'_> {
     async fn send(&self, payload: &[u8], timeout: Duration) -> Result<Incoming, FluxError> {
         let p = self.prepared;
+        // Sin conexión no se le entrega nada a `async-nats`: lo guardaría y la petición se
+        // ejecutaría al volver, minutos después de que quien llama recibiera su timeout (A-267).
+        let started = tokio::time::Instant::now();
+        if !self.bus.wait_connected(started + timeout).await {
+            return Err(FluxError::RpcTimeout {
+                operation: p.op.name_with_path(),
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        let left = timeout.saturating_sub(started.elapsed());
         let request = async_nats::Request::new()
             .payload(payload.to_vec().into())
-            .timeout(Some(timeout));
+            .timeout(Some(left));
         // **Carrera con la denegación.** Una petición denegada por la ACL NO falla rápido con
         // `async-nats`: el servidor descarta el mensaje, el `-ERR 'Permissions Violation'` llega
         // solo por el evento de la conexión y la petición espera su timeout entero (A-72). Sin esta

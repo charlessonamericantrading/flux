@@ -77,6 +77,17 @@ export interface PullLoopOptions {
   verify(effective: ConsumerConfig): void;
 }
 
+/** Lo que se espera a los mensajes que el broker ya envió cuando se deja de pedir: un viaje de ida y vuelta, con tope. */
+const IN_FLIGHT_WAIT_MS = 2_000;
+
+function devuelve(m: JsMsg): void {
+  try {
+    m.nak();
+  } catch {
+    /* sin conexión no hay a quién devolverlo: caducará su ack_wait */
+  }
+}
+
 /** El bucle que ejecuta el código actual: quien se para a sí mismo desde su handler no debe esperarse a sí mismo. */
 const enCurso = new AsyncLocalStorage<PullLoop>();
 
@@ -89,6 +100,8 @@ export class PullLoop {
   #avgMs: number | undefined;
   #stopped = false;
   #stopping: Promise<void> | undefined;
+  /** Termina cuando se ha leído todo lo que la petición en curso llegó a recibir. */
+  #leyendo: Promise<void> | undefined;
   #despierta: () => void = () => {};
   #wip: ReturnType<typeof setInterval> | undefined;
 
@@ -121,14 +134,9 @@ export class PullLoop {
 
   async #stop(maxWaitMs: number): Promise<void> {
     this.#stopped = true;
-    this.#current?.stop();
-    for (const m of this.#held.splice(0)) {
-      try {
-        m.nak();
-      } catch {
-        /* sin conexión no hay a quién devolverlo: caducará su ack_wait */
-      }
-    }
+    // El broker deja de entregar ANTES de recibir los `nak`: al revés, nos devolvería a nosotros lo que soltamos.
+    const enCamino = this.#abandona();
+    for (const m of this.#held.splice(0)) devuelve(m);
     this.#despierta();
     const activo = this.#active;
     if (activo && enCurso.getStore() !== this) {
@@ -143,7 +151,31 @@ export class PullLoop {
         );
       }
     }
+    await enCamino;
     if (this.#wip) clearInterval(this.#wip);
+  }
+
+  /**
+   * Deja de pedir y espera a lo que ya viaja: el broker lo dio por entregado, y si nadie lo devuelve no lo recibe otra copia
+   * hasta que caduca su `ack_wait`, 30 s. `messages.stop()` a secas deja de escuchar en el acto y lo pierde de vista.
+   *
+   * La suscripción de la petición no es pública en la librería. Si una versión futura la cambia, se para sin esperar, que es
+   * lo que había; `entrega.test.ts` lo detecta.
+   */
+  async #abandona(): Promise<void> {
+    const messages = this.#current;
+    if (!messages) return;
+    const sub = (messages as unknown as { sub?: { drain?: () => Promise<void> } }).sub;
+    let tope: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Sin conexión no hay vuelta que esperar.
+      await Promise.race([sub?.drain?.(), new Promise((r) => (tope = setTimeout(r, IN_FLIGHT_WAIT_MS)))]);
+    } catch {
+      /* ya estaba cerrada */
+    }
+    clearTimeout(tope);
+    messages.stop();
+    await this.#leyendo;
   }
 
   #extiende(): void {
@@ -186,11 +218,11 @@ export class PullLoop {
     let fallo: unknown;
     // Se vacía la cola de la librería en la nuestra en cuanto llega: lo que se quedara allí no recibiría WIP ni se
     // podría devolver al parar.
-    void (async () => {
+    this.#leyendo = (async () => {
       try {
         for await (const m of messages) {
           if (this.#stopped) {
-            m.nak();
+            devuelve(m);
             continue;
           }
           this.#held.push(m);

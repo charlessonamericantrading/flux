@@ -422,6 +422,14 @@
     },
     "maxEventBytes": 1040384,
     "$commentMaxEventBytes": "1 MiB menos 8 KiB: el sitio de las extensiones dlq*. Un evento de 1 MiB exacto se publicaba y luego no cabia en la DLQ (A-268).",
+    "connectWaitMs": 5000,
+    "lostAckRepeatMaxMs": 60000,
+    "outcomes": {
+      "notConnected": "NOT_CONNECTED",
+      "unknown": "PUBLISH_UNKNOWN",
+      "spec": "specification/03-delivery.md §6",
+      "$comment": "Un publish() que falla NO ha publicado; la unica excepcion es PUBLISH_UNKNOWN. lostAckRepeatMaxMs es la mitad de duplicate_window (A-267)."
+    },
     "ttlHeader": {
       "name": "Nats-TTL",
       "unit": "seconds",

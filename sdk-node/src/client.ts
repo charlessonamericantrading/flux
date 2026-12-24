@@ -45,6 +45,7 @@ import { ErrorClass, PoisonError, type Classification } from "./errors.js";
 import { ConsumerConfigMismatchError, InvalidReplicaError, TenantIsolationError } from "./client-errors.js";
 import { dlqMsgId, fitDlqEvent, storeInDlq } from "./dlq.js";
 import { PullLoop, assertConfigHonored } from "./pull.js";
+import { publishUntilKnown } from "./publish.js";
 import { PendingSum, StateClient } from "./state.js";
 import {
   RpcClient,
@@ -616,9 +617,17 @@ export class FluxBus {
 
     // msgID pone la cabecera Nats-Msg-Id: deduplica reintentos de PUBLICACIÓN dentro
     // de duplicate_window. NO deduplica reentregas de consumo — 03-delivery.md §3.
+    // Los bytes se calculan UNA vez: si el acuse se pierde, lo que se repite es lo mismo.
+    const bytes = serialize(publicado, MAX_EVENT_BYTES);
     try {
-      await this.#js.publish(subject, serialize(publicado, MAX_EVENT_BYTES), { msgID: publicado.id, ...ttlOf(publicado) });
+      await publishUntilKnown(() => this.#js.publish(subject, bytes, { msgID: publicado.id, ...ttlOf(publicado) }), {
+        subject,
+        connected: () => this.connected,
+        closing: () => this.#closing,
+        logger: this.#opts.logger,
+      });
     } catch (e) {
+      this.#metrics.eventPublished(subject, "error");
       if (esTtlDesactivado(e)) throw this.#ttlNotProvisioned(streamName(domain), publicado, e);
       // Un publish a un dominio ajeno lo deniega el broker, no este código — 06-security.md
       // §3. Sin envolverlo llegaría como un `RequestError` genérico, que el clasificador
@@ -1160,10 +1169,16 @@ export class FluxBus {
     await this.#rpc.stopAll();
     await Promise.all([...this.#subscriptions].map((s) => s.stop()));
     this.#subscriptions.clear();
+    const conectado = this.connected;
     this.#closing = true;
     this.#up = false;
     this.#metrics.connectionState(0);
-    await this.#nc.drain();
+    // Con el broker caído, `drain()` falla sin cerrar nada y la librería seguiría reconectando para siempre: el proceso no
+    // terminaría nunca.
+    let tope: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.#nc.drain().catch(() => {}), new Promise((r) => (tope = setTimeout(r, conectado ? 5_000 : 0)))]);
+    clearTimeout(tope);
+    await this.#nc.close();
   }
 }
 

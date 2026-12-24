@@ -81,6 +81,10 @@ pub(crate) fn pending_poll(configured: Duration) -> Duration {
 /// lo mismo que no tenerlo— y avisa por el `logger`.
 const PULL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Lo que `publish()` espera a que vuelva la conexión — `protocol.json` → `publish.connectWaitMs`.
+const PUBLISH_CONNECT_WAIT: Duration = Duration::from_secs(5);
+/// Lo que insiste con un acuse perdido: la mitad de `duplicate_window` — `lostAckRepeatMaxMs`.
+const PUBLISH_REPEAT_MAX: Duration = Duration::from_secs(60);
 /// Margen para las cabeceras al medir si un evento de DLQ cabe en el broker.
 const DLQ_HEADER_ROOM: usize = 256;
 /// Espera entre intentos de publicar en la DLQ: de 0,25 s a 5 s — `errors.dlqDelivery`.
@@ -1523,10 +1527,10 @@ impl Bus {
     ///
     /// `async-nats` guarda en una cola lo que se le entrega sin conexión y lo envía al volver, y
     /// esa cola no se puede vaciar (A-267). De ahí las dos reglas: **sin conexión no se le entrega
-    /// nada** (`Err` al instante, 0 copias), y lo que ya se le ha entregado y se quedó sin acuse
-    /// **lo repite esta función** con el mismo `id` y los mismos bytes hasta que el broker
-    /// conteste. Por eso, si la conexión cae con una publicación en vuelo, tarda lo que tarde el
-    /// broker en volver. `close()` corta la espera: ese `Err` dice que el resultado se desconoce.
+    /// nada** —se espera hasta 5 s a que vuelva y después falla, con 0 copias—, y lo que ya se le ha
+    /// entregado y se quedó sin acuse **lo repite esta función** con el mismo `id` y los mismos
+    /// bytes hasta que el broker conteste. Al minuto, o si el bus se cierra, devuelve
+    /// [`FluxError::PublishUnknown`]: es el único fallo que no dice «no se ha publicado».
     ///
     /// Devuelve `true` si el broker lo descartó por duplicado **en el primer intento**: en un
     /// reintento, «duplicado» es que el primero llegó.
@@ -1537,17 +1541,14 @@ impl Bus {
         message_id: &str,
         ttl: Option<u64>,
     ) -> Result<bool, FluxError> {
-        if !self.is_connected() {
-            return Err(transport(
-                format!(
-                    "sin conexión con el broker: no se ha publicado nada en `{subject}`, \
-                     vuelve a intentarlo cuando `is_connected()` lo diga"
-                ),
-                "el cliente está reconectando",
-            ));
+        let started = tokio::time::Instant::now();
+        if !self.wait_connected(started + PUBLISH_CONNECT_WAIT).await {
+            return Err(FluxError::NotConnected {
+                subject: subject.to_string(),
+            });
         }
+        let deadline = started + PUBLISH_REPEAT_MAX;
         let payload = bytes_of(payload);
-        let mut closing = self.inner.closing.subscribe();
         let mut first = true;
         let mut attempt: u32 = 0;
         loop {
@@ -1577,26 +1578,34 @@ impl Bus {
                 first = false;
             }
             attempt = attempt.saturating_add(1);
-            loop {
-                if *closing.borrow() {
-                    return Err(transport(
-                        format!(
-                            "el bus se cierra con la publicación en `{subject}` sin acuse: puede \
-                             haberse publicado o no"
-                        ),
-                        failure.error,
-                    ));
-                }
-                tokio::select! {
-                    _ = closing.changed() => {}
-                    () = tokio::time::sleep(connect_backoff(attempt)) => {
-                        if self.is_connected() {
-                            break;
-                        }
-                    }
-                }
+            let mut closing = self.inner.closing.subscribe();
+            tokio::select! {
+                _ = closing.wait_for(|c| *c) => {}
+                () = tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + connect_backoff(attempt)).min(deadline)
+                ) => {}
+            }
+            if !self.wait_connected(deadline).await
+                || *self.inner.closing.borrow()
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Err(FluxError::PublishUnknown {
+                    subject: subject.to_string(),
+                    source: Box::new(failure.error),
+                });
             }
         }
+    }
+
+    /// Espera a que haya conexión, como mucho hasta `deadline` o hasta que el bus se cierre.
+    pub(crate) async fn wait_connected(&self, deadline: tokio::time::Instant) -> bool {
+        while !self.is_connected() {
+            if *self.inner.closing.borrow() || tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        true
     }
 
     /// Un solo intento de publicación, diciendo qué se sabe del mensaje si falla.

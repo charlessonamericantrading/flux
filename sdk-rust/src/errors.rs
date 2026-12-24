@@ -251,6 +251,10 @@ impl StdError for SchemaNotFoundError {}
 
 // ─── Errores de aprovisionamiento y de permisos ──────────────────────────────
 
+/// `publish()` sin conexión: no se ha publicado — `protocol.json` → `publish.outcomes`.
+pub const NOT_CONNECTED_CODE: &str = "NOT_CONNECTED";
+/// `publish()` sin acuse: puede haberse publicado — `protocol.json` → `publish.outcomes`.
+pub const PUBLISH_UNKNOWN_CODE: &str = "PUBLISH_UNKNOWN";
 /// Código estable de un stream o consumidor que no existe y que este servicio no puede
 /// crear — 06-security.md §3.
 pub const NOT_PROVISIONED_CODE: &str = "NOT_PROVISIONED";
@@ -817,6 +821,31 @@ pub enum FluxError {
         reason: String,
     },
 
+    /// Se publicó sin conexión y no volvió a tiempo: **no** se ha publicado nada, y repetir la
+    /// llamada no crea un segundo hecho — 03-delivery.md §6.
+    #[error(
+        "sin conexión con el broker: NO se ha publicado nada en `{subject}`. Se puede repetir \
+             sin riesgo (03-delivery.md §6)"
+    )]
+    NotConnected {
+        /// El subject de NATS al que se iba a publicar.
+        subject: String,
+    },
+
+    /// El acuse no llegó ni repitiendo con el mismo `id`: el evento **puede** estar publicado.
+    /// Es el único fallo de `publish()` que no significa «no se ha publicado» — 03-delivery.md §6.
+    #[error(
+        "la publicación en `{subject}` se quedó sin acuse: PUEDE haberse publicado o no \
+             (03-delivery.md §6)"
+    )]
+    PublishUnknown {
+        /// El subject de NATS.
+        subject: String,
+        /// El último fallo.
+        #[source]
+        source: HandlerError,
+    },
+
     /// Fallo de transporte: conexión, publicación, creación de stream o de consumidor.
     ///
     /// Una conexión inicial rechazada por la credencial o por el TLS **no** es esto: es
@@ -1209,6 +1238,8 @@ impl FluxError {
             // ahora, o no contestó a tiempo— y un handler de eventos que los recibe reentrega con el
             // backoff de siempre (04-errors.md §7).
             Self::Retryable(_)
+            | Self::NotConnected { .. }
+            | Self::PublishUnknown { .. }
             | Self::StateConflict { .. }
             | Self::RpcUnavailable { .. }
             | Self::RpcTimeout { .. } => Some(ErrorClass::Retryable),
@@ -1232,6 +1263,8 @@ impl FluxError {
             Self::ConnectionRejected { .. } => return Some(CONNECTION_REJECTED_CODE),
             Self::InvalidCredentials(_) => return Some(INVALID_CREDENTIALS_CODE),
             Self::InvalidTlsOptions(_) => return Some(INVALID_TLS_OPTIONS_CODE),
+            Self::NotConnected { .. } => return Some(NOT_CONNECTED_CODE),
+            Self::PublishUnknown { .. } => return Some(PUBLISH_UNKNOWN_CODE),
             // Los siete de estado: el código es el que agrupa el panel, no la aplicación.
             Self::InvalidStateContract { .. } => return Some(INVALID_STATE_CONTRACT_CODE),
             Self::InvalidTenantForState { .. } => return Some(INVALID_TENANT_FOR_STATE_CODE),
