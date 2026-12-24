@@ -33,6 +33,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
@@ -533,6 +534,14 @@ func alertaTLSDelServidor(err error) string {
 		}
 	}
 	return ""
+}
+
+// cortadaTrasConectar: había alguien al otro lado y colgó. Con TLS 1.3 el cliente termina su handshake antes de que el
+// servidor mire su certificado, así que el corte puede llegar antes que la alerta que lo explica (1 de cada 4 veces con la
+// máquina cargada, A-286): otro intento inmediato la trae, y esperar un segundo solo retrasa el error que hay que ver.
+func cortadaTrasConectar(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // esTransitorio: ¿merece otro intento la primera conexión? Solo lo que una espera arregla: un broker que

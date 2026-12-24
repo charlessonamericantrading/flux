@@ -506,7 +506,7 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 // connectWhenAvailable espera a que el broker esté disponible pero NO espera lo que no va a cambiar.
 func connectWhenAvailable(ctx context.Context, servers string, opts []nats.Option, wait, jitter time.Duration) (*nats.Conn, error) {
 	var ultimo error
-	for {
+	for cortes := 0; ; {
 		nc, err := nats.Connect(servers, opts...)
 		if err == nil {
 			return nc, nil
@@ -522,6 +522,10 @@ func connectWhenAvailable(ctx context.Context, servers string, opts []nats.Optio
 		ultimo = err
 		// Con jitter: mil servicios que esperan a un NATS que arranca no deben llamar a la vez — 03-delivery.md §6.
 		espera := wait + time.Duration(rand.Int63n(int64(jitter)+1))
+		if cortadaTrasConectar(err) && cortes < 10 {
+			cortes++
+			espera = 50 * time.Millisecond
+		}
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("flux: no se pudo conectar a %q antes de que terminara el contexto (%v): %w",
