@@ -238,6 +238,13 @@ public sealed record ConnectOptions
 
     /// <summary>Logger opcional. <see langword="null"/> significa silencio.</summary>
     public IFluxLogger? Logger { get; init; }
+
+    // Los plazos del protocolo, ajustables solo por las pruebas.
+    internal TimeSpan WipInterval { get; init; } = Protocol.WorkInProgressInterval;
+
+    internal TimeSpan ShutdownWait { get; init; } = TimeSpan.FromSeconds(25);
+
+    internal TimeSpan DlqBudget { get; init; } = TimeSpan.FromSeconds(15);
 }
 
 /// <summary>Ajustes de una publicación concreta.</summary>
@@ -329,7 +336,9 @@ public sealed record Delivery(int Attempt, int MaxAttempts, string Subject, stri
 /// </remarks>
 /// <param name="evento">El evento entrante.</param>
 /// <param name="entrega">Metadatos de esta entrega.</param>
-/// <param name="cancellationToken">Se cancela al cerrar la suscripción o el bus.</param>
+/// <param name="cancellationToken">
+/// Al cerrar la suscripción o el bus se ESPERA al handler en curso; el token solo se cancela si sigue en marcha pasados 25 s.
+/// </param>
 public delegate Task FluxHandler(FluxEvent evento, Delivery entrega, CancellationToken cancellationToken);
 
 /// <summary>Una suscripción viva.</summary>
@@ -342,12 +351,9 @@ public interface IFluxSubscription : IAsyncDisposable
     string Durable { get; }
 
     /// <summary>
-    /// Detiene la entrega.
+    /// Deja de pedir, devuelve lo que no se empezó y espera al handler en curso y a su <c>ack</c> (25 s como máximo)
+    /// — 03-delivery.md §2.5.
     /// </summary>
-    /// <remarks>
-    /// Los mensajes ya en el búfer se descartan y se reentregarán: eso es correcto, y es
-    /// exactamente el caso que cubre la idempotencia — 03-delivery.md §6.
-    /// </remarks>
     Task UnsubscribeAsync();
 }
 
@@ -417,6 +423,8 @@ public sealed class FluxBus : IAsyncDisposable
     // ─── lo que los clientes de capacidad (State, Rpc) necesitan del bus ─────
 
     internal NatsConnection Connection => _connection;
+
+    internal string InboxPrefix => _inboxPrefix;
 
     internal NatsJSContext JetStream => _jetStream;
 
@@ -750,6 +758,12 @@ public sealed class FluxBus : IAsyncDisposable
         }
 
         var payload = Envelope.Serialize(evento);
+        if (payload.Length > Protocol.MaxEventBytes)
+        {
+            throw new EnvelopeException(
+                $"evento de {payload.Length} bytes: el máximo es {Protocol.MaxEventBytes}, para que quepa en la DLQ con sus extensiones. " +
+                "Sube el contenido a almacenamiento de objetos y publica {uri, sha256, bytes} (01-envelope.md §6)");
+        }
 
         // MsgId pone la cabecera Nats-Msg-Id. Deduplica reintentos de PUBLICACIÓN dentro de
         // duplicate_window: un publish que no recibe el ACK del broker por un corte de red
@@ -904,7 +918,29 @@ public sealed class FluxBus : IAsyncDisposable
 
         var subscription = new Subscription(this, subject, durable, stream);
         _subscriptions[subscription] = 0;
-        subscription.Start(consumer, handler, tenantFilter);
+        async Task Verificar(CancellationToken token)
+        {
+            var actual = await _jetStream.GetConsumerAsync(stream, durable, token).ConfigureAwait(false);
+            ConsumerConfigVerifier.AssertHonored(
+                durable, ConsumerConfigSnapshot.Canonical(maxAckPending), Snapshot(actual.Info.Config));
+            var filtro = actual.Info.Config.FilterSubject;
+            if (!string.Equals(filtro, subject, StringComparison.Ordinal))
+            {
+                throw new ConsumerConfigMismatchException(
+                    durable, [new ConfigDifference("filter_subject", subject, filtro ?? "(ninguno)")]);
+            }
+        }
+
+        try
+        {
+            await subscription.StartAsync(handler, tenantFilter, Verificar, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await subscription.UnsubscribeAsync().ConfigureAwait(false);
+            throw;
+        }
+
         return subscription;
     }
 
@@ -953,11 +989,12 @@ public sealed class FluxBus : IAsyncDisposable
     // ─── despacho ────────────────────────────────────────────────────────────
 
     private async Task DispatchAsync(
-        NatsJSMsg<byte[]> message,
+        PulledMessage message,
         string subject,
         string durable,
         FluxHandler handler,
         string? tenantFilter,
+        CancellationToken stopping,
         CancellationToken cancellationToken)
     {
         // NumDelivered empieza en 1 en la primera entrega, no en 0.
@@ -989,7 +1026,7 @@ public sealed class FluxBus : IAsyncDisposable
         {
             // Cualquier fallo al interpretar el mensaje es, por definición, POISON: no hay
             // CloudEvent que entregar al handler — 04-errors.md §1.3.
-            await HandlePoisonAsync(message, subject, durable, raw, e, cancellationToken).ConfigureAwait(false);
+            await HandlePoisonAsync(message, subject, durable, raw, e, attempt, stopping).ConfigureAwait(false);
             return;
         }
 
@@ -999,16 +1036,11 @@ public sealed class FluxBus : IAsyncDisposable
         if (tenantFilter is not null &&
             !string.Equals(evento.TenantId, tenantFilter, StringComparison.Ordinal))
         {
-            await message.AckAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            await message.AckAsync().ConfigureAwait(false);
             return;
         }
 
-        // WIP mientras el handler vive: resetea el temporizador de reentrega en el servidor
-        // y evita que el mismo evento se ejecute en concurrencia consigo mismo. Cada
-        // ack_wait/2 para que un ciclo perdido no agote el plazo — 03-delivery.md §2.1.
-        using var wipCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var wip = KeepAliveAsync(message, wipCts.Token);
-
+        // El `WIP` lo envía el bucle, por este mensaje y por los que esperan detrás (PullLoop).
         var comienzo = Stopwatch.GetTimestamp();
         Exception? handlerError = null;
         var avisoFirma = false;
@@ -1045,6 +1077,11 @@ public sealed class FluxBus : IAsyncDisposable
                 await handler(evento, delivery, cancellationToken).ConfigureAwait(false);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Se agotó la espera de la parada: ni confirmado ni a la DLQ, se reentregará.
+            return;
+        }
         catch (Exception e)
         {
             // Se captura TODO a propósito. En Go hace falta `recover` porque un pánico
@@ -1053,15 +1090,10 @@ public sealed class FluxBus : IAsyncDisposable
             // consumidor muerto que parece vivo es peor que uno que se cae.
             handlerError = e;
         }
-        finally
-        {
-            await wipCts.CancelAsync().ConfigureAwait(false);
-            await wip.ConfigureAwait(false);
-        }
 
         if (handlerError is null)
         {
-            await message.AckAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            await message.AckAsync().ConfigureAwait(false);
             // Una vez por evento, y el aviso de firma gana sobre el `ok`.
             _metrics.EventConsumed(
                 subject, durable, avisoFirma ? ConsumeOutcome.InvalidSignature : ConsumeOutcome.Ok);
@@ -1070,7 +1102,7 @@ public sealed class FluxBus : IAsyncDisposable
         }
 
         await ResolveFailureAsync(
-            message, subject, durable, evento, attempt, handlerError, avisoFirma, comienzo, cancellationToken)
+            message, subject, durable, evento, attempt, handlerError, avisoFirma, comienzo, stopping)
             .ConfigureAwait(false);
     }
 
@@ -1098,7 +1130,7 @@ public sealed class FluxBus : IAsyncDisposable
 
 
     private async Task ResolveFailureAsync(
-        NatsJSMsg<byte[]> message,
+        PulledMessage message,
         string subject,
         string durable,
         FluxEvent evento,
@@ -1106,7 +1138,7 @@ public sealed class FluxBus : IAsyncDisposable
         Exception handlerError,
         bool avisoFirma,
         long comienzo,
-        CancellationToken cancellationToken)
+        CancellationToken stopping)
     {
         var classification = _classifier.Classify(handlerError);
 
@@ -1130,7 +1162,7 @@ public sealed class FluxBus : IAsyncDisposable
                 delay.ToString(null, CultureInfo.InvariantCulture));
 
             _metrics.EventRetried(subject, durable, attempt);
-            await message.NakAsync(delay: delay, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await message.NakAsync(delay: delay).ConfigureAwait(false);
             return;
         }
 
@@ -1138,19 +1170,22 @@ public sealed class FluxBus : IAsyncDisposable
         var dlqEvent = Envelope.ToDlqEvent(evento, new Envelope.DlqInfo(
             reason, attempt, durable, classification.Code + ": " + handlerError.Message));
 
-        try
+        // Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún sitio — 04-errors.md §3.1.
+        var seq = message.Metadata?.Sequence.Stream ?? 0;
+        var guardado = await DlqStore.StoreAsync(
+            () => PublishToDlqAsync(
+                subject,
+                FitDlqEvent(dlqEvent, subject, seq),
+                DlqMsgId(evento.Id, durable, seq),
+                caduca: true,
+                CancellationToken.None),
+            $"para {subject} (evento {evento.Id})",
+            attempt,
+            _options.DlqBudget,
+            stopping,
+            _options.Logger).ConfigureAwait(false);
+        if (!guardado)
         {
-            await PublishToDlqAsync(subject, dlqEvent, "dlq-" + evento.Id + "-" + durable, caduca: true, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            // NO se hace term(): terminar aquí borraría el evento sin haberlo guardado en
-            // ningún sitio. Se deja reentregar — es preferible reprocesar un evento que
-            // perderlo sin rastro. La causa suele ser un problema del broker, no del evento.
-            _options.Logger?.Error(
-                $"[flux] no se pudo publicar en la DLQ para {subject} (evento {evento.Id}): " +
-                $"{e.Message}. El mensaje NO se termina; se reentregará.");
             return;
         }
 
@@ -1166,47 +1201,34 @@ public sealed class FluxBus : IAsyncDisposable
             " en " + subject + " tras " + attempt.ToString(CultureInfo.InvariantCulture) +
             " intento(s): " + handlerError.Message);
 
-        await message.AckTerminateAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Envía <c>work-in-progress</c> cada <c>ack_wait/2</c> mientras el handler viva.
-    /// </summary>
-    /// <remarks>
-    /// Es lo único que extiende de verdad el plazo de confirmación. Un handler que supere
-    /// los 30 s sin WIP recibe el mismo mensaje reentregado MIENTRAS aún se está
-    /// ejecutando — 03-delivery.md §2.1.
-    /// </remarks>
-    private static async Task KeepAliveAsync(NatsJSMsg<byte[]> message, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var timer = new PeriodicTimer(Protocol.WorkInProgressInterval);
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-            {
-                await message.AckProgressAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // El handler terminó. Es la salida normal.
-        }
-        catch (Exception)
-        {
-            // El mensaje ya está resuelto o la conexión se cayó. No hay nada que hacer aquí
-            // y desde luego no hay que tumbar el despacho por ello.
-        }
+        await message.AckTerminateAsync().ConfigureAwait(false);
     }
 
     private async Task HandlePoisonAsync(
-        NatsJSMsg<byte[]> message,
+        PulledMessage message,
         string subject,
         string durable,
         byte[] raw,
         Exception error,
-        CancellationToken cancellationToken)
+        int attempt,
+        CancellationToken stopping)
     {
         _options.OnPoison?.Invoke(new PoisonInfo(subject, error, raw));
+
+        _options.Logger?.Error($"[flux] POISON en {subject}: {error.Message}");
+
+        var seq = message.Metadata?.Sequence.Stream ?? 0;
+        var guardado = await DlqStore.StoreAsync(
+            () => PublishRawToDlqAsync(subject, raw, durable, error.Message, seq, attempt, CancellationToken.None),
+            $"el POISON de {subject} (secuencia {seq})",
+            attempt,
+            _options.DlqBudget,
+            stopping,
+            _options.Logger).ConfigureAwait(false);
+        if (!guardado)
+        {
+            return; // no se termina lo que no se ha llegado a guardar
+        }
 
         // El `code` es el estable de la clasificación (MALFORMED_JSON, WRONG_ATTRIBUTE_TYPE,
         // INVALID_SIGNATURE…), nunca el mensaje: un mensaje lleva ids y timestamps y su
@@ -1214,22 +1236,35 @@ public sealed class FluxBus : IAsyncDisposable
         var code = error is ClassifiedException classified ? classified.FluxCode : "POISON";
         _metrics.EventConsumed(subject, durable, MetricLabels.ConsumeOutcomeFor(DlqReason.Poison, code));
         _metrics.EventDlq(subject, durable, DlqReason.Poison, code);
-        _options.Logger?.Error($"[flux] POISON en {subject}: {error.Message}");
 
-        try
+        await message.AckTerminateAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Lleva la secuencia: sin ella, un evento reproducido que vuelve a fallar se descarta como duplicado del primero.</summary>
+    private static string DlqMsgId(string id, string consumer, ulong seq) =>
+        string.Create(CultureInfo.InvariantCulture, $"dlq-{id}-{consumer}-{seq}");
+
+    /// <summary>
+    /// Uno que con sus extensiones <c>dlq*</c> ya no cabe se guarda sin su <c>data</c>, con la referencia a dónde está el original.
+    /// <c>PublishAsync</c> deja sitio para ellas: solo ocurre con un productor que no lo hace.
+    /// </summary>
+    private static FluxEvent FitDlqEvent(FluxEvent evento, string subject, ulong seq)
+    {
+        if (Envelope.SerializeUnbounded(evento).Length <= Protocol.MaxMessageBytes)
         {
-            await PublishRawToDlqAsync(subject, raw, durable, error.Message, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            // Igual que en la DLQ normal: no se termina lo que no se ha llegado a guardar.
-            _options.Logger?.Error(
-                $"[flux] no se pudo guardar el POISON de {subject} en la DLQ: {e.Message}. Se reentregará.");
-            return;
+            return evento;
         }
 
-        await message.AckTerminateAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        var data = JsonSerializer.SerializeToElement(
+            new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["omitido"] = "data",
+                ["stream"] = Protocol.StreamName(Protocol.ParseSubject(subject).Domain),
+                ["seq"] = seq,
+                ["bytes"] = System.Text.Encoding.UTF8.GetByteCount(evento.Data.GetRawText()),
+            },
+            Envelope.JsonOptions);
+        return evento with { Data = data };
     }
 
     private async Task PublishToDlqAsync(
@@ -1330,6 +1365,8 @@ public sealed class FluxBus : IAsyncDisposable
         byte[] raw,
         string consumer,
         string error,
+        ulong seq,
+        int attempts,
         CancellationToken cancellationToken)
     {
         var eventId = Protocol.NewEventId().ToString();
@@ -1365,14 +1402,18 @@ public sealed class FluxBus : IAsyncDisposable
             // Lleva el cuerpo entero, así que hereda lo que diga de sí mismo; si no lo dice, puede ser también PII.
             DataClassification = DeclaredClassification(raw) ?? DataClassification.Confidential,
             DlqReason = DlqReason.Poison,
-            DlqAttempts = 1,
+            DlqAttempts = attempts,
             DlqConsumer = consumer,
             DlqError = Text.TruncateUtf8Bytes(error, Envelope.MaxDlqErrorBytes),
             DlqTime = now,
             Data = data,
         };
 
-        await PublishToDlqAsync(subject, envelope, "poison-" + eventId, caduca: true, cancellationToken).ConfigureAwait(false);
+        // El `id` es nuevo en cada intento: la identidad del mensaje es su secuencia, y con ella un reintento no lo duplica.
+        var msgId = string.Create(
+            CultureInfo.InvariantCulture,
+            $"poison-{Protocol.StreamName(Protocol.ParseSubject(subject).Domain)}-{consumer}-{seq}");
+        await PublishToDlqAsync(subject, envelope, msgId, caduca: true, cancellationToken).ConfigureAwait(false);
     }
 
     // ─── provisión de streams ────────────────────────────────────────────────
@@ -1721,15 +1762,11 @@ public sealed class FluxBus : IAsyncDisposable
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        foreach (var subscription in _subscriptions.Keys)
-        {
-            await subscription.UnsubscribeAsync().ConfigureAwait(false);
-        }
-
-        foreach (var stop in _tracked.Values.ToList())
-        {
-            await stop().ConfigureAwait(false);
-        }
+        // A la vez: el tope de la parada es uno, no uno por suscripción.
+        await Task.WhenAll(
+                _subscriptions.Keys.Select(x => x.UnsubscribeAsync())
+                    .Concat(_tracked.Values.ToList().Select(stop => stop())))
+            .ConfigureAwait(false);
 
         _tracked.Clear();
 
@@ -1744,7 +1781,7 @@ public sealed class FluxBus : IAsyncDisposable
         private readonly FluxBus _bus;
         private readonly string _stream;
         private readonly CancellationTokenSource _cts = new();
-        private Task? _loop;
+        private PullLoop? _loop;
         private Task? _pendingPoll;
         private int _stopped;
 
@@ -1762,9 +1799,19 @@ public sealed class FluxBus : IAsyncDisposable
         /// <inheritdoc />
         public string Durable { get; }
 
-        internal void Start(INatsJSConsumer consumer, FluxHandler handler, string? tenantFilter)
+        internal async Task StartAsync(
+            FluxHandler handler, string? tenantFilter, Func<CancellationToken, Task> verify, CancellationToken cancellationToken)
         {
-            _loop = Task.Run(() => ConsumeAsync(consumer, handler, tenantFilter), CancellationToken.None);
+            PullLoop? loop = null;
+            loop = new PullLoop(
+                _bus,
+                _stream,
+                Durable,
+                $"la suscripción a {Subject}",
+                (m, ct) => _bus.DispatchAsync(m, Subject, Durable, handler, tenantFilter, loop!.Stopping, ct),
+                verify);
+            _loop = loop;
+            await loop.StartAsync(cancellationToken).ConfigureAwait(false);
 
             // Segunda fuente de flux_consumer_pending. Ver PollPendingAsync y
             // 08-observability.md §2.3.
@@ -1833,83 +1880,30 @@ public sealed class FluxBus : IAsyncDisposable
             }
         }
 
-        private async Task ConsumeAsync(INatsJSConsumer consumer, FluxHandler handler, string? tenantFilter)
-        {
-            try
-            {
-                await foreach (var message in consumer
-                                   .ConsumeAsync<byte[]>(cancellationToken: _cts.Token)
-                                   .ConfigureAwait(false))
-                {
-                    try
-                    {
-                        await _bus.DispatchAsync(message, Subject, Durable, handler, tenantFilter, _cts.Token)
-                            .ConfigureAwait(false);
-                    }
-                    catch (Exception e)
-                    {
-                        // Sin este catch, un fallo inesperado del despacho —por ejemplo que
-                        // la publicación en la DLQ falle de una forma no prevista— rompe el
-                        // `await foreach` y el consumidor deja de consumir EN SILENCIO: sin
-                        // log, y con Connected == true, así que el healthcheck sigue
-                        // diciendo que todo va bien. Un consumidor muerto que parece vivo es
-                        // peor que uno que se cae. El mensaje no se confirma y se reentrega.
-                        _bus._options.Logger?.Error(
-                            $"[flux] fallo inesperado despachando {Subject}: {e.Message}. " +
-                            "El mensaje no se confirma y será reentregado.");
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Unsubscribe o cierre del bus. Salida normal.
-            }
-            catch (Exception e)
-            {
-                // El propio bucle murió (conexión perdida de forma irrecuperable, consumidor
-                // borrado en el servidor…). Se registra en alto: a partir de aquí este
-                // subject ya NO se está consumiendo y alguien tiene que enterarse.
-                _bus._options.Logger?.Error(
-                    $"[flux] el bucle de consumo de {Subject} ({Durable}) ha terminado con error: " +
-                    $"{e.Message}. ESTE SUBJECT YA NO SE ESTÁ CONSUMIENDO.");
-            }
-        }
-
         /// <inheritdoc />
         public async Task UnsubscribeAsync()
         {
-            if (Interlocked.Exchange(ref _stopped, 1) == 1)
+            var primera = Interlocked.Exchange(ref _stopped, 1) == 0;
+            if (primera)
+            {
+                await _cts.CancelAsync().ConfigureAwait(false);
+            }
+
+            if (_loop is not null)
+            {
+                await _loop.StopAsync().ConfigureAwait(false);
+            }
+
+            if (!primera)
             {
                 return;
             }
 
-            await _cts.CancelAsync().ConfigureAwait(false);
-
-            if (_loop is not null)
-            {
-                try
-                {
-                    await _loop.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Esperado.
-                }
-            }
-
             if (_pendingPoll is not null)
             {
-                try
-                {
-                    await _pendingPoll.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Esperado.
-                }
+                await _pendingPoll.ConfigureAwait(false);
             }
 
-            _cts.Dispose();
             _bus.Forget(this);
         }
 

@@ -182,6 +182,9 @@ public static class Protocol
         _ => null,
     };
 
+    /// <summary>Tope de <c>PublishAsync</c>: 1 MiB menos 8 KiB, el sitio de las extensiones <c>dlq*</c>.</summary>
+    public const int MaxEventBytes = 1_040_384;
+
     // ─── Naming ──────────────────────────────────────────────────────────────
 
     /// <summary>Valida <c>&lt;dominio&gt;.&lt;agregado&gt;.v&lt;major&gt;.&lt;evento&gt;</c> — 02-naming.md §1.</summary>

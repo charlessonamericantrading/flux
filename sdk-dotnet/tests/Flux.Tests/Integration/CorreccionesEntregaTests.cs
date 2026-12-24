@@ -1,0 +1,341 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using NATS.Client.Core;
+using NATS.Client.JetStream;
+using NATS.Client.JetStream.Models;
+using Xunit;
+
+namespace Flux.Tests.Integration;
+
+public partial class CorreccionesTests
+{
+    private const string Durable = "facturacion-api__pedidos_pedido_v1_creado";
+    private static readonly FluxHandler Nada = (_, _, _) => Task.CompletedTask;
+
+    private sealed class Ops(NatsConnection nc) : IAsyncDisposable
+    {
+        public NatsConnection Nc { get; } = nc;
+
+        public NatsJSContext Js { get; } = new(nc);
+
+        public ValueTask DisposeAsync() => Nc.DisposeAsync();
+
+        public async Task<ConsumerInfo> InfoAsync() => (await Js.GetConsumerAsync(Stream, Durable)).Info;
+
+        public async Task<long> MensajesAsync(string stream) => (long)(await Js.GetStreamAsync(stream)).Info.State.Messages;
+    }
+
+    private static Ops Abrir(TestBroker broker) => new(new NatsConnection(NatsOpts.Default with { Url = broker.Url }));
+
+    /// <summary>Cuenta los <c>+WPI</c> por secuencia del stream, mirando lo que el SDK publica en los subjects de ack.</summary>
+    private static async Task<(ConcurrentDictionary<ulong, int> Wpi, IAsyncDisposable Sub)> MirarAcksAsync(Ops ops)
+    {
+        var wpi = new ConcurrentDictionary<ulong, int>();
+        var sub = await ops.Nc.SubscribeCoreAsync<string>("$JS.ACK.>");
+        _ = Task.Run(async () =>
+        {
+            await foreach (var m in sub.Msgs.ReadAllAsync())
+            {
+                if (m.Data == "+WPI")
+                {
+                    wpi.AddOrUpdate(ulong.Parse(m.Subject.Split('.')[5]), 1, (_, n) => n + 1);
+                }
+            }
+        });
+        await ops.Nc.PingAsync();
+        return (wpi, sub);
+    }
+
+    // ─── D: pedir solo lo que cabe ───────────────────────────────────────────
+
+    [BrokerFact]
+    public async Task D_ConUnHandlerLentoNoSePideMasDeLoQueCabeEnUnSegundo()
+    {
+        await using var broker = await BrokerAsync();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        for (var i = 0; i < 40; i++)
+        {
+            await bus.PublishAsync(Subject, Pedido(i));
+        }
+
+        var hechos = 0;
+        await using var sub = await bus.SubscribeAsync(Subject, async (_, _, _) =>
+        {
+            await Task.Delay(300);
+            Interlocked.Increment(ref hechos);
+        });
+        await using var ops = Abrir(broker);
+        var maximo = 0L;
+        while (hechos < 8)
+        {
+            maximo = Math.Max(maximo, (await ops.InfoAsync()).NumAckPending);
+            await Task.Delay(50);
+        }
+
+        Assert.InRange(maximo, 1, 4);
+    }
+
+    [BrokerFact]
+    public async Task D_TodoLoQueSeTieneEnLaManoRecibeWip()
+    {
+        await using var broker = await BrokerAsync();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker) with { WipInterval = TimeSpan.FromMilliseconds(100) });
+        for (var i = 0; i < 10; i++)
+        {
+            await bus.PublishAsync(Subject, Pedido(i));
+        }
+
+        await using var ops = Abrir(broker);
+        var (wpi, espia) = await MirarAcksAsync(ops);
+        await using var _ = espia;
+        var puerta = new TaskCompletionSource();
+        var n = 0;
+        // El primero es instantáneo: el lote siguiente trae todos los demás, y el segundo se atasca.
+        await using var sub = await bus.SubscribeAsync(Subject, async (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref n) == 2)
+            {
+                await puerta.Task;
+            }
+        });
+        Assert.True(
+            await EsperarAsync(() => Enumerable.Range(2, 9).All(s => wpi.GetValueOrDefault((ulong)s) >= 2)),
+            string.Join(" ", wpi.Select(x => $"{x.Key}:{x.Value}")));
+        puerta.SetResult();
+    }
+
+    [BrokerFact]
+    public async Task D_SiElDurableDesapareceSeAvisaYSeReabre()
+    {
+        await using var broker = await BrokerAsync();
+        var log = new CapturingLogger();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker) with { Logger = log });
+        var recibidos = 0;
+        await using var sub = await bus.SubscribeAsync(Subject, (_, _, _) =>
+        {
+            Interlocked.Increment(ref recibidos);
+            return Task.CompletedTask;
+        });
+        await using var ops = Abrir(broker);
+        var config = (await ops.InfoAsync()).Config;
+        await ops.Js.DeleteConsumerAsync(Stream, Durable);
+        Assert.True(await EsperarAsync(() => log.Lines.Any(l => l.Contains("se borró", StringComparison.Ordinal))), string.Join('\n', log.Lines));
+
+        await ops.Js.CreateConsumerAsync(Stream, config);
+        await bus.PublishAsync(Subject, Pedido());
+        Assert.True(await EsperarAsync(() => recibidos == 1), string.Join('\n', log.Lines));
+        Assert.Contains(log.Lines, l => l.Contains("reabierto", StringComparison.Ordinal));
+    }
+
+    // ─── C: la DLQ no pierde nada ────────────────────────────────────────────
+
+    private static async Task CrearDlqAsync(Ops ops) =>
+        await ops.Js.CreateStreamAsync(new StreamConfig("DLQ_PEDIDOS", ["dlq.pedidos.>"]) { AllowMsgTTL = true });
+
+    /// <summary>Deja un evento a punto de su entrega número <paramref name="entrega"/>: las anteriores se rechazan a mano.</summary>
+    private static async Task PrepararEntregaAsync(FluxBus bus, Ops ops, int entrega)
+    {
+        await (await bus.SubscribeAsync(Subject, Nada)).UnsubscribeAsync();
+        await bus.PublishAsync(Subject, Pedido());
+        var consumer = await ops.Js.GetConsumerAsync(Stream, Durable);
+        for (var i = 1; i < entrega; i++)
+        {
+            var m = await consumer.NextAsync<byte[]>();
+            await m!.Value.NakAsync();
+        }
+    }
+
+    [BrokerTheory]
+    [InlineData(1)]
+    [InlineData(6)]
+    public async Task C_SiLaDlqFallaNoSePierdeElEvento(int entrega)
+    {
+        await using var broker = await BrokerAsync();
+        var log = new CapturingLogger();
+        await using var bus = await FluxBus.ConnectAsync(
+            Opciones(broker) with { Logger = log, DlqBudget = TimeSpan.FromMilliseconds(600) });
+        await using var ops = Abrir(broker);
+        await PrepararEntregaAsync(bus, ops, entrega);
+        await ops.Js.DeleteStreamAsync("DLQ_PEDIDOS");
+
+        var intento = 0;
+        await using var sub = await bus.SubscribeAsync(Subject, (_, d, _) =>
+        {
+            intento = d.Attempt;
+            throw new PermanentException("no");
+        });
+        // Pasado el plazo de las que no son la última.
+        await Task.Delay(entrega == 6 ? 2500 : 2000);
+        Assert.Equal(entrega, intento);
+        var rendido = log.Errors.Any(l => l.Contains("se reentregará", StringComparison.Ordinal));
+        Assert.Equal(entrega < 6, rendido);
+        Assert.Equal(1, (await ops.InfoAsync()).NumAckPending); // ni ack ni term
+
+        await CrearDlqAsync(ops);
+        if (entrega < 6)
+        {
+            // Ya se rindió: lo traerá la reentrega (ack_wait), no esta.
+            await Task.Delay(1000);
+            Assert.Equal(0, await ops.MensajesAsync("DLQ_PEDIDOS"));
+            return;
+        }
+
+        var guardado = false;
+        for (var i = 0; i < 100 && !guardado; i++)
+        {
+            await Task.Delay(100);
+            guardado = await ops.MensajesAsync("DLQ_PEDIDOS") == 1 && (await ops.InfoAsync()).NumAckPending == 0;
+        }
+
+        Assert.True(guardado, string.Join('\n', log.Lines));
+    }
+
+    [BrokerFact]
+    public async Task C_ElMismoEventoQueVuelveAFallarTieneSuPropiaEntradaEnLaDlq()
+    {
+        await using var broker = await BrokerAsync();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        var n = 0;
+        await using var sub = await bus.SubscribeAsync(Subject, (_, _, _) =>
+        {
+            Interlocked.Increment(ref n);
+            throw new PermanentException("no");
+        });
+        await bus.PublishAsync(Subject, Pedido());
+        await using var ops = Abrir(broker);
+        var bytes = (await LeerAsync(broker, Stream))[0].Body;
+        await ops.Js.PublishAsync(Subject, Encoding.UTF8.GetBytes(bytes)); // un replay: mismo `id`, sin `Nats-Msg-Id`
+        Assert.True(await EsperarAsync(() => n == 2));
+        await Task.Delay(300);
+        Assert.Equal(2, await ops.MensajesAsync("DLQ_PEDIDOS"));
+    }
+
+    [BrokerFact]
+    public async Task C_LoQueNoCabeNiSePublicaNiSeQuedaFueraDeLaDlq()
+    {
+        await using var broker = await BrokerAsync();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        await using var sub = await bus.SubscribeAsync(Subject, (_, _, _) => throw new PermanentException("no"));
+        var modelo = await bus.PublishAsync(Subject, new { relleno = "" });
+        var sobre = Envelope.Serialize(modelo).Length;
+
+        // `publish()` admite hasta el tope exacto y ni un byte más.
+        await bus.PublishAsync(Subject, new { relleno = new string('a', Protocol.MaxEventBytes - sobre) });
+        var e = await Assert.ThrowsAsync<EnvelopeException>(
+            () => bus.PublishAsync(Subject, new { relleno = new string('a', Protocol.MaxEventBytes - sobre + 1) }));
+        Assert.Contains("1040384", e.Message, StringComparison.Ordinal);
+
+        // Un productor ajeno que no lo respeta: a la DLQ va sin `data`, con la referencia al original.
+        await using var ops = Abrir(broker);
+        var grande = Envelope.Serialize(modelo).AsSpan().ToArray();
+        var texto = Encoding.UTF8.GetString(grande).Replace("\"relleno\":\"\"", "\"relleno\":\"" + new string('b', 1_048_500 - sobre) + "\"");
+        var seq = (await ops.Js.PublishAsync(Subject, Encoding.UTF8.GetBytes(texto))).Seq;
+        var omitido = "";
+        for (var i = 0; i < 100 && omitido.Length == 0; i++)
+        {
+            await Task.Delay(100);
+            omitido = (await LeerAsync(broker, "DLQ_PEDIDOS")).Select(x => x.Body)
+                .FirstOrDefault(b => b.Contains("\"omitido\"", StringComparison.Ordinal)) ?? "";
+        }
+
+        Assert.Contains($"\"omitido\":\"data\",\"stream\":\"EVT_PEDIDOS\",\"seq\":{seq},\"bytes\":", omitido);
+    }
+
+    // ─── F: parar ────────────────────────────────────────────────────────────
+
+    [BrokerFact]
+    public async Task F_AlCerrarSeEsperaAlHandlerYSeDevuelveTodoLoPedidoSinEmpezar()
+    {
+        await using var broker = await BrokerAsync();
+        var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        var vistos = new ConcurrentDictionary<string, int>();
+        var n = 0;
+        var atascado = new TaskCompletionSource();
+        var terminado = false;
+        await bus.SubscribeAsync(Subject, async (e, _, ct) =>
+        {
+            vistos.AddOrUpdate(e.Id, 1, (_, v) => v + 1);
+            if (Interlocked.Increment(ref n) == 2)
+            {
+                atascado.SetResult();
+                await Task.Delay(1500, ct);
+                terminado = true;
+            }
+        });
+        await using var otro = await FluxBus.ConnectAsync(Opciones(broker));
+        for (var i = 0; i < 150; i++)
+        {
+            await otro.PublishAsync(Subject, Pedido(i));
+        }
+
+        await atascado.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await bus.DisposeAsync();
+        Assert.True(terminado);
+
+        // Todo lo que no llegó a ejecutarse está disponible YA, no dentro de 30 s.
+        await using var sub = await otro.SubscribeAsync(Subject, (e, _, _) =>
+        {
+            vistos.AddOrUpdate(e.Id, 1, (_, v) => v + 1);
+            return Task.CompletedTask;
+        });
+        Assert.True(await EsperarAsync(() => vistos.Count == 150, 10), $"{vistos.Count} de 150");
+        Assert.All(vistos.Values, v => Assert.Equal(1, v));
+    }
+
+    [BrokerFact]
+    public async Task F_AlCerrarSinNingunMensajeEsperandoNoSePierdeElQueLlegaJustoEntonces()
+    {
+        await using var broker = await BrokerAsync();
+        await using var otro = await FluxBus.ConnectAsync(Opciones(broker));
+        var vistos = new ConcurrentDictionary<string, int>();
+        FluxHandler anota = (e, _, _) =>
+        {
+            vistos.AddOrUpdate(e.Id, 1, (_, v) => v + 1);
+            return Task.CompletedTask;
+        };
+        var publicados = 0;
+        for (var ronda = 0; ronda < 5; ronda++)
+        {
+            var bus = await FluxBus.ConnectAsync(Opciones(broker));
+            await bus.SubscribeAsync(Subject, anota);
+            var publicando = Task.Run(async () =>
+            {
+                for (var i = 0; i < 100; i++)
+                {
+                    await otro.PublishAsync(Subject, Pedido(i));
+                }
+            });
+            await Task.Delay(20);
+            await bus.DisposeAsync();
+            await publicando;
+            publicados += 100;
+        }
+
+        await using var sub = await otro.SubscribeAsync(Subject, anota);
+        Assert.True(await EsperarAsync(() => vistos.Count == publicados, 15), $"{vistos.Count} de {publicados}");
+    }
+
+    [BrokerFact]
+    public async Task F_UnHandlerColgadoNoImpideCerrar()
+    {
+        await using var broker = await BrokerAsync();
+        var log = new CapturingLogger();
+        var bus = await FluxBus.ConnectAsync(Opciones(broker) with { Logger = log, ShutdownWait = TimeSpan.FromMilliseconds(300) });
+        var dentro = new TaskCompletionSource();
+        var cancelado = new TaskCompletionSource();
+        await bus.SubscribeAsync(Subject, async (_, _, ct) =>
+        {
+            ct.Register(cancelado.SetResult);
+            dentro.SetResult();
+            await new TaskCompletionSource().Task;
+        });
+        await bus.PublishAsync(Subject, Pedido());
+        await dentro.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var t = Stopwatch.StartNew();
+        await bus.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.InRange(t.ElapsedMilliseconds, 300, 5000);
+        Assert.True(cancelado.Task.IsCompleted);
+        Assert.Contains(log.Lines, l => l.Contains("sigue en marcha", StringComparison.Ordinal));
+    }
+}

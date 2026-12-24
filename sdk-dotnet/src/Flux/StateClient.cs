@@ -8,6 +8,7 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -669,7 +670,16 @@ public sealed class StateClient
             w.Sync.Immediate();
         }
 
-        watch.Start(consumer, sincronizado.Task);
+        try
+        {
+            await watch.StartAsync(sincronizado.Task, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await watch.StopAsync().ConfigureAwait(false);
+            throw;
+        }
+
         _bus.Track(watch, watch.StopAsync);
         return watch;
     }
@@ -693,24 +703,41 @@ public sealed class StateClient
 
         // El handler entrega la entrada al bucle y ESPERA a que su cuerpo termine: así el `ack` llega después del cuerpo. Si el bucle se
         // abandona, el cierre del watch cancela esa espera con el token del watch, y el mensaje no se confirma ni se rechaza.
+        using var abandonado = new CancellationTokenSource();
         await using var watch = await WatchAsync(
             contract,
             async (entry, _, ct) =>
             {
                 var hecho = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                await canal.Writer.WriteAsync((entry, hecho), ct).ConfigureAwait(false);
-                await hecho.Task.WaitAsync(ct).ConfigureAwait(false);
+                using var fin = CancellationTokenSource.CreateLinkedTokenSource(ct, abandonado.Token);
+                try
+                {
+                    await canal.Writer.WriteAsync((entry, hecho), fin.Token).ConfigureAwait(false);
+                    await hecho.Task.WaitAsync(fin.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new EntryAbandonedException();
+                }
             },
             options,
             cancellationToken).ConfigureAwait(false);
 
-        while (await canal.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+        try
         {
-            while (canal.Reader.TryRead(out var item))
+            while (await canal.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                yield return item.Entry;
-                item.Hecho.TrySetResult();
+                while (canal.Reader.TryRead(out var item))
+                {
+                    yield return item.Entry;
+                    item.Hecho.TrySetResult();
+                }
             }
+        }
+        finally
+        {
+            // Antes de cerrar el watch, que espera al handler en curso.
+            await abandonado.CancelAsync().ConfigureAwait(false);
         }
     }
 
@@ -902,7 +929,7 @@ public sealed class StateClient
         private readonly WatchState _w;
         private readonly ConsumerConfig _requested;
         private readonly CancellationTokenSource _cts = new();
-        private Task? _loop;
+        private PullLoop? _loop;
         private Task? _poll;
         private int _stopped;
 
@@ -921,14 +948,30 @@ public sealed class StateClient
 
         public Task Synced { get; private set; } = Task.CompletedTask;
 
-        public void Start(INatsJSConsumer consumer, Task synced)
+        public async Task StartAsync(Task synced, CancellationToken cancellationToken)
         {
             Synced = synced;
-            _loop = Task.Run(() => ConsumeAsync(consumer), CancellationToken.None);
+            PullLoop? loop = null;
+            loop = new PullLoop(
+                _client._bus,
+                _w.Stream,
+                _w.Durable,
+                $"el watch de {_w.SubjectLabel}",
+                (m, ct) => _client.DispatchAsync(m, _w, loop!.Stopping, ct),
+                VerifyAsync);
+            _loop = loop;
+            await loop.StartAsync(cancellationToken).ConfigureAwait(false);
             if (FluxBus.PendingPollEnabled(_client._bus.Options.PendingPollInterval, _client._bus.Metrics))
             {
                 _poll = Task.Run(PollPendingAsync, CancellationToken.None);
             }
+        }
+
+        // Un durable recreado con otro filtro entregaría las claves de otro tenant sin ningún error: ese no se consume.
+        private async Task VerifyAsync(CancellationToken token)
+        {
+            var consumer = await _client._bus.JetStream.GetConsumerAsync(_w.Stream, _w.Durable, token).ConfigureAwait(false);
+            _client.AssertWatchConfigHonored(_w.Durable, _requested, consumer.Info.Config);
         }
 
         private async Task PollPendingAsync()
@@ -954,139 +997,31 @@ public sealed class StateClient
             }
         }
 
-        /// <summary>
-        /// El bucle de un <c>watch</c>: entrega cada mensaje a <c>Dispatch</c> y, si el durable se <b>borra</b> mientras el watch vive
-        /// (<c>flux state resync</c>: borrar y recrear), <b>reabre el consumo</b> — 10-state.md §5.2.
-        /// </summary>
-        private async Task ConsumeAsync(INatsJSConsumer first)
-        {
-            var consumer = first;
-            var logger = _client._bus.Options.Logger;
-            while (!_cts.IsCancellationRequested)
-            {
-                try
-                {
-                    await foreach (var m in consumer.ConsumeAsync<byte[]>(cancellationToken: _cts.Token).ConfigureAwait(false))
-                    {
-                        try
-                        {
-                            await _client.DispatchAsync(m, _w, _cts.Token).ConfigureAwait(false);
-                        }
-                        catch (Exception e) when (e is not OperationCanceledException)
-                        {
-                            // Un fallo inesperado rompería el bucle y el watch dejaría de consumir EN SILENCIO, con la conexión
-                            // viva: un consumidor muerto que parece vivo.
-                            logger?.Error(
-                                $"[flux] fallo inesperado despachando el estado {_w.SubjectLabel}: {e.Message}. " +
-                                "El mensaje no se confirma y será reentregado.");
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (Exception e)
-                {
-                    logger?.Warn($"[flux] el consumo de {_w.Durable} terminó con un error ({e.GetType().Name}: {e.Message}).");
-                }
-
-                if (_cts.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                // El flujo terminó sin que nadie lo pidiese: el durable se borró (`flux state resync`) o la librería dio por
-                // terminado el consumo. Se reabre cuando el durable exista, comprobando su configuración.
-                var reabierto = await ReopenAsync().ConfigureAwait(false);
-                if (reabierto is null)
-                {
-                    return;
-                }
-
-                consumer = reabierto;
-            }
-        }
-
-        /// <summary>
-        /// Vuelve a abrir el consumo de un durable que se borró bajo el watch. Reintenta con backoff (100 ms … 5 s) hasta que el
-        /// durable exista —<c>flux state resync</c> lo recrea a continuación— o el watch pare. Comprueba la configuración como al
-        /// abrir: un durable recreado con otro filtro entregaría las claves de otro tenant sin ningún error, y ese no se consume.
-        /// </summary>
-        private async Task<INatsJSConsumer?> ReopenAsync()
-        {
-            var logger = _client._bus.Options.Logger;
-            logger?.Warn(
-                $"[flux] el durable {_w.Durable} se borró con el watch de {_w.SubjectLabel} abierto (¿`flux state resync`?): " +
-                "se vuelve a abrir el consumo cuando exista de nuevo.");
-            var ultimo = string.Empty;
-            for (var intento = 1; !_cts.IsCancellationRequested; intento++)
-            {
-                try
-                {
-                    var consumer = await _client._bus.JetStream.GetConsumerAsync(_w.Stream, _w.Durable, _cts.Token).ConfigureAwait(false);
-                    _client.AssertWatchConfigHonored(_w.Durable, _requested, consumer.Info.Config);
-                    logger?.Warn($"[flux] consumo de {_w.Durable} reabierto (intento {intento}): se entregará la foto otra vez.");
-                    return consumer;
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception e)
-                {
-                    // `consumer not found` (10014): el resync está entre el borrado y la creación. Se espera. Se avisa la primera
-                    // vez, cada 10 intentos y SIEMPRE que la causa cambia.
-                    var motivo = e.Message;
-                    if (intento == 1 || intento % 10 == 0 || motivo != ultimo)
-                    {
-                        logger?.Warn($"[flux] no se pudo reabrir el consumo de {_w.Durable} (intento {intento}): {motivo}. Se reintenta.");
-                        ultimo = motivo;
-                    }
-
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5_000, 100 * Math.Pow(2, Math.Min(intento - 1, 6)))), _cts.Token)
-                            .ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                }
-            }
-
-            logger?.Warn($"[flux] el watch de {_w.SubjectLabel} se detuvo sin haber podido reabrir el consumo de {_w.Durable}");
-            return null;
-        }
-
         public async Task StopAsync()
         {
-            if (Interlocked.Exchange(ref _stopped, 1) == 1)
+            var primera = Interlocked.Exchange(ref _stopped, 1) == 0;
+            if (primera)
+            {
+                await _cts.CancelAsync().ConfigureAwait(false);
+            }
+
+            if (_loop is not null)
+            {
+                await _loop.StopAsync().ConfigureAwait(false);
+            }
+
+            if (!primera)
             {
                 return;
             }
 
-            await _cts.CancelAsync().ConfigureAwait(false);
-            foreach (var t in new[] { _loop, _poll })
+            if (_poll is not null)
             {
-                if (t is null)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    await t.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                }
+                await _poll.ConfigureAwait(false);
             }
 
             _client.DropPending(_w);
             _client._bus.Untrack(this);
-            _cts.Dispose();
         }
 
         public Task UnsubscribeAsync() => StopAsync();
@@ -1096,7 +1031,7 @@ public sealed class StateClient
 
     // ─── despacho de una entrada ─────────────────────────────────────────────
 
-    private async Task DispatchAsync(NatsJSMsg<byte[]> m, WatchState w, CancellationToken ct)
+    private async Task DispatchAsync(PulledMessage m, WatchState w, CancellationToken stopping, CancellationToken ct)
     {
         if (m.Metadata is { } meta)
         {
@@ -1110,7 +1045,7 @@ public sealed class StateClient
 
         try
         {
-            await ProcessAsync(m, w, ct).ConfigureAwait(false);
+            await ProcessAsync(m, w, stopping, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -1118,7 +1053,7 @@ public sealed class StateClient
         }
     }
 
-    private async Task ProcessAsync(NatsJSMsg<byte[]> m, WatchState w, CancellationToken ct)
+    private async Task ProcessAsync(PulledMessage m, WatchState w, CancellationToken stopping, CancellationToken ct)
     {
         var bus = _bus;
         var attempt = m.Metadata?.NumDelivered is { } nd && nd >= 1 ? (int)nd : 1;
@@ -1131,9 +1066,6 @@ public sealed class StateClient
         var inicio = Stopwatch.GetTimestamp();
         var holder = new DecodeHolder();
 
-        // WIP mientras el handler vive: evita que la misma entrada se ejecute en concurrencia consigo misma.
-        using var wipCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var wip = KeepAliveAsync(m, wipCts.Token);
         try
         {
             var (evento, entry) = Decode(m.Data ?? Array.Empty<byte>(), w.Contract, tenant, key, revision, m.Subject, holder);
@@ -1143,41 +1075,31 @@ public sealed class StateClient
                 await w.Handler(entry, new StateDelivery(attempt, maxAttempts, m.Subject, w.Contract), ct).ConfigureAwait(false);
             }
 
-            await m.AckAsync(cancellationToken: ct).ConfigureAwait(false);
+            await m.AckAsync().ConfigureAwait(false);
             bus.Metrics.EventConsumed(
                 w.SubjectLabel, w.ConsumerLabel, holder.SignatureWarning ? ConsumeOutcome.InvalidSignature : ConsumeOutcome.Ok);
             bus.Metrics.HandlerDuration(w.SubjectLabel, w.ConsumerLabel, Stopwatch.GetElapsedTime(inicio).TotalSeconds);
         }
+        catch (EntryAbandonedException)
+        {
+            // El bucle de `WatchEntriesAsync` se abandonó: ni se confirma ni se rechaza.
+        }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             await ResolveFailureAsync(
-                m, w, attempt, maxAttempts, key, tenant, revision, holder.Event, holder.SignatureWarning, e, inicio, ct).ConfigureAwait(false);
+                m, w, attempt, maxAttempts, key, tenant, revision, holder.Event, holder.SignatureWarning, e, inicio, stopping)
+                .ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException)
         {
-            await wipCts.CancelAsync().ConfigureAwait(false);
-            await wip.ConfigureAwait(false);
+            // Se agotó la espera de la parada: se reentregará.
         }
     }
 
-    private static async Task KeepAliveAsync(NatsJSMsg<byte[]> m, CancellationToken ct)
-    {
-        try
-        {
-            using var timer = new PeriodicTimer(Protocol.WorkInProgressInterval);
-            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
-            {
-                await m.AckProgressAsync(cancellationToken: ct).ConfigureAwait(false);
-            }
-        }
-        catch (Exception)
-        {
-            // El handler terminó o el mensaje ya está resuelto.
-        }
-    }
+    private sealed class EntryAbandonedException : Exception;
 
     private async Task ResolveFailureAsync(
-        NatsJSMsg<byte[]> m,
+        PulledMessage m,
         WatchState w,
         int attempt,
         int maxAttempts,
@@ -1188,7 +1110,7 @@ public sealed class StateClient
         bool avisoFirma,
         Exception error,
         long inicio,
-        CancellationToken ct)
+        CancellationToken stopping)
     {
         var bus = _bus;
         var classification = bus.Classifier.Classify(error);
@@ -1201,7 +1123,7 @@ public sealed class StateClient
             bus.Options.Logger?.Warn(
                 $"[flux] RETRYABLE {classification.Code} en {w.SubjectLabel} (clave {key}, intento {attempt}/{budget}), reintento en {delay}");
             bus.Metrics.EventRetried(w.SubjectLabel, w.ConsumerLabel, attempt);
-            await m.NakAsync(delay: delay, cancellationToken: ct).ConfigureAwait(false);
+            await m.NakAsync(delay: delay).ConfigureAwait(false);
             return;
         }
 
@@ -1222,17 +1144,17 @@ public sealed class StateClient
                 w.Contract, tenant, key, revision, bus.Source, bus.Options.Version, Protocol.NewEventId().ToString(), ahora,
                 SchemaForSafe(w.Contract), reason, attempt, w.Durable, dlqError, ahora);
 
-        try
+        // Sin guardarla no hay term(): terminar borraría la entrada sin que esté en ningún sitio — 04-errors.md §3.1.
+        var msgId = string.Create(CultureInfo.InvariantCulture, $"dlq-{dlqEvent.Id}-{w.Durable}-{revision}");
+        var guardada = await DlqStore.StoreAsync(
+            () => bus.PublishToDlqRawAsync(StateProtocol.DlqSubject(w.Contract), dlqEvent, msgId, CancellationToken.None),
+            $"de estado para {w.SubjectLabel} (clave {key})",
+            attempt,
+            bus.Options.DlqBudget,
+            stopping,
+            bus.Options.Logger).ConfigureAwait(false);
+        if (!guardada)
         {
-            await bus.PublishToDlqRawAsync(StateProtocol.DlqSubject(w.Contract), dlqEvent, $"dlq-{dlqEvent.Id}-{w.Durable}", ct)
-                .ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            // NO se hace term(): terminar aquí borraría la entrada sin haberla guardado en ningún sitio.
-            bus.Options.Logger?.Error(
-                $"[flux] no se pudo publicar en la DLQ de estado para {w.SubjectLabel} (clave {key}): {e.Message}. " +
-                "El mensaje NO se termina; se reentregará.");
             return;
         }
 
@@ -1259,7 +1181,7 @@ public sealed class StateClient
         bus.Metrics.EventDlq(w.SubjectLabel, w.ConsumerLabel, reason, classification.Code);
         bus.Metrics.HandlerDuration(w.SubjectLabel, w.ConsumerLabel, Stopwatch.GetElapsedTime(inicio).TotalSeconds);
         bus.Options.OnDlq?.Invoke(new DlqEventInfo(m.Subject, dlqEvent, classification));
-        await m.AckTerminateAsync(cancellationToken: ct).ConfigureAwait(false);
+        await m.AckTerminateAsync().ConfigureAwait(false);
     }
 
     private sealed class DecodeHolder
