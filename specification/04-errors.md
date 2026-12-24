@@ -46,8 +46,9 @@ La clasificación se define por **semántica**, no por una lista de códigos:
 > Un port literal de la lista de Node produjo un bug real: en Windows el mismo corte
 > de red se clasificaba PERMANENT y en Linux RETRYABLE.
 
-→ `nak` con el backoff de [03-delivery.md §2](03-delivery.md). Tras agotar
-`max_deliver`, JetStream deja de entregar y el SDK enruta a la DLQ.
+→ `nak` con el backoff de [03-delivery.md §2](03-delivery.md). En la **última** entrega (`max_deliver`), el SDK enruta a la DLQ. Después de
+ella JetStream **no vuelve a entregar** el mensaje, pase lo que pase: [§3.1](#31-la-última-entrega-no-se-puede-perder) dice qué
+hacer si la DLQ no contesta, y [§4.2](#42-lo-que-murió-sin-llegar-a-la-dlq), si murió el proceso.
 
 ### 1.2 PERMANENT
 
@@ -190,6 +191,23 @@ Subject de destino: `dlq.<subject original>` — ver
 pedidos.pedido.v1.creado  →  dlq.pedidos.pedido.v1.creado
 ```
 
+### 3.1 La última entrega no se puede perder
+
+Si la publicación en la DLQ falla, no confirmar el mensaje y esperar a que vuelva **solo funciona si queda alguna entrega**. En la última no
+queda ninguna: el evento desaparecía de la cola sin estar en la DLQ, y el log decía «se reentregará» (A-268). Un SDK **DEBE**:
+
+- **Reintentar la publicación en la DLQ** con espera creciente (de 0,25 s a 5 s), enviando `WIP` para conservar el mensaje. En una entrega
+  que no es la última puede dejarlo a los ~15 s y permitir la reentrega; **en la última insiste hasta conseguirlo** o hasta que
+  el servicio se pare. Mientras tanto ese consumo no avanza, y es a propósito: parar es mejor que perder.
+- **Decir la verdad en el log**: si quedan entregas, «se reentregará»; si no, «última entrega: se reintenta la DLQ».
+- **Que quepa.** Las extensiones `dlq*` ocupan sitio, y un evento de 1 MiB con ellas ya no entra en el broker. `publish()` **DEBE** rechazar
+  un evento de más de **1 040 384 bytes** (1 MiB menos 8 KiB). Un evento de otro productor que aun así no quepa se guarda sin su `data`:
+  `{ "omitido": "data", "stream": "EVT_…", "seq": n, "bytes": n }`, y el original sigue en su stream.
+
+**`Nats-Msg-Id` del mensaje de DLQ:** `dlq-<id>-<dlqconsumer>-<secuencia en el stream>`. La secuencia distingue el evento reproducido del
+original: sin ella, un evento reproducido que falla otra vez en menos de 2 minutos se descarta por duplicado y su segundo fallo no
+queda en ninguna parte.
+
 ## 4. La DLQ no es un cementerio
 
 Una DLQ que nadie mira es una pérdida de datos con pasos extra. El protocolo exige:
@@ -229,6 +247,22 @@ nats stream get DLQ_PEDIDOS --last-for 'dlq.pedidos.pedido.v1.creado' --json \
 > `{ key, revision }`) y, aunque lo llevara, republicar un valor viejo pisaría uno nuevo.
 > `flux dlq replay` **DEBE** rechazar `dlq.state.>`; la recuperación es `flux state resync`
 > ([10-state.md §6](10-state.md)).
+
+**El `Nats-Msg-Id` de un replay es `replay-<secuencia en la DLQ>-<id>`, no el `id`.** El `id` **del sobre** no cambia —es lo que hace idempotente el
+replay—, pero con el `id` también en la cabecera el broker descarta por duplicado todo lo reproducido a menos de 2 minutos de
+publicarse, que es cuando se reproduce un PERMANENT recién arreglado. La herramienta decía «1 republicado» y no había republicado
+nada (A-269). Quien reproduce **DEBE** además mirar el campo `duplicate` del acuse y no contar como hecho lo que el broker descartó.
+
+### 4.2 Lo que murió sin llegar a la DLQ
+
+Si lo que falla es el **proceso** —se queda sin memoria al leer ese evento, lo mata el orquestador—, nadie llega a escribir en la DLQ. Tras la
+sexta muerte JetStream abandona el evento y solo queda un aviso, `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<consumidor>`, con
+la secuencia del mensaje (A-270).
+
+- `SYS_ADVISORIES` ([02-naming.md §3.4](02-naming.md)) **DEBE** existir en producción.
+- Alguien **DEBE** ejecutar **`flux dlq rescue`**, con credenciales de operación, de forma periódica o con `--watch`. Por cada aviso lee el
+  evento original y lo copia a la DLQ con `dlqreason: "retryable"`, `dlqattempts` = las entregas agotadas y `dlqerror: "MAX_DELIVERIES: …"`.
+- `flux doctor` **DEBE** fallar si el stream no existe o si hay avisos sin rescatar.
 
 ## 5. Errores de la capacidad `security`
 

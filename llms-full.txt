@@ -102,7 +102,7 @@ de extremo a extremo). **Migrar de APIs y webhooks**: [`docs/migracion.md`](docs
 10. **Los tipos son exactos.** `{"tenantid": 42}` es POISON, no el tenant `"42"`.
     Desactiva la coerción de tu deserializador.
 
-11. **UTF-8 literal, sin escapes `\u`.** `café`, no `café`. Ambos son JSON válido
+11. **UTF-8 literal, sin escapes `\u`.** `café`, no `caf\u00e9`. Ambos son JSON válido
     y **no son los mismos bytes**.
 
 **Estado replicado** (extensión opcional, [10-state.md](specification/10-state.md)):
@@ -299,6 +299,13 @@ Estas no dan error: dan comportamiento incorrecto. Un agente las comete casi sie
 | Una petición a algo que no escucha nadie espera su timeout | **No**: `no responders` llega en ~1 ms (A-56)… **si la conexión lo pidió** en CONNECT (`headers` y `no_responders`); sin ello, silencio y timeout (A-57). Y con una suscripción `rpc.<dominio>.>` el servicio *sí* tiene interés en lo que no atiende: timeout (A-64). Una suscripción **por operación, exacta**. |
 | Un stream que captura `rpc.>` es inocuo | **Contesta a cada petición con su acuse** `{"stream":…,"seq":n}`, y casi siempre antes que la respuesta real (394 de 400, A-67). El que responde ejecuta igualmente y el stream **guarda cada petición**, datos personales incluidos. Un filtro `>` solo se crea sin acuse y convierte `no responders` en un timeout. `flux doctor` lo comprueba. |
 | Suscribirse al propio inbox (`_INBOX.<servicio>.>`) por la misma conexión que hace las peticiones | **El broker deja de enviar `no responders`** (A-101): `RPC_UNAVAILABLE` pasa a ser un timeout de 5 s en 6 de 6 peticiones. Usa el buzón único de la librería; si necesitas otra suscripción, otra conexión. |
+| Un mensaje pedido pero sin empezar está a salvo en el cliente | **Su `ack_wait` ya corre**: a los 30 s el broker lo reentrega aunque nada haya fallado (83 ejecuciones para 60 eventos, A-264). El SDK pide lotes de ~1 s de trabajo y envía `WIP` por todo lo que tiene. |
+| Si la DLQ falla, el mensaje se reentregará | **En la última entrega, no**: `max_deliver` ya se agotó y el evento desaparece (A-268). El SDK insiste con la DLQ hasta conseguirlo. |
+| Un evento que tumba el proceso acaba en la DLQ | **Nadie lo escribe allí**: solo queda un aviso `MAX_DELIVERIES`. `flux dlq rescue` lo recupera de `SYS_ADVISORIES` (A-270). |
+| Un durable nuevo empieza por lo nuevo | **Empieza por toda la historia del stream** (hasta 30 días). Si el servicio envía correos o cobra, declara `"from": "new"` en `consumes`. |
+| Dos copias de un servicio tienen cada una la réplica completa del estado | **Se reparten las claves** (20 y 20 de 40, A-263). Con la réplica en memoria, cada copia abre `watch(…, { replica: n })`. |
+| Dos copias, una por tenant, comparten durable sin problema | **Cada una confirma y descarta lo de la otra** (24 de 100 perdidos, A-261). El durable con filtro lleva `__<tenant>`; decláralo en `consumes[].tenants`. |
+| `dataclassification: "confidential"` se borra solo a los 7 días | **Solo si el mensaje lleva `Nats-TTL` y el stream `allow_msg_ttl`**. Lo ponen el SDK y `flux provision`; un `nats pub` a mano, no. |
 | `RPC_TIMEOUT` = la operación no ocurrió | **Ambiguo**: un responder lento la ejecuta y su respuesta llega tarde al inbox (A-61); uno que muere con la petición la pierde (A-62); la que sale justo al irse el último, en un cluster, también (A-70). Por eso se deduplica por `id`. |
 | Una petición denegada por la ACL falla rápido | Con `@nats-io/*` sí (~1 ms, A-66); con **`async-nats` (Rust) solo da un timeout** y el `-ERR` por el evento de la conexión (A-72). El SDK escucha el aviso y lanza `PERMISSION_DENIED`. |
 | `allow_responses: true` basta y es estrecho | Admite **una** respuesta por petición y **no caduca** (A-68). Acótalo: `{ max: 1, expires: 30s }`. Sin él, el dueño no puede contestar y quien llama ve un timeout. |
@@ -1451,6 +1458,26 @@ DLQ_PEDIDOS
   discard:      old
 ```
 
+**`allow_msg_ttl: true` en `EVT_<DOM>` y `DLQ_<DOM>`.** Sin ello el broker rechaza un mensaje con `Nats-TTL` (error 10166, A-260), y la
+retención por clasificación de [06-security.md §5](06-security.md) no se podría cumplir. Se puede activar en un stream que ya existe,
+sin tocar sus mensajes (A-260), y no se puede desactivar. `flux provision` lo hace en los dos casos.
+
+### 3.4 El stream de avisos: `SYS_ADVISORIES`
+
+```
+SYS_ADVISORIES
+  subjects:     $JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>
+  storage:      file
+  retention:    limits
+  max_age:      90d
+```
+
+Cuando un mensaje agota `max_deliver` sin `ack` ni `term`, JetStream **deja de entregarlo** y publica un aviso. El aviso es un
+mensaje de core NATS: si nadie lo guarda, desaparece, y con él la única señal de que un evento se ha quedado sin procesar. Este
+stream lo guarda, y `flux dlq rescue` lo convierte en una entrada de la DLQ ([04-errors.md §4.2](04-errors.md)). Lo crea `flux
+provision`; ningún servicio tiene permiso sobre él. `system` es un dominio reservado ([§1.3](#13-dominios-reservados)), así que
+el nombre no choca con el de ningún dominio.
+
 ## 4. Durable consumers
 
 ```
@@ -1476,6 +1503,25 @@ consuma los dos ([06-security.md §3.0](06-security.md)).
 Un SDK L1 **DEBE** derivar este nombre automáticamente a partir del nombre de servicio
 de `connect()` y del subject de `subscribe()`.
 
+**Con filtro de tenant, el durable lleva el tenant:**
+
+```
+<servicio>__<subject…>__<tenant>          facturacion-api__pedidos_pedido_v1_creado__acme
+```
+
+Una suscripción que filtra por tenant ([09-multitenancy.md §3](09-multitenancy.md)) **DEBE** añadir `__<tenant>`, con los guiones a
+`_`, igual que un `watch` de estado (§4.1). Un durable compartido **reparte** los mensajes entre quienes lo usan (A-47): sin el
+sufijo, dos copias de un servicio, una por tenant, reciben cada una la mitad de todo y confirman y descartan lo que no es suyo. Con
+50 eventos por tenant se procesaron 38 y 38, y los otros 24 se perdieron sin ningún error (A-261). El tenant de un filtro
+**DEBE** cumplir `^[a-z0-9]+(-[a-z0-9]+)*$` y medir 64 caracteres como máximo, porque forma parte de un nombre; uno que no lo
+cumpla es un error de configuración al suscribirse. Quien da un `durable` explícito decide el nombre, y también asume esto.
+
+El manifiesto lo declara en `consumes`: `{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme", "globex"] }`
+([06-security.md §3.0](06-security.md)).
+
+**Un durable, un subject.** Al abrir un durable que ya existe, el SDK **DEBE** comprobar que su filtro es el subject pedido y fallar
+si no lo es: dos `subscribe()` con el mismo `durable` explícito y distinto subject dejaban a uno recibiendo los eventos del otro (A-262).
+
 ### 4.1 Durables de estado
 
 ```
@@ -1494,6 +1540,17 @@ durable compartido reparte los mensajes entre quienes lo usan (A-47), así que d
 mismo servicio con tenants distintos **necesitan** durables distintos. Con `__` como separador
 caben tres partes sin ambigüedad: ni el servicio (`[a-z0-9-]`) ni los tokens del contrato pueden
 contener `__`.
+
+**Varias copias del mismo servicio.** Con el nombre de arriba, las copias comparten el durable y se **reparten** las claves: 40 claves
+entre dos copias quedaron 20 y 20 (A-263). Es lo correcto si todas escriben en **la misma** base de datos, y es un error si cada
+una guarda su réplica **en memoria** o en un fichero propio. En ese caso cada copia abre su `watch` con un número de réplica, y el
+durable termina en `__R<n>`, en mayúscula para que no se confunda con un tenant:
+
+```
+tienda-web__state_clientes_cliente_v1__acme__R0     tienda-web__state_clientes_cliente_v1__acme__R1
+```
+
+Ver [10-state.md §5.2](10-state.md) y `replicas` en [06-security.md §3.8](06-security.md).
 
 El dueño de un dominio con estado lee su DLQ de estado con
 `<servicio>__dlq_state_<dominio>` sobre `DLQ_<DOMINIO>` (filtro `dlq.state.<dominio>.>`), el
@@ -1649,6 +1706,42 @@ de la primera vez.
 > `num_ack_pending`; si se acerca al límite de forma sostenida, el problema no es la
 > ventana sino la tasa de fallo.
 
+### 2.3 Pedir solo lo que se va a procesar ya
+
+`ack_wait` empieza a contar **cuando el mensaje sale del broker**, no cuando el handler lo empieza. Un SDK que pide cien mensajes y los
+procesa de uno en uno tiene noventa y nueve esperando con el reloj en marcha: a los 30 s el broker los reentrega, aunque nada haya
+fallado. Medido (A-264): 60 eventos con un handler de 0,8 s produjeron **83** ejecuciones en Node, y 200 con uno de 0,4 s, **314** en Rust.
+Y la copia llega con `attempt = 2`, así que un error desconocido ocurrido **una** vez agota su presupuesto de 2 y va a la DLQ.
+
+Un SDK **DEBE**:
+
+- **Pedir por lotes que quepan en ~1 s de trabajo**, con la duración que viene midiendo del handler: `1` mientras no la conozca,
+  `100` como máximo. Pedir de uno en uno cuesta poco (~6 000 mensajes/s) y pedir de cien en cien, nada (A-265).
+- **Enviar `WIP` cada `ack_wait / 2` por TODO mensaje que tenga en la mano**, no solo por el que ejecuta el handler. Cubre al handler
+  que de repente se vuelve lento con un lote ya pedido.
+- **Reabrir el consumo si el durable desaparece** (`409 Consumer Deleted`, `404`, `503`), con espera creciente y **avisando en el log**. Un
+  consumidor que deja de recibir sin decirlo es indistinguible de uno sano.
+
+### 2.4 Desde dónde empieza un consumidor nuevo
+
+`deliver_policy: all` entrega a un durable **nuevo** todo lo que guarda el stream: hasta 30 días. Es lo que quiere quien construye una
+proyección, y un desastre para quien **actúa**: un `avisos-api` recién desplegado enviaría un correo por cada pedido del último mes.
+El SDK no puede saber cuál de los dos es, así que lo dice el manifiesto:
+
+```json
+{ "subject": "pedidos.pedido.v1.creado", "from": "new" }
+```
+
+- `"all"` (el default) o `"new"`: solo lo que se publique a partir de crearlo.
+- `flux provision` **DEBE** decir, al crear un durable con `all` sobre un stream con mensajes, cuántos recibirá.
+- **Al pasar de `v1` a `v2`** ([05-compatibility.md §3.1](05-compatibility.md)), los dos eventos de la doble publicación llevan **`id` distintos** y
+  la deduplicación por `id` no los une: el durable de `v2` se crea con `"new"` y el de `v1` se retira después.
+
+### 2.5 Parar
+
+Al cerrar, el SDK **DEBE**, en este orden: dejar de pedir; **esperar al handler en curso** y a su `ack`, con un tope de 25 s; devolver con `nak`
+lo que tenía pedido y sin empezar, para que otra copia lo tome ya y no dentro de 30 s; y solo entonces cerrar la conexión.
+
 ## 3. Deduplicación de productor
 
 Un SDK L1 **DEBE** establecer la cabecera NATS:
@@ -1780,6 +1873,15 @@ Un SDK L2 **DEBE**:
   cubre.
 - Exponer el estado de conexión como un healthcheck consultable.
 
+**«Conectado» significa conectado ahora.** Mientras la librería reintenta, el SDK **DEBE** decir que **no** lo está —en su propiedad de
+estado y en `flux_connection_state` ([08-observability.md §2.1](08-observability.md))— y registrar en el log la caída y la vuelta. Preguntar a la librería
+si la conexión «está cerrada» no sirve: con reconexión indefinida no se cierra nunca, y con el broker muerto el SDK de Node y el
+`/healthz` del gateway seguían en verde (A-266).
+
+**Un `publish()` que falla no ha publicado, o reintenta con el mismo `id`.** Si la librería guarda el mensaje durante la caída y lo envía al
+volver, el error es falso, y el reintento de la aplicación crea un segundo hecho con otro `id` que nadie puede deduplicar (A-267, medido
+en Rust). El SDK **DEBE** evitarlo: no dejar mensajes en la cola de una conexión caída, o repetir él mismo con los mismos bytes.
+
 ### 6.1 La primera conexión: esperar al broker, no a lo que no cambia
 
 Reconectar «indefinidamente» es lo correcto **una vez conectado**. La primera conexión es otro
@@ -1880,8 +1982,9 @@ La clasificación se define por **semántica**, no por una lista de códigos:
 > Un port literal de la lista de Node produjo un bug real: en Windows el mismo corte
 > de red se clasificaba PERMANENT y en Linux RETRYABLE.
 
-→ `nak` con el backoff de [03-delivery.md §2](03-delivery.md). Tras agotar
-`max_deliver`, JetStream deja de entregar y el SDK enruta a la DLQ.
+→ `nak` con el backoff de [03-delivery.md §2](03-delivery.md). En la **última** entrega (`max_deliver`), el SDK enruta a la DLQ. Después de
+ella JetStream **no vuelve a entregar** el mensaje, pase lo que pase: [§3.1](#31-la-última-entrega-no-se-puede-perder) dice qué
+hacer si la DLQ no contesta, y [§4.2](#42-lo-que-murió-sin-llegar-a-la-dlq), si murió el proceso.
 
 ### 1.2 PERMANENT
 
@@ -2024,6 +2127,23 @@ Subject de destino: `dlq.<subject original>` — ver
 pedidos.pedido.v1.creado  →  dlq.pedidos.pedido.v1.creado
 ```
 
+### 3.1 La última entrega no se puede perder
+
+Si la publicación en la DLQ falla, no confirmar el mensaje y esperar a que vuelva **solo funciona si queda alguna entrega**. En la última no
+queda ninguna: el evento desaparecía de la cola sin estar en la DLQ, y el log decía «se reentregará» (A-268). Un SDK **DEBE**:
+
+- **Reintentar la publicación en la DLQ** con espera creciente (de 0,25 s a 5 s), enviando `WIP` para conservar el mensaje. En una entrega
+  que no es la última puede dejarlo a los ~15 s y permitir la reentrega; **en la última insiste hasta conseguirlo** o hasta que
+  el servicio se pare. Mientras tanto ese consumo no avanza, y es a propósito: parar es mejor que perder.
+- **Decir la verdad en el log**: si quedan entregas, «se reentregará»; si no, «última entrega: se reintenta la DLQ».
+- **Que quepa.** Las extensiones `dlq*` ocupan sitio, y un evento de 1 MiB con ellas ya no entra en el broker. `publish()` **DEBE** rechazar
+  un evento de más de **1 040 384 bytes** (1 MiB menos 8 KiB). Un evento de otro productor que aun así no quepa se guarda sin su `data`:
+  `{ "omitido": "data", "stream": "EVT_…", "seq": n, "bytes": n }`, y el original sigue en su stream.
+
+**`Nats-Msg-Id` del mensaje de DLQ:** `dlq-<id>-<dlqconsumer>-<secuencia en el stream>`. La secuencia distingue el evento reproducido del
+original: sin ella, un evento reproducido que falla otra vez en menos de 2 minutos se descarta por duplicado y su segundo fallo no
+queda en ninguna parte.
+
 ## 4. La DLQ no es un cementerio
 
 Una DLQ que nadie mira es una pérdida de datos con pasos extra. El protocolo exige:
@@ -2063,6 +2183,22 @@ nats stream get DLQ_PEDIDOS --last-for 'dlq.pedidos.pedido.v1.creado' --json \
 > `{ key, revision }`) y, aunque lo llevara, republicar un valor viejo pisaría uno nuevo.
 > `flux dlq replay` **DEBE** rechazar `dlq.state.>`; la recuperación es `flux state resync`
 > ([10-state.md §6](10-state.md)).
+
+**El `Nats-Msg-Id` de un replay es `replay-<secuencia en la DLQ>-<id>`, no el `id`.** El `id` **del sobre** no cambia —es lo que hace idempotente el
+replay—, pero con el `id` también en la cabecera el broker descarta por duplicado todo lo reproducido a menos de 2 minutos de
+publicarse, que es cuando se reproduce un PERMANENT recién arreglado. La herramienta decía «1 republicado» y no había republicado
+nada (A-269). Quien reproduce **DEBE** además mirar el campo `duplicate` del acuse y no contar como hecho lo que el broker descartó.
+
+### 4.2 Lo que murió sin llegar a la DLQ
+
+Si lo que falla es el **proceso** —se queda sin memoria al leer ese evento, lo mata el orquestador—, nadie llega a escribir en la DLQ. Tras la
+sexta muerte JetStream abandona el evento y solo queda un aviso, `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.<stream>.<consumidor>`, con
+la secuencia del mensaje (A-270).
+
+- `SYS_ADVISORIES` ([02-naming.md §3.4](02-naming.md)) **DEBE** existir en producción.
+- Alguien **DEBE** ejecutar **`flux dlq rescue`**, con credenciales de operación, de forma periódica o con `--watch`. Por cada aviso lee el
+  evento original y lo copia a la DLQ con `dlqreason: "retryable"`, `dlqattempts` = las entregas agotadas y `dlqerror: "MAX_DELIVERIES: …"`.
+- `flux doctor` **DEBE** fallar si el stream no existe o si hay avisos sin rescatar.
 
 ## 5. Errores de la capacidad `security`
 
@@ -2355,6 +2491,18 @@ nadie haya leído esta página. El enrutado es el mecanismo de aplicación.
 Dentro de `v1`, todo cambio **DEBE** ser BACKWARD-compatible: **un consumidor escrito
 contra 1.0.0 debe seguir funcionando con 1.9.0 sin tocar una línea.**
 
+**Quien valida al leer también tiene que cumplirlo.** Los esquemas se cierran con `additionalProperties: false`, y el lector lleva los suyos en su
+propio despliegue, así que un `1.1.0` con un campo nuevo no existe en el bundle de quien sigue en `1.0.0`. Validarlo a la letra mandaba a la DLQ el
+100 % de los eventos de un cambio «compatible» (A-271). Un SDK L3, al **leer** (un evento, un estado o la respuesta de una petición), **DEBE**:
+
+1. Si su bundle tiene **ese** `dataschema`, validar con él, tal cual.
+2. Si no, pero conoce **el mismo contrato y el mismo mayor**, validar con el MINOR más alto que tenga en **modo lector**: las propiedades que
+   no conoce se aceptan, y un enum con `x-extensible-enum: true` admite cualquier valor de su tipo. Todo lo demás —campos
+   obligatorios, tipos, patrones— se exige igual.
+3. Si no conoce el contrato o el mayor, `SCHEMA_NOT_FOUND`, como siempre.
+
+Al **escribir** no cambia nada: se valida con el esquema exacto. El modo lector no se publica ni se guarda: lo deriva el SDK del esquema cerrado.
+
 ### 2.1 Permitido (sube MINOR)
 
 | Cambio | Condición |
@@ -2641,6 +2789,18 @@ token y NATS no admite comodines dentro de un token, así que para crearlo y con
 que conocer el subject exacto. `pedidos.pedido.v1.>` se convierte en un durable por cada
 evento que tenga esquema.
 
+Una entrada de `consumes` puede ser también un objeto, para lo que el subject solo no dice:
+
+```jsonc
+{ "subject": "pedidos.pedido.v1.creado", "tenants": ["acme", "globex"], "from": "new" }
+```
+
+- **`tenants`**: el servicio filtra por tenant y tiene **un durable por cada uno** (`…__acme`, `…__globex`: [02-naming.md §4](02-naming.md)). El durable
+  sin sufijo **no** se crea ni se concede: una copia que olvide su tenant falla al arrancar con `NOT_PROVISIONED` en vez de llevarse
+  eventos de otra. En los eventos el tenant no está en el subject, así que esto evita que se **pierdan**, no que un servicio
+  **lea** los de otro tenant: eso es el Modelo B ([09-multitenancy.md §2](09-multitenancy.md)).
+- **`from`**: `"all"` (el default) o `"new"`, desde dónde empieza un durable que se crea ([03-delivery.md §2.4](03-delivery.md)).
+
 El generador rechaza los manifiestos que rompen el modelo, no solo los mal formados:
 
 | Rechaza | Por qué |
@@ -2651,6 +2811,8 @@ El generador rechaza los manifiestos que rompen el modelo, no solo los mal forma
 | Un comodín que no es el `>` final | No se puede expandir a un durable |
 | Consumir un dominio sin dueño declarado | O falta el productor en el manifiesto, o el subject está mal escrito |
 | Un servicio suscrito a su propio dominio | Suele indicar que ese flujo debería ser una llamada interna, no un evento |
+| Un `environment` que no es kebab-case en minúsculas | Es el nombre de la account en la configuración generada: uno con llaves colaba un usuario sin permisos definidos y `--check` lo daba por válido (A-273) |
+| `tenants` vacío, un `from` desconocido, una clave que no existe, o el mismo subject con dos configuraciones | Una errata no puede degradarse a «todos los tenants» ni a «toda la historia» |
 | Nombre de servicio fuera de `[a-z0-9-]`, o repetido | Alimenta los nombres de durable consumer y el prefijo del inbox — [02-naming.md §4](02-naming.md) |
 | Dos subjects que dan el mismo durable | Los puntos y los guiones del subject pasan a `_`: el segundo `consumers.add` reutilizaría el durable del primero con otro filtro, sin error |
 | Una clave desconocida en un servicio, o ser dueño (o consumir, observar, llamar o atender) un dominio reservado (`dlq`, `state`, `rpc`, `system`) | Una errata no puede ser «un servicio sin permisos», y el «dueño» de `state` recibiría `state.>` — y las reglas de `watches`, en [§3.8](#38-estado-replicado-watches-y-sus-permisos), y las de `calls` y `serves`, en [§3.9](#39-peticiónrespuesta-calls-serves-y-sus-permisos) |
@@ -2908,6 +3070,8 @@ suscripción, inbox privado, `CONSUMER.CREATE` solo con `--dev`, y las denegacio
   `tienda-web__state_clientes_cliente_v1__acme` frente a `informes-api__state_clientes_cliente_v1`. Un durable
   compartido reparte los mensajes entre quienes lo usan (A-47): sin el tenant, dos instancias de un servicio
   —una por tenant— se quitarían la mitad de la foto.
+- **`replicas: n`** (de 1 a 1000) da **un durable por copia**, `…__R0` a `…__R<n-1>`, además de por tenant, para el servicio cuyas copias
+  guardan cada una su propia réplica ([10-state.md §5.2](10-state.md)). Sin `replicas` hay un solo durable, que las copias se reparten.
 
 | El generador rechaza | Por qué |
 |---|---|
@@ -3143,6 +3307,18 @@ cada handler se acuerde.
   stream con `max_age: 30d` es PII almacenada 30 días, sujeta a las mismas obligaciones
   de GDPR que cualquier tabla — incluido el derecho de supresión, que un log
   append-only no puede satisfacer.
+
+**La retención la aplica el broker, por mensaje.** Un stream tiene un solo `max_age` y dentro conviven eventos de las cuatro clases, así que la
+tabla no se cumple sola: hasta la v1.1 **nada la aplicaba** y un evento `confidential` se guardaba 30 días, y 90 en la DLQ. Un SDK **DEBE** publicar todo
+evento `confidential` con la cabecera `Nats-TTL: 604800` y todo `restricted` con `Nats-TTL: 86400` (segundos), **también al copiarlo a la DLQ**. El
+broker lo borra al cumplirse el plazo (A-260). Dos consecuencias:
+
+- El stream necesita `allow_msg_ttl: true` ([02-naming.md §3.3](02-naming.md)). Si no lo tiene, el broker rechaza la publicación y el SDK **DEBE** lanzar
+  `NOT_PROVISIONED` diciendo que falta `flux provision`. **No** publica sin la cabecera: sería guardar 30 días lo que se prometió guardar 7.
+- Un consumidor parado más de 7 días no verá los eventos `confidential` anteriores. Si eso no es aceptable, el dato no es un evento: es
+  estado ([10-state.md §7](10-state.md)), que no caduca y se puede borrar.
+
+El **estado** no lleva `Nats-TTL`: guarda el valor actual hasta que el dueño lo cambia o lo borra.
 
 ### 5.1 Derecho de supresión
 
@@ -3470,7 +3646,8 @@ code     = el código estable de la clasificación   ("HTTP_503", "PEDIDO_YA_CAN
 attempt  = 1..max_deliver
 ```
 
-`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando.
+`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando. **DEBE** cambiar con cada caída y cada vuelta, no solo en `connect()` y
+`close()`: una métrica fija en `1` con el broker muerto es peor que no tenerla ([03-delivery.md §6](03-delivery.md)).
 
 **`invalid_schema` e `invalid_signature` NO son opcionales.** Un SDK **DEBE** emitirlos
 siempre que un evento muera por esas causas, incluido cuando `publish()` **lanza**.
@@ -3809,7 +3986,10 @@ Un SDK **DEBE**:
 1. Aceptar un `tenantId` a nivel de conexión y usarlo como valor por defecto al
    publicar.
 2. **Filtrar al consumir** cuando se configure aislamiento, **antes** de invocar el
-   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros.
+   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros. Por eso el
+   filtro **DEBE** llevar su propio durable, con el sufijo `__<tenant>`
+   ([02-naming.md §4](02-naming.md)): en uno compartido con otro tenant, lo que una copia
+   descarta es justo lo que la otra necesitaba, y nadie vuelve a verlo.
 3. Ofrecer un modo **estricto** en el que consumir sin filtro de tenant sea un error
    de configuración, no un descuido silencioso.
 
@@ -4426,6 +4606,10 @@ durable de `STATE_<DOM>`.
 - **Un `watch` observa un tenant, o todos; no una lista.** La API de los SDKs toma **un**
   `tenantId` por llamada, y cada llamada es **un** durable. Un servicio que observa N tenants
   llama N veces, y cada llamada tiene su `onSynced` ([§5.5](#55-onsynced)).
+- **Cada copia que guarda su propia réplica necesita su propio durable.** Las copias que comparten el nombre se **reparten** las claves
+  (A-263), así que una web con dos copias y la réplica en memoria contesta bien la mitad de las veces. Esas copias abren
+  `watch(…, { replica: n })`, con `n` de `0` a `999` —el ordinal del orquestador—, y el durable termina en `__R<n>`
+  ([02-naming.md §4.1](02-naming.md)). Las que escriben en una base de datos común **no** lo ponen: repartirse el trabajo es lo que quieren.
 - **Un consumidor que estuvo caído recibe solo el último valor de cada clave que cambió**, no los
   intermedios: no los hay (A-35). Un valor **reemplazado mientras estaba en vuelo no se
   reentrega**: si el handler hace `nak` de la revisión 10 y mientras tanto entra la 20, la 10 ha
@@ -4544,6 +4728,10 @@ de «mi réplica local ya puede contestar lecturas». Concretamente:
    lanzados hasta ese momento han terminado (con éxito o con error). `num_pending` solo no basta:
    cuenta lo no entregado y no lo entregado-y-sin-terminar, y con handlers concurrentes llega a 0
    cuando aún quedan hasta 256 en vuelo.
+
+4. **Si lo pendiente lo está procesando otra copia**, a esta no le llegará ninguna entrega con `pending == 0`. Mientras no esté
+   sincronizado, el SDK **DEBE** volver a preguntar por el consumidor cada pocos segundos e invocar `onSynced` al ver `num_pending == 0`,
+   `num_ack_pending == 0` y ningún handler propio en curso. Sin ello, un despliegue escalonado dejaba a la copia nueva esperando para siempre (A-272).
 
 **Varios tenants.** El contrato es: si una sola llamada observa **N tenants** (N durables), `onSynced`
 se invoca **una vez**, cuando **los N** están sincronizados —con uno solo sincronizado, la réplica

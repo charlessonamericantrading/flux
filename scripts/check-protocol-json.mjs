@@ -834,6 +834,47 @@ const CODIGOS_RPC = {
 /** ¿Hay algún subject concreto que casen a la vez dos patrones de NATS? `*` casa un token; `>`, uno o más al final.
  *  Es el algoritmo de `flux doctor` (11-request-reply.md §8): el runner de conformance lo mide contra un broker. */
 /**
+ * «Que no se pierda en silencio»: las reglas de entrega que salieron de la revisión del 24-12-2026 (03-delivery.md §2.3 a §2.5, 04-errors.md
+ * §3.1, §4.1 y §4.2, 05-compatibility.md §2, 06-security.md §5, 02-naming.md §4). Cada número se comprueba contra el que lo obliga.
+ */
+function fallosDeEntrega(doc) {
+  const f = [];
+  const SEG = { d: 86400, h: 3600 };
+  const seg = (t) => Number.parseInt(t, 10) * (SEG[String(t).slice(-1)] ?? NaN);
+  const c = doc.consumer ?? {}, pb = doc.publish ?? {}, dl = doc.errors?.dlqDelivery ?? {}, ttl = pb.ttlHeader ?? {};
+  // La retención prometida y la cabecera que la cumple son el mismo número.
+  for (const [clase, plazo] of Object.entries(doc.security?.retentionByClassification ?? {})) {
+    const s = seg(plazo), max = seg(doc.stream?.event?.maxAge);
+    if (s < max && ttl.byClassification?.[clase] !== s) f.push(`publish.ttlHeader.byClassification.${clase} debe ser ${s} (security.retentionByClassification: ${plazo}): si no, nada cumple la retención prometida`);
+    if (s >= max && ttl.byClassification?.[clase] !== undefined) f.push(`publish.ttlHeader.byClassification.${clase}: su retención es la del stream, no necesita cabecera`);
+  }
+  if (ttl.name !== "Nats-TTL" || ttl.unit !== "seconds" || !ttl.appliesTo?.includes("dlq") || !ttl.appliesTo?.includes("event") || !ttl.notAppliedTo?.includes("state")) f.push("publish.ttlHeader: `Nats-TTL` en segundos, en el evento Y en su copia de la DLQ, nunca en el estado");
+  if (doc.stream?.event?.allowMsgTtl !== true || doc.stream?.dlq?.allowMsgTtl !== true) f.push("stream.event y stream.dlq: allowMsgTtl true, o el broker rechaza la cabecera (10166)");
+  if (!(pb.maxEventBytes <= doc.data?.maxMessageBytes - 8192)) f.push("publish.maxEventBytes: debe dejar 8 KiB para las extensiones dlq*, o un evento que muere no cabe en la DLQ");
+  // Pedir y entregar.
+  const pu = c.pull ?? {};
+  if (!(pu.maxBatch >= 1 && pu.maxBatch <= c.maxAckPending) || pu.initialBatch !== 1 || !(pu.targetBatchMs <= (c.ackWaitSeconds * 1000) / 10)) f.push("consumer.pull: empieza en 1, no pide más que maxAckPending y un lote cabe de sobra en ack_wait");
+  if (pu.wipCovers !== "every-message-held-by-the-client" || pu.reopenWhenConsumerMissing !== true) f.push("consumer.pull: WIP por todo lo que el cliente tiene, y reabrir si el durable desaparece");
+  if (c.startFrom?.default !== c.deliverPolicy || JSON.stringify(c.startFrom?.values) !== '["all","new"]') f.push("consumer.startFrom: `all` (el deliverPolicy canónico) o `new`");
+  const orden = c.shutdown?.order ?? [];
+  if (orden.indexOf("wait-running-handler-and-its-ack") < 0 || orden.indexOf("wait-running-handler-and-its-ack") > orden.indexOf("close-connection") || orden.indexOf("nak-held-messages") > orden.indexOf("close-connection")) f.push("consumer.shutdown: se espera al handler y se devuelve lo pedido ANTES de cerrar");
+  // La DLQ.
+  if (!/until-success/.test(dl.lastDelivery ?? "") || !(dl.otherDeliveriesMaxMs < c.ackWaitSeconds * 1000)) f.push("errors.dlqDelivery: en la última entrega se insiste hasta conseguirlo");
+  if (!/stream sequence/.test(dl.msgId ?? "") || !/^replay-/.test(dl.replayMsgId ?? "") || dl.replayChecksDuplicateAck !== true) f.push("errors.dlqDelivery: el msgId de la DLQ lleva la secuencia y el de un replay no es el id, o el broker los descarta por duplicados");
+  if (dl.rescue?.from !== doc.naming?.stream?.advisories?.name) f.push("errors.dlqDelivery.rescue.from debe ser naming.stream.advisories.name");
+  // Nombres.
+  const re = new RegExp(doc.naming?.durableConsumer?.pattern ?? "$^");
+  if (!re.test(doc.naming?.durableConsumer?.tenantSuffix?.example ?? "")) f.push("naming.durableConsumer.tenantSuffix.example no cumple naming.durableConsumer.pattern");
+  if (!new RegExp(doc.security?.manifest?.environmentPattern ?? "").test("produccion") || new RegExp(doc.security?.manifest?.environmentPattern ?? "").test("prod: { users: [] }, x")) f.push("security.manifest.environmentPattern: kebab-case; sin él, `environment` inyecta configuración");
+  if (doc.security?.manifest?.consumes?.withTenantsUnsuffixedDurable !== "never") f.push("security.manifest.consumes: con `tenants`, el durable sin sufijo no se concede");
+  // Leer un MINOR que no se conoce.
+  const rm = doc.compatibility?.readerMode ?? {};
+  if (rm.unknownProperties !== "accepted" || rm.everythingElse !== "enforced" || !rm.appliesTo?.includes("consume") || rm.appliesTo?.includes("publish")) f.push("compatibility.readerMode: al leer se aceptan propiedades desconocidas y nada más; al publicar, no");
+  if (doc.observability?.connectionStateFollowsConnection !== true) f.push("observability: flux_connection_state sigue a la conexión");
+  return f;
+}
+
+/**
  * Las decisiones de los AJUSTES (conformance/harness/vectors.json → `ajustesVectors`): lo que la spec fijó tras medir las
  * divergencias de Node y Rust fuera de los vectores. Cada afirmación de protocol.json se comprueba aquí contra lo que dicen la
  * prosa y los vectores, y cada una tiene su mutación abajo.
@@ -2275,10 +2316,47 @@ let mutacionesAjustes = 0;
   }
 }
 
+// ── Entrega sin pérdidas silenciosas: el documento real y sus mutaciones ────────────────────────────
+let mutacionesEntrega = 0;
+{
+  const base = fallosDeEntrega(p);
+  for (const f of base) fallos.push(f);
+  const muta = {
+    "confidential sin TTL": (d) => { delete d.publish.ttlHeader.byClassification.confidential; },
+    "restricted a 7 días": (d) => { d.publish.ttlHeader.byClassification.restricted = 604800; },
+    "la DLQ sin TTL": (d) => { d.publish.ttlHeader.appliesTo = ["event"]; },
+    "TTL en el estado": (d) => { d.publish.ttlHeader.notAppliedTo = []; },
+    "un stream que rechaza el TTL": (d) => { d.stream.dlq.allowMsgTtl = false; },
+    "un evento de 1 MiB exacto": (d) => { d.publish.maxEventBytes = 1048576; },
+    "pedir 100 de entrada": (d) => { d.consumer.pull.initialBatch = 100; },
+    "un lote que dura ack_wait": (d) => { d.consumer.pull.targetBatchMs = 30000; },
+    "WIP solo del mensaje en curso": (d) => { d.consumer.pull.wipCovers = "running-handler"; },
+    "no reabrir": (d) => { d.consumer.pull.reopenWhenConsumerMissing = false; },
+    "otro inicio por defecto": (d) => { d.consumer.startFrom.default = "new"; },
+    "cerrar antes de esperar": (d) => { d.consumer.shutdown.order.reverse(); },
+    "abandonar la DLQ en la última entrega": (d) => { d.errors.dlqDelivery.lastDelivery = "redeliver"; },
+    "msgId de DLQ sin secuencia": (d) => { d.errors.dlqDelivery.msgId = "dlq-<id>-<dlqconsumer>"; },
+    "replay con el id como msgId": (d) => { d.errors.dlqDelivery.replayMsgId = "<id>"; },
+    "replay que no mira duplicate": (d) => { d.errors.dlqDelivery.replayChecksDuplicateAck = false; },
+    "rescatar de otro stream": (d) => { d.errors.dlqDelivery.rescue.from = "DLQ_X"; },
+    "environment libre": (d) => { d.security.manifest.environmentPattern = ".*"; },
+    "conceder también el durable sin sufijo": (d) => { d.security.manifest.consumes.withTenantsUnsuffixedDurable = "also"; },
+    "modo lector al publicar": (d) => { d.compatibility.readerMode.appliesTo.push("publish"); },
+    "modo lector que no exige nada": (d) => { d.compatibility.readerMode.everythingElse = "ignored"; },
+    "métrica de conexión fija": (d) => { d.observability.connectionStateFollowsConnection = false; },
+  };
+  if (!base.length) for (const [nombre, estropea] of Object.entries(muta)) {
+    const copia = structuredClone(p);
+    estropea(copia);
+    if (!fallosDeEntrega(copia).length) fallos.push(`autocomprobación: la mutación «${nombre}» NO la detecta fallosDeEntrega`);
+  }
+  mutacionesEntrega = Object.keys(muta).length;
+}
+
 if (fallos.length) {
   console.error(`\n✗ ${fallos.length} problema(s) en protocol.json\n`);
   for (const f of fallos) console.error(`  ✗ ${f}`);
   process.exit(1);
 }
 
-console.log(`✓ protocol.json coherente (${CASES.length} patrones + invariantes numéricas, de códigos, de capacidades y de estado · autocomprobación de estado: ${mutacionesEstado} mutaciones del documento y ${mutacionesAcl} de la ACL y su generador · de rpc: ${mutacionesRpc} mutaciones del documento y ${mutacionesAclRpc} de su ACL y su generador · del borde: ${mutacionesEdge} mutaciones del documento, del analizador y del generador · de los ajustes: ${mutacionesAjustes} mutaciones, todas detectadas)`);
+console.log(`✓ protocol.json coherente (${CASES.length} patrones + invariantes numéricas, de códigos, de capacidades y de estado · autocomprobación de estado: ${mutacionesEstado} mutaciones del documento y ${mutacionesAcl} de la ACL y su generador · de rpc: ${mutacionesRpc} mutaciones del documento y ${mutacionesAclRpc} de su ACL y su generador · del borde: ${mutacionesEdge} mutaciones del documento, del analizador y del generador · de los ajustes: ${mutacionesAjustes} mutaciones · de la entrega: ${mutacionesEntrega}, todas detectadas)`);

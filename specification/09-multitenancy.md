@@ -94,7 +94,10 @@ Un SDK **DEBE**:
 1. Aceptar un `tenantId` a nivel de conexión y usarlo como valor por defecto al
    publicar.
 2. **Filtrar al consumir** cuando se configure aislamiento, **antes** de invocar el
-   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros.
+   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros. Por eso el
+   filtro **DEBE** llevar su propio durable, con el sufijo `__<tenant>`
+   ([02-naming.md §4](02-naming.md)): en uno compartido con otro tenant, lo que una copia
+   descarta es justo lo que la otra necesitaba, y nadie vuelve a verlo.
 3. Ofrecer un modo **estricto** en el que consumir sin filtro de tenant sea un error
    de configuración, no un descuido silencioso.
 

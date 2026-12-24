@@ -122,6 +122,42 @@ de la primera vez.
 > `num_ack_pending`; si se acerca al límite de forma sostenida, el problema no es la
 > ventana sino la tasa de fallo.
 
+### 2.3 Pedir solo lo que se va a procesar ya
+
+`ack_wait` empieza a contar **cuando el mensaje sale del broker**, no cuando el handler lo empieza. Un SDK que pide cien mensajes y los
+procesa de uno en uno tiene noventa y nueve esperando con el reloj en marcha: a los 30 s el broker los reentrega, aunque nada haya
+fallado. Medido (A-264): 60 eventos con un handler de 0,8 s produjeron **83** ejecuciones en Node, y 200 con uno de 0,4 s, **314** en Rust.
+Y la copia llega con `attempt = 2`, así que un error desconocido ocurrido **una** vez agota su presupuesto de 2 y va a la DLQ.
+
+Un SDK **DEBE**:
+
+- **Pedir por lotes que quepan en ~1 s de trabajo**, con la duración que viene midiendo del handler: `1` mientras no la conozca,
+  `100` como máximo. Pedir de uno en uno cuesta poco (~6 000 mensajes/s) y pedir de cien en cien, nada (A-265).
+- **Enviar `WIP` cada `ack_wait / 2` por TODO mensaje que tenga en la mano**, no solo por el que ejecuta el handler. Cubre al handler
+  que de repente se vuelve lento con un lote ya pedido.
+- **Reabrir el consumo si el durable desaparece** (`409 Consumer Deleted`, `404`, `503`), con espera creciente y **avisando en el log**. Un
+  consumidor que deja de recibir sin decirlo es indistinguible de uno sano.
+
+### 2.4 Desde dónde empieza un consumidor nuevo
+
+`deliver_policy: all` entrega a un durable **nuevo** todo lo que guarda el stream: hasta 30 días. Es lo que quiere quien construye una
+proyección, y un desastre para quien **actúa**: un `avisos-api` recién desplegado enviaría un correo por cada pedido del último mes.
+El SDK no puede saber cuál de los dos es, así que lo dice el manifiesto:
+
+```json
+{ "subject": "pedidos.pedido.v1.creado", "from": "new" }
+```
+
+- `"all"` (el default) o `"new"`: solo lo que se publique a partir de crearlo.
+- `flux provision` **DEBE** decir, al crear un durable con `all` sobre un stream con mensajes, cuántos recibirá.
+- **Al pasar de `v1` a `v2`** ([05-compatibility.md §3.1](05-compatibility.md)), los dos eventos de la doble publicación llevan **`id` distintos** y
+  la deduplicación por `id` no los une: el durable de `v2` se crea con `"new"` y el de `v1` se retira después.
+
+### 2.5 Parar
+
+Al cerrar, el SDK **DEBE**, en este orden: dejar de pedir; **esperar al handler en curso** y a su `ack`, con un tope de 25 s; devolver con `nak`
+lo que tenía pedido y sin empezar, para que otra copia lo tome ya y no dentro de 30 s; y solo entonces cerrar la conexión.
+
 ## 3. Deduplicación de productor
 
 Un SDK L1 **DEBE** establecer la cabecera NATS:
@@ -252,6 +288,15 @@ Un SDK L2 **DEBE**:
   se reentregará, y eso es correcto — es exactamente el caso que la idempotencia
   cubre.
 - Exponer el estado de conexión como un healthcheck consultable.
+
+**«Conectado» significa conectado ahora.** Mientras la librería reintenta, el SDK **DEBE** decir que **no** lo está —en su propiedad de
+estado y en `flux_connection_state` ([08-observability.md §2.1](08-observability.md))— y registrar en el log la caída y la vuelta. Preguntar a la librería
+si la conexión «está cerrada» no sirve: con reconexión indefinida no se cierra nunca, y con el broker muerto el SDK de Node y el
+`/healthz` del gateway seguían en verde (A-266).
+
+**Un `publish()` que falla no ha publicado, o reintenta con el mismo `id`.** Si la librería guarda el mensaje durante la caída y lo envía al
+volver, el error es falso, y el reintento de la aplicación crea un segundo hecho con otro `id` que nadie puede deduplicar (A-267, medido
+en Rust). El SDK **DEBE** evitarlo: no dejar mensajes en la cola de una conexión caída, o repetir él mismo con los mismos bytes.
 
 ### 6.1 La primera conexión: esperar al broker, no a lo que no cambia
 

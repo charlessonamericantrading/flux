@@ -43,7 +43,8 @@ code     = el código estable de la clasificación   ("HTTP_503", "PEDIDO_YA_CAN
 attempt  = 1..max_deliver
 ```
 
-`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando.
+`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando. **DEBE** cambiar con cada caída y cada vuelta, no solo en `connect()` y
+`close()`: una métrica fija en `1` con el broker muerto es peor que no tenerla ([03-delivery.md §6](03-delivery.md)).
 
 **`invalid_schema` e `invalid_signature` NO son opcionales.** Un SDK **DEBE** emitirlos
 siempre que un evento muera por esas causas, incluido cuando `publish()` **lanza**.

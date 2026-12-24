@@ -543,6 +543,10 @@ durable de `STATE_<DOM>`.
 - **Un `watch` observa un tenant, o todos; no una lista.** La API de los SDKs toma **un**
   `tenantId` por llamada, y cada llamada es **un** durable. Un servicio que observa N tenants
   llama N veces, y cada llamada tiene su `onSynced` ([§5.5](#55-onsynced)).
+- **Cada copia que guarda su propia réplica necesita su propio durable.** Las copias que comparten el nombre se **reparten** las claves
+  (A-263), así que una web con dos copias y la réplica en memoria contesta bien la mitad de las veces. Esas copias abren
+  `watch(…, { replica: n })`, con `n` de `0` a `999` —el ordinal del orquestador—, y el durable termina en `__R<n>`
+  ([02-naming.md §4.1](02-naming.md)). Las que escriben en una base de datos común **no** lo ponen: repartirse el trabajo es lo que quieren.
 - **Un consumidor que estuvo caído recibe solo el último valor de cada clave que cambió**, no los
   intermedios: no los hay (A-35). Un valor **reemplazado mientras estaba en vuelo no se
   reentrega**: si el handler hace `nak` de la revisión 10 y mientras tanto entra la 20, la 10 ha
@@ -661,6 +665,10 @@ de «mi réplica local ya puede contestar lecturas». Concretamente:
    lanzados hasta ese momento han terminado (con éxito o con error). `num_pending` solo no basta:
    cuenta lo no entregado y no lo entregado-y-sin-terminar, y con handlers concurrentes llega a 0
    cuando aún quedan hasta 256 en vuelo.
+
+4. **Si lo pendiente lo está procesando otra copia**, a esta no le llegará ninguna entrega con `pending == 0`. Mientras no esté
+   sincronizado, el SDK **DEBE** volver a preguntar por el consumidor cada pocos segundos e invocar `onSynced` al ver `num_pending == 0`,
+   `num_ack_pending == 0` y ningún handler propio en curso. Sin ello, un despliegue escalonado dejaba a la copia nueva esperando para siempre (A-272).
 
 **Varios tenants.** El contrato es: si una sola llamada observa **N tenants** (N durables), `onSynced`
 se invoca **una vez**, cuando **los N** están sincronizados —con uno solo sincronizado, la réplica

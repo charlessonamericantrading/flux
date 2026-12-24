@@ -82,7 +82,7 @@ de extremo a extremo). **Migrar de APIs y webhooks**: [`docs/migracion.md`](docs
 10. **Los tipos son exactos.** `{"tenantid": 42}` es POISON, no el tenant `"42"`.
     Desactiva la coerción de tu deserializador.
 
-11. **UTF-8 literal, sin escapes `\u`.** `café`, no `café`. Ambos son JSON válido
+11. **UTF-8 literal, sin escapes `\u`.** `café`, no `caf\u00e9`. Ambos son JSON válido
     y **no son los mismos bytes**.
 
 **Estado replicado** (extensión opcional, [10-state.md](specification/10-state.md)):
@@ -279,6 +279,13 @@ Estas no dan error: dan comportamiento incorrecto. Un agente las comete casi sie
 | Una petición a algo que no escucha nadie espera su timeout | **No**: `no responders` llega en ~1 ms (A-56)… **si la conexión lo pidió** en CONNECT (`headers` y `no_responders`); sin ello, silencio y timeout (A-57). Y con una suscripción `rpc.<dominio>.>` el servicio *sí* tiene interés en lo que no atiende: timeout (A-64). Una suscripción **por operación, exacta**. |
 | Un stream que captura `rpc.>` es inocuo | **Contesta a cada petición con su acuse** `{"stream":…,"seq":n}`, y casi siempre antes que la respuesta real (394 de 400, A-67). El que responde ejecuta igualmente y el stream **guarda cada petición**, datos personales incluidos. Un filtro `>` solo se crea sin acuse y convierte `no responders` en un timeout. `flux doctor` lo comprueba. |
 | Suscribirse al propio inbox (`_INBOX.<servicio>.>`) por la misma conexión que hace las peticiones | **El broker deja de enviar `no responders`** (A-101): `RPC_UNAVAILABLE` pasa a ser un timeout de 5 s en 6 de 6 peticiones. Usa el buzón único de la librería; si necesitas otra suscripción, otra conexión. |
+| Un mensaje pedido pero sin empezar está a salvo en el cliente | **Su `ack_wait` ya corre**: a los 30 s el broker lo reentrega aunque nada haya fallado (83 ejecuciones para 60 eventos, A-264). El SDK pide lotes de ~1 s de trabajo y envía `WIP` por todo lo que tiene. |
+| Si la DLQ falla, el mensaje se reentregará | **En la última entrega, no**: `max_deliver` ya se agotó y el evento desaparece (A-268). El SDK insiste con la DLQ hasta conseguirlo. |
+| Un evento que tumba el proceso acaba en la DLQ | **Nadie lo escribe allí**: solo queda un aviso `MAX_DELIVERIES`. `flux dlq rescue` lo recupera de `SYS_ADVISORIES` (A-270). |
+| Un durable nuevo empieza por lo nuevo | **Empieza por toda la historia del stream** (hasta 30 días). Si el servicio envía correos o cobra, declara `"from": "new"` en `consumes`. |
+| Dos copias de un servicio tienen cada una la réplica completa del estado | **Se reparten las claves** (20 y 20 de 40, A-263). Con la réplica en memoria, cada copia abre `watch(…, { replica: n })`. |
+| Dos copias, una por tenant, comparten durable sin problema | **Cada una confirma y descarta lo de la otra** (24 de 100 perdidos, A-261). El durable con filtro lleva `__<tenant>`; decláralo en `consumes[].tenants`. |
+| `dataclassification: "confidential"` se borra solo a los 7 días | **Solo si el mensaje lleva `Nats-TTL` y el stream `allow_msg_ttl`**. Lo ponen el SDK y `flux provision`; un `nats pub` a mano, no. |
 | `RPC_TIMEOUT` = la operación no ocurrió | **Ambiguo**: un responder lento la ejecuta y su respuesta llega tarde al inbox (A-61); uno que muere con la petición la pierde (A-62); la que sale justo al irse el último, en un cluster, también (A-70). Por eso se deduplica por `id`. |
 | Una petición denegada por la ACL falla rápido | Con `@nats-io/*` sí (~1 ms, A-66); con **`async-nats` (Rust) solo da un timeout** y el `-ERR` por el evento de la conexión (A-72). El SDK escucha el aviso y lanza `PERMISSION_DENIED`. |
 | `allow_responses: true` basta y es estrecho | Admite **una** respuesta por petición y **no caduca** (A-68). Acótalo: `{ max: 1, expires: 30s }`. Sin él, el dueño no puede contestar y quien llama ve un timeout. |
