@@ -853,30 +853,10 @@ existe —`flux_events_consumed_total{outcome="invalid_signature"}`,
 cuando el evento muere en modo `require`**, que es justo el escenario en el que ya no hay
 migración que pilotar. Un log es para leer; una migración se pilota con una métrica.
 
-### P. 🔴 Node es el único SDK que NO emite `outcome="invalid_signature"`
+### P. ✅ RESUELTO — un fallo de firma se cuenta igual en los siete SDKs
 
-§2.1 lista `invalid_signature` entre los valores de `outcome`, y hay dos lecturas de cómo
-contabilizar un fallo de firma en modo `require`:
-
-| SDK | `outcome` de un fallo de firma |
-|---|---|
-| Go, Rust, PHP, **Java**, **.NET** | `invalid_signature` (con `dlqreason` = `poison`) |
-| **Node** (la referencia) | `poison` |
-
-Este SDK sigue a la mayoría: la firma inválida se separa del POISON común porque son dos
-incidentes distintos —basura frente a suplantación— con dos respuestas distintas. Un pico
-de firmas rotas apunta a un productor con la clave equivocada o a alguien reinyectando
-eventos; un pico de JSON corrupto, a un productor roto. Confundirlos hace que la alerta no
-diga qué hacer. El `dlqreason` del evento **no** cambia, porque ése sí es el enum cerrado de
-[04-errors.md §1](../specification/04-errors.md).
-
-Pero mientras Node emita `poison`, `rate(flux_events_consumed_total{outcome="poison"})`
-mide cosas distintas según el lenguaje del servicio — que es exactamente lo que
-08-observability.md existe para evitar.
-
-**Sugerencia:** que §2.1 diga explícitamente **cuándo** se emite `invalid_signature`, en vez
-de limitarse a listarlo entre los valores posibles. Con eso, corregir `sdk-node` es una
-línea; sin eso, cada SDK seguirá eligiendo, que es como se llegó aquí.
+`outcome="invalid_signature"`, con `dlqreason` = `poison`: basura y suplantación son dos incidentes distintos. Node, que emitía
+`poison`, ya lo cumple, y [08-observability.md §2.1](../specification/08-observability.md) dice cuándo.
 
 ### Q. `Classification.retryAfter` prometía más de lo que JetStream cumple
 
