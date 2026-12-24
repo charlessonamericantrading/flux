@@ -2803,9 +2803,8 @@ fn covers(stream_subject: &str, wanted: &str) -> bool {
     let mut want = wanted.split('.');
     loop {
         match (have.next(), want.next()) {
-            (Some(">"), Some(_)) => return true,
+            (Some(">"), Some(_)) | (None, None) => return true,
             (Some(h), Some(w)) if h == w || (h == "*" && w != ">") => {}
-            (None, None) => return true,
             _ => return false,
         }
     }

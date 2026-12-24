@@ -110,6 +110,8 @@ fn drain_batch(batch: &mut Option<consumer::pull::Batch>, queue: &mut VecDeque<M
 }
 
 /// El bucle de un consumidor, hasta que se pide parar.
+// Un solo bucle a propósito: la cola, el WIP y la parada comparten estado y partirlo lo escondería.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run<S: Sink>(
     bus: Bus,
     mut consumer: PullConsumer,

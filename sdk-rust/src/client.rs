@@ -1189,7 +1189,7 @@ async fn open_connection(
             Err(e) => e,
         };
         if let Some(fatal) = fatal_connect_kind(&err) {
-            return Err(fatal_connect_error(opts, fatal, err));
+            return Err(fatal_connect_error(opts, fatal, &err));
         }
         attempt = attempt.saturating_add(1);
         let wait = connect_backoff(attempt);
@@ -1227,14 +1227,14 @@ pub(crate) fn connect_backoff(attempt: u32) -> Duration {
 fn fatal_connect_error(
     opts: &ConnectOptions,
     fatal: FatalConnect,
-    err: async_nats::ConnectError,
+    err: &async_nats::ConnectError,
 ) -> FluxError {
     match fatal {
         FatalConnect::Rejected(reason) => FluxError::ConnectionRejected {
             reason,
             servers: redact_servers(&opts.servers),
-            detail: scrub(&connect_error_detail(&err), &opts.servers),
-            source: scrub(&describe(&err), &opts.servers).into(),
+            detail: scrub(&connect_error_detail(err), &opts.servers),
+            source: scrub(&describe(err), &opts.servers).into(),
         },
         FatalConnect::BadServers => transport(
             format!(
@@ -1242,7 +1242,7 @@ fn fatal_connect_error(
                  (`nats://host:4222`, o varias direcciones separadas por coma)",
                 redact_servers(&opts.servers)
             ),
-            scrub(&describe(&err), &opts.servers),
+            scrub(&describe(err), &opts.servers),
         ),
     }
 }
@@ -1636,7 +1636,7 @@ impl Bus {
                     })?;
                 match ack.await {
                     Ok(ack) => Ok(ack.duplicate),
-                    Err(e) => Err(self.ack_failure(subject, e)),
+                    Err(e) => Err(Self::ack_failure(subject, e)),
                 }
             })
             .await;
@@ -1656,7 +1656,7 @@ impl Bus {
     }
 
     /// Qué se sabe de un mensaje cuyo acuse fue un error.
-    fn ack_failure(&self, subject: &str, e: PublishError) -> PublishFailure {
+    fn ack_failure(subject: &str, e: PublishError) -> PublishFailure {
         let api = std::error::Error::source(&e)
             .and_then(|s| s.downcast_ref::<async_nats::jetstream::Error>())
             .map(|je| (je.error_code(), je.code()));
@@ -2323,29 +2323,28 @@ impl Bus {
                 p.len() + DLQ_HEADER_ROOM <= limit
             })
         };
-        let payload = match fits(&dlq_event) {
-            Some(p) => p,
-            None => {
-                // No cabe: se guarda sin `data`, que sigue en su stream — 04-errors.md §3.1.
-                let stream = parse_subject(subject)
-                    .map(|p| stream_name(&p.domain))
-                    .unwrap_or_default();
-                dlq_event.data = serde_json::value::to_raw_value(&json!({
-                    "omitido": "data",
-                    "stream": stream,
-                    "seq": sequence,
-                    "bytes": msg.payload.len(),
-                }))
-                .ok()?;
-                match serialize(&dlq_event) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.log(
-                            LogLevel::Error,
-                            &format!("el evento de DLQ de {subject} no se puede serializar: {e}"),
-                        );
-                        return None;
-                    }
+        let payload = if let Some(p) = fits(&dlq_event) {
+            p
+        } else {
+            // No cabe: se guarda sin `data`, que sigue en su stream — 04-errors.md §3.1.
+            let stream = parse_subject(subject)
+                .map(|p| stream_name(&p.domain))
+                .unwrap_or_default();
+            dlq_event.data = serde_json::value::to_raw_value(&json!({
+                "omitido": "data",
+                "stream": stream,
+                "seq": sequence,
+                "bytes": msg.payload.len(),
+            }))
+            .ok()?;
+            match serialize(&dlq_event) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.log(
+                        LogLevel::Error,
+                        &format!("el evento de DLQ de {subject} no se puede serializar: {e}"),
+                    );
+                    return None;
                 }
             }
         };
@@ -3668,7 +3667,7 @@ mod tests {
         }
     }
 
-    /// El default del sondeo es el de la spec, y `Duration::ZERO` lo desactiva
+    /// El default del sondeo es el de la spec, y `Duration::ZERO` equivale a él
     /// — 08-observability.md §2.3.
     #[test]
     fn el_sondeo_de_pendientes_viene_activado_por_defecto() {
