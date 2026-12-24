@@ -102,7 +102,7 @@ final class Connection
             }
             if ($deadline !== null && microtime(true) >= $deadline) {
                 throw new ConnectionException(
-                    'no se pudo conectar a ' . implode(', ', $this->options->servers) . " en {$limit} ms: " . ($last?->getMessage() ?? 'sin respuesta')
+                    'no se pudo conectar a ' . self::withoutSecrets(implode(', ', $this->options->servers)) . " en {$limit} ms: " . ($last?->getMessage() ?? 'sin respuesta')
                     . '. El broker no ha arrancado, o la dirección no es la suya.',
                     0,
                     $last,
@@ -323,13 +323,19 @@ final class Connection
         }
     }
 
+    /** La clave de una URL no va a ningún mensaje de error ni log. */
+    private static function withoutSecrets(string $servers): string
+    {
+        return (string) preg_replace('#(?<=//)[^/,\s]*@|(?<![^\s,])[^/,\s]*:[^/,\s]*@#', '', $servers);
+    }
+
     /** @return array{0:string,1:string,2:int} */
     private static function parseServer(string $server): array
     {
         $url = str_contains($server, '://') ? $server : "nats://{$server}";
         $p = parse_url($url);
         if ($p === false || !isset($p['host'])) {
-            throw new ConnectionException("la dirección del servidor NATS \"{$server}\" no se entiende (se espera nats://host:4222)");
+            throw new ConnectionException('la dirección del servidor NATS "' . self::withoutSecrets($server) . '" no se entiende (se espera nats://host:4222)');
         }
 
         return [strtolower($p['scheme'] ?? 'nats'), $p['host'], $p['port'] ?? 4222];

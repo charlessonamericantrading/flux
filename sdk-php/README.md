@@ -16,7 +16,7 @@ composer require flux/sdk        # requiere PHP >= 8.2
 
 > ### Estado de verificación
 >
-> ✅ **Suite ejecutada y en verde: 639 tests sin broker + 53 de integración** (PHP 8.3, PHPUnit 10.5).
+> ✅ **Suite ejecutada y en verde: 668 tests sin broker (1 omitido) + 169 de integración** (PHP 8.3, PHPUnit 10.5; las 3 de `BasisNatsTransport`, aparte, con un broker abierto).
 > Cubre naming, envelope, serialización byte a byte, clasificación, firma Ed25519, validación L3, métricas,
 > aislamiento de tenant, el runtime del consumidor y **los vectores de conformidad cruzada** (87 de estado, 100 de
 > petición/respuesta y 93 de «Ajustes», idénticos a los de Node).
@@ -49,6 +49,49 @@ composer require flux/sdk        # requiere PHP >= 8.2
 >
 > Se **saltan solas** sin broker, `node` u `openssl` —salvo con `FLUX_REQUIRE_BROKER=1`, donde **fallan**: "no hay
 > NATS aquí" no debe parecerse a "el SDK está roto", pero tampoco un CI verde a un CI que no ejecutó nada.
+
+---
+
+## Correcciones de entrega (1.1)
+
+Cada punto tiene su prueba contra un `nats-server` real en `tests/Integration/Correcciones*Test.php`.
+
+**Qué cumple**
+
+- La clave `<servicio>-<n>` tiene que ser del servicio del `source`: si no, `SIGNING_KEY_MISMATCH` (eventos, estado y rpc), y
+  `connect()` rechaza una clave ajena antes de abrir la conexión.
+- `confidential` y `restricted` se publican con `Nats-TTL` (7 días y 24 h), también en la DLQ. Si el stream no lo admite,
+  `NOT_PROVISIONED` y **no se publica**.
+- La DLQ no pierde nada: reintenta con `WIP`; en la última entrega, hasta conseguirlo o hasta que el servicio se pare.
+- Pide de uno en uno; un durable borrado o recreado se vuelve a abrir, con aviso.
+- `publish()` dice la verdad: sin conexión, `NOT_CONNECTED` tras 5 s; sin acuse, repite con el mismo `Nats-Msg-Id` hasta 60 s y
+  falla con `PUBLISH_UNKNOWN` (`Flux\PublishError`).
+- `close()` devuelve lo pedido y no empezado; la caída y la vuelta del broker se ven en `isConnected()`, en
+  `flux_connection_state` y en el log.
+- `watch(..., replica: n)` para que cada copia tenga su foto entera, y `onSynced` aunque la termine otra.
+- Al **leer**, un MINOR que el bundle no tiene se valida en modo lector; al escribir, el exacto.
+
+**Qué cambia para quien ya usaba el SDK**
+
+- Con `tenantId`, el durable de eventos pasa a `…__<tenant>`. Es un durable **nuevo**: vuelve a recibir lo retenido en el stream,
+  hay que declararlo en `consumes[].tenants` y aprovisionarlo, y el antiguo se borra a mano.
+- Los streams necesitan `allow_msg_ttl` (`flux provision`).
+- `publish()` rechaza un evento de más de 1 040 384 bytes, y puede tardar hasta 65 s en fallar: tenlo en cuenta en una
+  petición web.
+- Una operación con la conexión caída espera 5 s y lanza; antes podía bloquearse para siempre.
+- `close()` dentro de un handler o de una señal durante `run()` ya no cierra en el acto: cierra `run()` al terminar el handler.
+- Cambia el `Nats-Msg-Id` de la DLQ (lleva la secuencia).
+
+**Qué no cumple, y por qué**
+
+- **No hay `WIP` automático**: PHP es un hilo. Un handler de más de 30 s (`ack_wait`) se reentrega si no llama a
+  `$ctx->workInProgress()`.
+- El tope de 25 s al cerrar no puede cortar un handler en curso.
+- Mientras insiste en la DLQ en la última entrega, `run()` no atiende nada más.
+- Un broker que desaparece **sin cerrar el TCP** (partición de red) no se nota hasta la siguiente operación que espera
+  respuesta: el cliente no manda `PING` propios.
+- `request()` y `put()` sin conexión lanzan `Flux\Nats\ConnectionException`, sin código propio.
+- Con `BasisNatsTransport` no hay `NOT_CONNECTED` ni reapertura comprobada: es para un broker abierto.
 
 ---
 
