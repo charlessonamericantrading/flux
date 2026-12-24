@@ -7,7 +7,7 @@
 > se ejecuta —el ecosistema de [`examples/ecosistema/`](../examples/ecosistema/) con su prueba de extremo a extremo, y las pruebas del «antes» en
 > HTTP— y `node scripts/check-migracion.mjs` lo comprueba en CI. Si cambias el código, la guía se regenera (`--rellenar`); si no coinciden, el CI falla.
 >
-> **Qué NO hay aquí: cifras de rendimiento.** Están en [`bench/RESULTS.md`](../bench/RESULTS.md), que genera una medición reproducible; esta guía no las repite.
+> **Qué NO hay aquí: cifras de rendimiento.** Están en `bench/RESULTS.md`, que genera una medición reproducible; esta guía no las repite.
 
 ## 1. Qué vas a hacer, en pasos reales
 
@@ -697,4 +697,4 @@ Cada punto está **ejecutado** en el test del ejemplo, no solo escrito. Es una p
 - **El borrado físico** en disco de lo que `state.delete` sustituye por una lápida, y las claves y los tenants (visibles en `STREAM.INFO`), no los cubre el protocolo: la clave es un identificador opaco, nunca un correo.
 - **Al menos una vez** significa que los duplicados llegan **siempre**: la idempotencia no es opcional ni «para más adelante».
 - **Orden**: flux no lo garantiza. Si tu lógica dependía del orden de los webhooks, se rediseña con `aggregateVersion`.
-- **Rendimiento**: lo medido, con sus condiciones y sin maquillar, en [`bench/RESULTS.md`](../bench/RESULTS.md).
+- **Rendimiento**: lo medido, con sus condiciones y sin maquillar, en `bench/RESULTS.md`.

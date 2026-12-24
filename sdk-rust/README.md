@@ -1285,21 +1285,21 @@ reintentaría 51 minutos lo que nunca se va a arreglar.
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features        # 358 tests
+cargo test --all-features        # todo; lo que necesita broker se salta sin él
 ```
 
-| Suite | Tests (`--all-features`) | Sin features | Requiere broker |
-|---|--:|--:|---|
-| Unitarios (en cada módulo) | 270 | 218 | no |
-| `tests/cross_sdk.rs` | 3 | 3 | no |
-| `tests/integration.rs` | 17 | 13 | **sí** (NATS en `FLUX_NATS_URL`) |
-| `tests/security.rs` | 30 | 30 | **sí** (binario `nats-server`, `NATS_SERVER`) |
-| `tests/state.rs` | 26 | 24 | **sí** (binario `nats-server`, `NATS_SERVER`) |
-| Doctests | 12 | 10 | no |
-| **Total** | **358** | **298** | |
+| Suite | Qué cubre | Requiere broker |
+|---|---|---|
+| Unitarios (en cada módulo) | Nombres, sobre, clasificación, métricas, firma | no |
+| `tests/cross_sdk.rs` | Los vectores compartidos con los demás SDKs | no |
+| `tests/integration.rs` | Publicar, consumir, DLQ, validación | **sí** (NATS en `FLUX_NATS_URL`) |
+| `tests/correcciones.rs` | Entrega sin pérdidas: tenants, WIP, caducidad, caídas, parada | **sí** (binario `nats-server`, `NATS_SERVER`) |
+| `tests/security.rs` | Credenciales, TLS, permisos | **sí** (ídem) |
+| `tests/state.rs` | Estado replicado | **sí** (ídem) |
+| `tests/rpc.rs` | Petición/respuesta | **sí** (ídem) |
+| Doctests | Los ejemplos de la documentación | no |
 
-La diferencia entre las dos columnas son los tests de `signing` y `validation`, que solo
-existen con su feature activa. **Conviene ejecutar las dos formas en CI**: sin ellas se
+Los tests de `signing` y `validation` solo existen con su feature activa. **Conviene ejecutar las dos formas en CI**: sin ellas se
 comprueba que el crate compila y pasa cuando nadie usa la firma ni la validación —que es el
 caso por defecto y el único que le cuesta algo a quien no las usa—, y con ellas que las dos
 funcionan. CI ejecuta las dos —`clippy` y `cargo test`, con y sin `--all-features`—.
