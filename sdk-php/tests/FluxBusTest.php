@@ -620,6 +620,46 @@ final class FluxBusTest extends TestCase
         );
     }
 
+    /** 04-errors.md §3.1: el plazo de la DLQ es solo para una entrega que se va a repetir. La última insiste hasta conseguirlo. */
+    public function testLaUltimaEntregaNoTienePlazoParaGuardarseEnLaDlq(): void
+    {
+        foreach ([Protocol::MAX_DELIVER => true, 1 => false] as $intento => $esperado) {
+            $desde = microtime(true);
+            $guardado = \Flux\DlqStore::store(
+                static function () use ($desde): void {
+                    if (microtime(true) - $desde < 0.6) {
+                        throw new \RuntimeException('la DLQ no contesta');
+                    }
+                },
+                static function (): void {},
+                static fn (): bool => false,
+                $intento,
+                'un evento',
+                null,
+                notLastBudgetMs: 200,
+            );
+            self::assertSame($esperado, $guardado, "entrega {$intento}");
+        }
+    }
+
+    /** Llegó cuando el servicio ya se paraba: se devuelve para que lo tome otra copia, sin esperar a su `ack_wait`. */
+    public function testLoPedidoYSinEmpezarSeDevuelveAlParar(): void
+    {
+        $bus = $this->bus();
+        $llamadas = 0;
+        $bus->subscribe(self::SUBJECT, function () use (&$llamadas): void {
+            $llamadas++;
+        });
+        $this->deliver(ProtocolFixture::event());
+        $preguntas = 0;
+        $bus->run(shouldStop: static function () use (&$preguntas): bool {
+            return ++$preguntas > 1; // la parada llega mientras se espera el mensaje
+        });
+
+        self::assertSame(0, $llamadas);
+        self::assertSame(['-NAK'], $this->transport->ackTokens());
+    }
+
     public function testUnaMetricaQueLanzaNoMandaALaDlqUnEventoProcesado(): void
     {
         $sink = $this->createStub(\Flux\Metrics\MetricsSink::class);

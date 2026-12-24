@@ -485,7 +485,7 @@ final class SocketTransport implements StateTransport
             while ($this->conn->pendingCount($sid) > 0) {
                 $m = $this->conn->nextMessage($sid, 0);
                 if ($m !== null && $m->status === null && $m->reply !== null) {
-                    $this->conn->publish($m->reply, \Flux\Ack::NAK);
+                    $this->conn->publish($m->reply, Ack::NAK);
                 }
             }
         } catch (ConnectionException) {

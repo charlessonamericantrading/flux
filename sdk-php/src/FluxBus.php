@@ -621,9 +621,19 @@ final class FluxBus
         /** @var list<array{field: string, requested: mixed, effective: mixed}> $differences */
         $differences = [];
 
-        // `filter_subject`: un durable que ya es de otro subject entregaría los eventos del
-        // otro a este handler, y los suyos no llegarían nunca (A-262).
-        foreach (['filter_subject', 'ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
+        // Un durable que ya es de otro subject entregaría los eventos del otro a este handler, y los suyos no llegarían nunca
+        // (A-262). Con varios filtros, o sin ninguno, entregaría también los que nadie pidió: aquí un campo ausente SÍ dice algo,
+        // porque el broker no escribe `filter_subject` cuando no lo hay. Solo se calla un transporte que no informa del consumidor.
+        $filters = array_values(array_filter((array) ($effective['filter_subjects'] ?? $effective['filter_subject'] ?? [])));
+        if ($filters !== [$requested['filter_subject']] && ($filters !== [] || isset($effective['durable_name']))) {
+            $differences[] = [
+                'field' => 'filter_subject',
+                'requested' => $requested['filter_subject'],
+                'effective' => $filters === [] ? '(ninguno)' : implode(', ', $filters),
+            ];
+        }
+
+        foreach (['ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
             // Un campo ausente en la respuesta se ignora: significa "el servidor no lo
             // reporta", no "lo cambió". Tratar la ausencia como desajuste haría fallar el
             // arranque de todo servicio contra una versión de NATS ligeramente distinta.

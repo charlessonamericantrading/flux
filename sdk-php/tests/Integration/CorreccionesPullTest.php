@@ -100,4 +100,57 @@ final class CorreccionesPullTest extends CorreccionesTestCase
         self::assertGreaterThanOrEqual(3, count($expires), 'se vuelve a pedir: ' . json_encode($expires));
         self::assertLessThanOrEqual(5.0, max($expires), json_encode($expires));
     }
+
+    /** A-274: lo que ya viajaba hacia una copia cuando su pull venció lo toma otra YA, no a los 30 s de `ack_wait`. */
+    public function testLoQueLlegaTardeSeDevuelve(): void
+    {
+        $productor = $this->bus('pedidos-api');
+        $s = stream_socket_server('tcp://127.0.0.1:0');
+        $puerto = (int) parse_url('tcp://' . stream_socket_get_name($s, false), PHP_URL_PORT);
+        fclose($s);
+        $proxy = ChildProcess::start('tcp-proxy.php', [
+            'listen' => $puerto, 'target' => (int) parse_url(self::$broker->servers()[0], PHP_URL_PORT), 'delayMs' => 700,
+        ]);
+        $proxy->waitLine('ready');
+        try {
+            $lenta = $this->bus('facturacion-api', ['servers' => ["nats://127.0.0.1:{$puerto}"]]);
+            $vistos = 0;
+            $lenta->subscribe(self::SUBJECT, function () use (&$vistos): void {
+                $vistos++;
+            });
+            $productor->publish(self::SUBJECT, ['i' => 1]);
+            // El pull se da por terminado a los 550 ms; el mensaje llega a los 700.
+            $lenta->run(maxSeconds: 0.2, idleTimeoutMs: 300);
+
+            self::assertSame(0, $vistos);
+            self::assertCount(1, $this->ops->fetch('EVT_PEDIDOS', self::DURABLE, 1, 2_000), 'se quedó retenido');
+        } finally {
+            $proxy->kill();
+        }
+    }
+
+    /** Un durable que entrega MÁS de lo pedido —varios filtros, o ninguno— no se consume: su handler vería eventos ajenos. */
+    #[\PHPUnit\Framework\Attributes\DataProvider('filtrosDeMas')]
+    public function testUnDurableQueEntregaDeMasSeRechaza(array $filtro): void
+    {
+        $this->crearStream('EVT_PEDIDOS', ['pedidos.>']);
+        $r = $this->ops->api('$JS.API.CONSUMER.DURABLE.CREATE.EVT_PEDIDOS.' . self::DURABLE, ['stream_name' => 'EVT_PEDIDOS', 'config' => $filtro + [
+            'durable_name' => self::DURABLE, 'ack_policy' => 'explicit', 'ack_wait' => 30_000_000_000, 'max_deliver' => 6, 'max_ack_pending' => 256,
+            'backoff' => array_map(\Flux\Protocol::nanos(...), \Flux\Protocol::BACKOFF_MS),
+        ]]);
+        self::assertArrayNotHasKey('error', $r, (string) json_encode($r));
+        try {
+            $this->bus('facturacion-api')->subscribe(self::SUBJECT, static function (): void {});
+            self::fail('aceptó un durable que entrega eventos ajenos');
+        } catch (\Flux\ConsumerConfigMismatchException $e) {
+            self::assertSame(['filter_subject'], array_column($e->differences, 'field'));
+        }
+    }
+
+    /** @return iterable<string, array{array<string,mixed>}> */
+    public static function filtrosDeMas(): iterable
+    {
+        yield 'dos filtros' => [['filter_subjects' => [self::SUBJECT, 'pedidos.pedido.v1.cancelado']]];
+        yield 'sin filtro' => [[]];
+    }
 }

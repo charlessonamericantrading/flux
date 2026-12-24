@@ -82,7 +82,7 @@ final class Harness
         ));
 
         if ($signer === null) {
-            throw new RuntimeException('`signing.privateKeyPem` ausente');
+            throw new \RuntimeException('`signing.privateKeyPem` ausente');
         }
 
         return $signer;
@@ -93,7 +93,7 @@ final class Harness
     {
         $bytes = base64_decode($base64, true);
         if ($bytes === false) {
-            throw new RuntimeException('`bytes` no es base64 estándar');
+            throw new \RuntimeException('`bytes` no es base64 estándar');
         }
 
         return $bytes;

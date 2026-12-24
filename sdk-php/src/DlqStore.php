@@ -61,6 +61,7 @@ final class DlqStore
         int $attempt,
         string $que,
         ?LoggerInterface $logger,
+        int $notLastBudgetMs = self::NOT_LAST_BUDGET_MS,
     ): bool {
         $last = $attempt >= Protocol::MAX_DELIVER;
         $start = microtime(true);
@@ -73,7 +74,7 @@ final class DlqStore
 
                 return true;
             } catch (\Throwable $e) {
-                $giveUp = $stopping() || (!$last && (microtime(true) - $start) * 1000 >= self::NOT_LAST_BUDGET_MS);
+                $giveUp = $stopping() || (!$last && (microtime(true) - $start) * 1000 >= $notLastBudgetMs);
                 if ($try === 1 || $try % 10 === 0 || $giveUp) {
                     $logger?->error(
                         "[flux] no se pudo publicar en la DLQ {$que} (intento {$try}): {$e->getMessage()}. " . match (true) {
