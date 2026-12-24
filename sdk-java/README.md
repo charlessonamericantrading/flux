@@ -653,21 +653,14 @@ diferencia importa.
 **Sugerencia:** que la spec diga si la identidad de un evento es su representación
 serializada o su estructura. Para replay y firma, casi seguro la primera.
 
-### C. La fidelidad byte a byte del *payload* no está especificada, y el replay depende de ella
+### C. ✅ RESUELTO — `data` se conserva byte a byte
 
-La spec fija el formato de `time` "byte a byte" (§2.2) y el replay desde la DLQ se define
-como "borrar `dlq*` y republicar", lo que exige que `data` sobreviva a un
-parse→serialize **sin cambiar**. Pero eso solo se dice del envelope, no del payload.
-
-En Java el default de Jackson **no** lo cumple: un `4995.00` se reparsea como `double` y
-se re-emite como `4995.0`. Ha hecho falta configurar el mapper con
-`USE_BIG_DECIMAL_FOR_FLOATS` y `STRIP_TRAILING_BIGDECIMAL_ZEROES = false`. Go lo cumple
-por accidente (guarda `json.RawMessage`, bytes sin tocar) y Python también.
-
-**Sugerencia:** decir explícitamente que `data` debe preservarse verbatim en el
-parse→serialize, o bien que el replay solo garantiza equivalencia semántica. Hoy se
-deduce del uso, no se afirma — y un SDK que use el serializador por defecto de su
-lenguaje lo incumple sin enterarse.
+La spec ya lo dice ([§2.5](../specification/01-envelope.md), [07-signing.md §5.1](../specification/07-signing.md)):
+la firma se comprueba, y la copia de la DLQ se guarda, con los bytes de `data` **que llegaron**. Configurar Jackson
+con `USE_BIG_DECIMAL_FOR_FLOATS` no bastaba: `1E5` salía `1E+5`, y los espacios y escapes se perdían, así que un
+evento firmado legítimo de otro lenguaje se rechazaba (A-296). El `data` de un evento recibido recuerda el texto del
+mensaje (`ReceivedData`) y de él se copia. Si publicas ese `data` en otro evento, se escribe lo que tenga en ese
+momento, en forma canónica.
 
 ### D. ✅ La COERCIÓN de tipos ya está en la spec — y Java es el lenguaje que la necesitaba
 
