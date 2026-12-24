@@ -394,6 +394,8 @@ await bus.respond("clientes.cliente.v1.calcular-descuento", async (peticion, ctx
   el orden de claves, el UTF-8 literal y el formato de `time` están fijados.
 - `signkeyid` **va dentro de lo firmado**. Fuera, un atacante lo cambiaría para que la
   verificación buscara otra clave.
+- `signkeyid` es `<servicio>-<n>` y ese servicio **es el del `source`**. Si no, `SIGNING_KEY_MISMATCH`
+  al verificar, y el SDK no conecta: un servicio no puede firmar en nombre de otro.
 - Una clave **retirada sigue verificando** mientras se conserve su pública. Retirarla
   impide *emitir*, no *verificar* lo ya emitido.
 - Generar claves: `flux keygen <servicio> <n>`.

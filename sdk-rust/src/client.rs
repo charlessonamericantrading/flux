@@ -961,6 +961,8 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
         crate::signing::Signer::new(&opts.signing)?,
         crate::signing::Verifier::new(&opts.signing, opts.logger.clone())?,
     );
+    #[cfg(feature = "signing")]
+    crate::signing::require_own_key(signer.as_ref(), &opts.service)?;
 
     // Los esquemas se compilan UNA vez aquí, no por evento: compilar un JSON Schema es
     // caro y hacerlo en la ruta caliente tiraría el throughput. Y como el signer, es un
@@ -3104,7 +3106,7 @@ fn tenant_isolation_reason(connection_tenant: Option<&str>) -> &'static str {
 fn is_signature_code(code: &str) -> bool {
     matches!(
         code,
-        "MISSING_SIGNATURE" | "INVALID_SIGNATURE" | "UNKNOWN_SIGNING_KEY"
+        "MISSING_SIGNATURE" | "INVALID_SIGNATURE" | "UNKNOWN_SIGNING_KEY" | "SIGNING_KEY_MISMATCH"
     )
 }
 
@@ -3682,6 +3684,7 @@ mod tests {
             "MISSING_SIGNATURE",
             "INVALID_SIGNATURE",
             "UNKNOWN_SIGNING_KEY",
+            "SIGNING_KEY_MISMATCH",
         ] {
             assert!(is_signature_code(code), "{code}");
         }

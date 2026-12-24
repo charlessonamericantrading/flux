@@ -2230,14 +2230,14 @@ describe("métricas flux_rpc_* — nombres y etiquetas son contrato", () => {
       vistos.add(outcome);
     };
     const kp = generateKeyPair();
-    const firmado: Partial<ConnectOptions> = { signing: { publicKeys: { "x-1": kp.publicKeyPem }, verify: "require" } };
+    const firmado: Partial<ConnectOptions> = { signing: { publicKeys: { "y-1": kp.publicKeyPem }, verify: "require" } };
     await registra("ok", () => ({ descuentoCents: 1, moneda: "EUR" }), peticion());
     await registra("retryable", () => { throw new RetryableError("luego", { code: "X" }); }, peticion());
     await registra("permanent", () => { throw new PermanentError("no", { code: "X" }); }, peticion());
     await registra("poison", () => ({}), "basura");
     await registra("invalid_schema", () => ({}), peticion({ data: { clienteId: "x" } }), { validation: { mode: "strict", bundle }, schemaBaseUrl: undefined });
     await registra("invalid_signature", () => ({}), peticion(), firmado);
-    await registra("stale_request", () => ({}), encodeRpcMessage(createSigner({ privateKeyPem: kp.privateKeyPem, keyId: "x-1" })!.sign(
+    await registra("stale_request", () => ({}), encodeRpcMessage(createSigner({ privateKeyPem: kp.privateKeyPem, keyId: "y-1" })!.sign(
       buildRpcRequest({ operation: OP, tenantId: "acme", id: ID_PETICION, source: "/x/y", time: "2020-01-01T00:00:00.000Z", correlationid: ID_PETICION, producerversion: "1", classification: "internal", data: PETICION, dataschema: rpcDataschema(OP, "request") }))), firmado);
     const declarados = protocolo.rpc.metrics.flux_rpc_server_requests_total.outcomes as string[];
     assert.deepEqual([...vistos].sort(), [...declarados].sort(), "los outcomes del servidor son los de protocol.json, ni más ni menos");

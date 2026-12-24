@@ -1,14 +1,17 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   createSigner,
   createVerifier,
   generateKeyPair,
+  signingKeyService,
   SigningKeyError,
 } from "../src/signing.js";
 import { buildEvent, toDlqEvent, serialize, parseEvent, type FluxEvent } from "../src/envelope.js";
 import { PoisonError } from "../src/errors.js";
+import { connect } from "../src/client.js";
 
 const { privateKeyPem, publicKeyPem } = generateKeyPair();
 const KEY_ID = "pedidos-api-1";
@@ -99,6 +102,56 @@ describe("detección de manipulación", () => {
       () => verifier.check(impostor.sign(evento())),
       (e: Error) => (e as PoisonError).opts.code === "INVALID_SIGNATURE",
     );
+  });
+});
+
+describe("la clave es del servicio que figura en `source` — 07-signing.md §5.2", () => {
+  const { accepted, rejected } = (() => {
+    // El test corre desde test/ o desde dist-test/test/.
+    for (const p of ["../../protocol.json", "../../../protocol.json"]) {
+      try {
+        return JSON.parse(readFileSync(new URL(p, import.meta.url), "utf8")).signing.sourceBinding.examples;
+      } catch { /* la siguiente */ }
+    }
+    throw new Error("no se encontró protocol.json");
+  })() as { accepted: [string, string][]; rejected: [string, string][] };
+
+  const firmado = (keyId: string, source: string) =>
+    createSigner({ privateKeyPem, keyId })!.sign(buildEvent({ ...base, source, data: { pedidoId: "ped-123" } }));
+  const con = (keyId: string, verify: "warn" | "require", onFailure?: (i: { code: string }) => void) =>
+    createVerifier({ publicKeys: { [keyId]: publicKeyPem }, verify, onFailure })!;
+
+  test("los ejemplos de protocol.json: la firma es BUENA en todos, y solo pasa la del dueño", () => {
+    for (const [keyId, source] of accepted) {
+      assert.doesNotThrow(() => con(keyId, "require").check(firmado(keyId, source)), `${keyId} ${source}`);
+    }
+    for (const [keyId, source] of rejected) {
+      assert.throws(
+        () => con(keyId, "require").check(firmado(keyId, source)),
+        (e: Error) => (e as PoisonError).opts.code === "SIGNING_KEY_MISMATCH",
+        `${keyId} ${source}`,
+      );
+    }
+  });
+
+  test("en `warn` no lanza y lo avisa con su código", () => {
+    const vistos: string[] = [];
+    con(KEY_ID, "warn", (i) => vistos.push(i.code)).check(firmado(KEY_ID, "/produccion/pagos-api"));
+    assert.deepEqual(vistos, ["SIGNING_KEY_MISMATCH"]);
+  });
+
+  test("con la firma rota el código es INVALID_SIGNATURE: antes de verificar, `source` no prueba nada", () => {
+    const roto = { ...firmado(KEY_ID, "/produccion/pagos-api"), tenantid: "otro" } as FluxEvent;
+    assert.throws(() => con(KEY_ID, "require").check(roto), (e: Error) => (e as PoisonError).opts.code === "INVALID_SIGNATURE");
+  });
+
+  test("connect() se niega a firmar con la clave de otro servicio, sin llegar a abrir la conexión", async () => {
+    const intento = connect({
+      servers: "nats://127.0.0.1:1", service: "pagos-api", environment: "produccion", version: "1.0.0",
+      signing: { privateKeyPem, keyId: KEY_ID },
+    });
+    await assert.rejects(intento, (e: Error) => e instanceof SigningKeyError && /pagos-api-<n>/.test(e.message));
+    assert.equal(signingKeyService(KEY_ID), "pedidos-api");
   });
 });
 

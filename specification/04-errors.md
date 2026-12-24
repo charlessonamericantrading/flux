@@ -516,7 +516,7 @@ decir que la operación puede haberse ejecutado. `RPC_INVALID_REPLY` **DEBERÍA*
 | `data` no cumple el esquema de la petición o de la respuesta | `INVALID_SCHEMA` |
 | `classification` fuera del enum | `INVALID_DATACLASSIFICATION` ([01-envelope.md §3.1](01-envelope.md)) |
 | La ACL deniega la petición (o la suscripción de quien responde) | `PERMISSION_DENIED` — [§5](#5-errores-de-la-capacidad-security), con la regla de [06-security.md §3.7](06-security.md): el SDK escucha el `-ERR` y lo compite con la respuesta |
-| Firma ausente, inválida o con clave desconocida | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` ([07-signing.md §7](07-signing.md)) |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` ([07-signing.md §7](07-signing.md)) |
 | Sobre ilegible o sin una extensión obligatoria | Los de [01-envelope.md §3.1](01-envelope.md) |
 
 `NOT_PROVISIONED` **no aplica**: no hay streams ni consumidores que aprovisionar. Y una operación sin handler **no

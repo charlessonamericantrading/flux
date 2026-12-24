@@ -242,10 +242,12 @@ flux::ConnectOptions::new(/* … */).with_signing(
 |---|---|---|
 | `Off` (**default**) | Se acepta | Se acepta (no se mira) |
 | `Warn` | Se registra por el `LogFn` y se acepta | Se registra y se acepta |
-| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` |
+| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` / `SIGNING_KEY_MISMATCH` |
 
-Cuatro cosas que un port suele dar por hechas y no lo están:
+Cinco cosas que un port suele dar por hechas y no lo están:
 
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - **`Warn` no es un adorno.** Adoptar la firma en un ecosistema en marcha exige un periodo
   en el que unos productores firman y otros no; pasar directo a `Require` convierte en
   POISON todo evento de un servicio aún no migrado.

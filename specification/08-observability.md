@@ -207,7 +207,7 @@ exactamente siete, y una capacidad opcional no puede cambiar esa cuenta (la de e
 | `retryable` / `permanent` | El handler falló con un error de esa clase (un error **desconocido** es `permanent`) |
 | `poison` | La petición **no se pudo interpretar**, o no traía subject de respuesta. **Es lo que debe despertar a alguien**: alguien publica a mano, o hay un SDK roto |
 | `invalid_schema` | La petición no cumple su esquema, o la respuesta del handler no cumple el suyo |
-| `invalid_signature` | Firma ausente o inválida en modo `require` |
+| `invalid_signature` | Firma ausente, inválida o de otro servicio en modo `require` |
 | `stale_request` | `STALE_REQUEST`: `time` a más de 300 s |
 
 **`invalid_schema` se emite también cuando la llamada lanza**, por la misma razón que en [§2.1](#21-valores-de-las-etiquetas).

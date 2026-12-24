@@ -59,6 +59,8 @@ import { NO_METRICS, type MetricsSink } from "./metrics.js";
 import { truncateUtf8Bytes } from "./text.js";
 import {
   createSigner,
+  signingKeyService,
+  SigningKeyError,
   createVerifier,
   type Signer,
   type Verifier,
@@ -922,6 +924,7 @@ export class FluxBus {
 
     // El `WIP` que extiende ack_wait lo envía el bucle, por este mensaje y por los que esperan detrás (pull.ts).
     const inicio = Date.now();
+    let avisoFirma = false;
 
     try {
       // L3 en consumo: el evento es sintácticamente válido pero incumple su
@@ -931,11 +934,9 @@ export class FluxBus {
       // payload puede validar perfectamente y aun así no ser del productor que dice.
       this.#pendingSignatureFailure = null;
       this.#verifier?.check(event);
-      if (this.#pendingSignatureFailure) {
-        // Modo `warn`: check() no lanzó, pero el evento habría muerto en `require`.
-        this.#metrics.eventConsumed(subject, label, "invalid_signature");
-        this.#pendingSignatureFailure = null;
-      }
+      // Modo `warn`: check() no lanzó, pero el evento habría muerto en `require`.
+      avisoFirma = this.#pendingSignatureFailure !== null;
+      this.#pendingSignatureFailure = null;
       if (this.#opts.validation?.onConsume) this.#validate?.(event, subject, "read");
       await runWithContext(contextFromEvent(event), async () =>
         handler(event, {
@@ -946,7 +947,8 @@ export class FluxBus {
         }),
       );
       m.ack();
-      this.#metrics.eventConsumed(subject, label, "ok");
+      // Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
+      this.#metrics.eventConsumed(subject, label, avisoFirma ? "invalid_signature" : "ok");
       this.#metrics.handlerDuration(subject, label, (Date.now() - inicio) / 1000);
     } catch (e) {
       const c = this.#classify(e);
@@ -985,7 +987,7 @@ export class FluxBus {
       // legítimo), pero la métrica debe decir `invalid_signature`. "Un productor
       // publica basura" y "alguien publica eventos que no son suyos" son dos
       // preguntas distintas — 07-signing.md §7.2.
-      const outcome = this.#pendingSignatureFailure
+      const outcome = avisoFirma || this.#pendingSignatureFailure
         ? "invalid_signature"
         // Un fallo de esquema tiene outcome propio: "el productor rompio el
         // contrato" es otra pregunta que "la regla de negocio rechazo el evento",
@@ -1210,12 +1212,22 @@ export function natsOptionsFor(options: ConnectOptions): ConnectionOptions {
   };
 }
 
+/** La clave de firma DEBE ser de este servicio — 07-signing.md §5.2. */
+function assertOwnSigningKey({ service, signing }: ConnectOptions): void {
+  if (!signing?.privateKeyPem || !signing.keyId || signingKeyService(signing.keyId) === service) return;
+  throw new SigningKeyError(
+    `signing.keyId = ${JSON.stringify(signing.keyId)} no es una clave de este servicio: DEBE ser "${service}-<n>". ` +
+      `Quien verifica rechaza un evento firmado con la clave de otro (07-signing.md §5.2)`,
+  );
+}
+
 /**
  * Conecta al bus. Reconecta indefinidamente con backoff y jitter: sin jitter, mil
  * servicios reconectan en el mismo milisegundo y tiran el cluster que acaba de
  * levantarse — 03-delivery.md §6.
  */
 export async function connect(options: ConnectOptions): Promise<FluxBus> {
+  assertOwnSigningKey(options);
   const nc = await connectWhenAvailable(natsOptionsFor(options));
   try {
     const jsm = await jetstreamManager(nc);

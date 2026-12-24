@@ -124,8 +124,9 @@ ligado a la clave del productor**. Eso convierte tres amenazas de "posibles" en
 - Un evento reinyectado con el tenant cambiado se detecta.
 
 Lo que **no** cambia: un productor legítimo comprometido firma lo que quiera con su
-propia clave. La firma responde "¿quién lo escribió?", no "¿tenía derecho a
-escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
+propia clave, para cualquier tenant; lo que no puede es firmar como otro servicio
+([07-signing.md §5.2](07-signing.md)). La firma responde "¿quién lo escribió?", no
+"¿tenía derecho a escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
 Modelo B.
 
 ## 5. Reglas transversales

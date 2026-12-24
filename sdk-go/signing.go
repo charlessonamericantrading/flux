@@ -19,6 +19,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"strings"
 )
 
 // VerificationMode es la política ante un evento sin firma o con firma inválida
@@ -80,6 +82,27 @@ func (e *SigningKeyError) Error() string {
 }
 
 func (e *SigningKeyError) Unwrap() error { return e.Cause }
+
+// signKeyIDPattern es `<servicio>-<n>` — 07-signing.md §4.
+var signKeyIDPattern = regexp.MustCompile(`^([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9]+$`)
+
+// SigningKeyService devuelve el servicio dueño de un `signkeyid` (`pedidos-api-3` →
+// `pedidos-api`), o "" si no tiene la forma `<servicio>-<n>`.
+func SigningKeyService(keyID string) string {
+	m := signKeyIDPattern.FindStringSubmatch(keyID)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// keyOwnsSource dice si `source` (`/<entorno>/<servicio>`) es del servicio dueño de la
+// clave — 07-signing.md §5.2.
+func keyOwnsSource(keyID, source string) bool {
+	service := SigningKeyService(keyID)
+	parts := strings.Split(source, "/")
+	return service != "" && len(parts) == 3 && parts[0] == "" && parts[1] != "" && parts[2] == service
+}
 
 // ─── Payload firmado ─────────────────────────────────────────────────────────
 
@@ -171,6 +194,14 @@ func (v *Verifier) Mode() VerificationMode { return v.mode }
 
 // Check devuelve un *PoisonError en modo require; en modo warn registra y devuelve nil.
 func (v *Verifier) Check(e Event) error {
+	_, err := v.CheckCode(e)
+	return err
+}
+
+// CheckCode es Check, y además dice en modo warn QUÉ habría rechazado require. Quien llama
+// DEBE contarlo como `outcome="invalid_signature"`: sin esa métrica, warn no sirve para lo
+// único que existe, pilotar la migración — 07-signing.md §7.1.
+func (v *Verifier) CheckCode(e Event) (string, error) {
 	if e.Signature == "" {
 		return v.fail("MISSING_SIGNATURE", fmt.Sprintf("evento %s sin firma", e.ID))
 	}
@@ -199,17 +230,24 @@ func (v *Verifier) Check(e Event) error {
 	if !ed25519.Verify(key, payload, sig) {
 		return v.fail("INVALID_SIGNATURE", fmt.Sprintf("la firma del evento %s no verifica", e.ID))
 	}
-	return nil
+	// La firma es buena, pero ¿de quién? Sin esto, cualquier servicio con una clave válida
+	// puede firmar eventos en nombre de otro — 07-signing.md §5.2.
+	if !keyOwnsSource(e.SignKeyID, e.Source) {
+		return v.fail("SIGNING_KEY_MISMATCH", fmt.Sprintf(
+			"evento %s con source=%q, firmado con %q, que es la clave de otro servicio: "+
+				"alguien publica en su nombre", e.ID, e.Source, e.SignKeyID))
+	}
+	return "", nil
 }
 
-func (v *Verifier) fail(code, message string) error {
+func (v *Verifier) fail(code, message string) (string, error) {
 	if v.mode == VerifyRequire {
-		return NewPoisonError(message, WithCode(code))
+		return "", NewPoisonError(message, WithCode(code))
 	}
 	if v.logger != nil {
 		v.logger.Warn("[flux] " + message)
 	}
-	return nil
+	return code, nil
 }
 
 // NewVerifier construye el verificador. Devuelve (nil, nil) en modo off: no se paga lo

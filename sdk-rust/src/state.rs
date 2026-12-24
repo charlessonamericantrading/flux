@@ -3062,7 +3062,10 @@ impl Bus {
 
         let outcome = if matches!(
             code.as_str(),
-            "MISSING_SIGNATURE" | "INVALID_SIGNATURE" | "UNKNOWN_SIGNING_KEY"
+            "MISSING_SIGNATURE"
+                | "INVALID_SIGNATURE"
+                | "UNKNOWN_SIGNING_KEY"
+                | "SIGNING_KEY_MISMATCH"
         ) {
             ConsumeOutcome::InvalidSignature
         } else {

@@ -36,6 +36,8 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Firma y verificacion Ed25519 de eventos.
@@ -96,6 +98,28 @@ public final class Signing {
 
     /** El {@code signkeyid} no esta entre las claves publicas conocidas. */
     public static final String CODE_UNKNOWN_SIGNING_KEY = "UNKNOWN_SIGNING_KEY";
+
+    /** La firma es buena, pero la clave es de otro servicio que el {@code source} — 07-signing.md §5.2. */
+    public static final String CODE_SIGNING_KEY_MISMATCH = "SIGNING_KEY_MISMATCH";
+
+    private static final Pattern KEY_ID = Pattern.compile("([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9]+");
+
+    /**
+     * El servicio dueno de un {@code signkeyid} ({@code pedidos-api-3} → {@code pedidos-api}), o
+     * {@code null} si no tiene la forma {@code <servicio>-<n>} — 07-signing.md §4.
+     */
+    public static String keyService(String signKeyId) {
+        Matcher m = signKeyId == null ? null : KEY_ID.matcher(signKeyId);
+        return m != null && m.matches() ? m.group(1) : null;
+    }
+
+    /** Si {@code source} ({@code /<entorno>/<servicio>}) es del dueno de la clave — 07-signing.md §5.2. */
+    private static boolean keyOwnsSource(String signKeyId, String source) {
+        String servicio = keyService(signKeyId);
+        String[] partes = source == null ? new String[0] : source.split("/", -1);
+        return servicio != null && partes.length == 3
+                && partes[0].isEmpty() && !partes[1].isEmpty() && partes[2].equals(servicio);
+    }
 
     /**
      * Clave mal formada, de otro algoritmo, o configuracion de firma incoherente.
@@ -218,6 +242,30 @@ public final class Signing {
          * @throws FluxErrors.PoisonException en modo {@link VerificationMode#REQUIRE}.
          */
         void check(FluxEvent event);
+
+        /**
+         * {@link #check}, y ademas dice en modo {@link VerificationMode#WARN} QUE habria rechazado
+         * {@code require}. Quien llama DEBE contarlo como {@code outcome="invalid_signature"}: sin esa
+         * metrica, {@code warn} no sirve para pilotar la migracion — 07-signing.md §7.1.
+         *
+         * @return el codigo del aviso, o {@code null} si la firma es buena.
+         * @throws FluxErrors.PoisonException en modo {@link VerificationMode#REQUIRE}.
+         */
+        default String checkCode(FluxEvent event) {
+            check(event);
+            return null;
+        }
+    }
+
+    /** La clave con la que se firma DEBE ser de este servicio — 07-signing.md §5.2. */
+    static void requireOwnKey(SigningOptions options, String service) {
+        if (options == null || options.privateKeyPem == null || options.keyId == null
+                || service.equals(keyService(options.keyId))) {
+            return;
+        }
+        throw new SigningKeyException("signing.keyId = \"" + options.keyId + "\" no es una clave de este servicio: "
+                + "DEBE ser \"" + service + "-<n>\". Quien verifica rechaza un evento firmado con la clave de otro "
+                + "(07-signing.md §5.2)");
     }
 
     /**
@@ -276,28 +324,43 @@ public final class Signing {
                 ? options.onWarn
                 : message -> System.getLogger("flux.signing").log(System.Logger.Level.WARNING, message);
 
-        return event -> {
-            String firma = event.signature();
-            if (firma == null || firma.isEmpty()) {
-                fail(mode, warn, CODE_MISSING_SIGNATURE, "evento " + event.id() + " sin firma");
-                return;
+        return new Verifier() {
+            @Override
+            public void check(FluxEvent event) {
+                checkCode(event);
             }
-            String keyId = event.signkeyid();
-            PublicKey key = keyId != null ? keys.get(keyId) : null;
-            if (key == null) {
-                // Una clave DESCONOCIDA no es lo mismo que una RETIRADA: si el id no esta
-                // en el mapa, el operador olvido conservar la publica al rotar, o el evento
-                // viene de fuera del ecosistema.
-                fail(mode, warn, CODE_UNKNOWN_SIGNING_KEY,
-                        "evento " + event.id() + " firmado con signkeyid=" + quote(keyId)
-                                + ", que no esta entre las claves conocidas. ¿Se retiro sin conservar "
-                                + "la publica? Una clave retirada DEBE seguir verificando "
-                                + "(07-signing.md §6)");
-                return;
-            }
-            if (!verify(key, signablePayload(event), decodeSignature(firma))) {
-                fail(mode, warn, CODE_INVALID_SIGNATURE,
-                        "la firma del evento " + event.id() + " no verifica");
+
+            @Override
+            public String checkCode(FluxEvent event) {
+                String firma = event.signature();
+                if (firma == null || firma.isEmpty()) {
+                    return fail(mode, warn, CODE_MISSING_SIGNATURE, "evento " + event.id() + " sin firma");
+                }
+                String keyId = event.signkeyid();
+                PublicKey key = keyId != null ? keys.get(keyId) : null;
+                if (key == null) {
+                    // Una clave DESCONOCIDA no es lo mismo que una RETIRADA: si el id no esta
+                    // en el mapa, el operador olvido conservar la publica al rotar, o el evento
+                    // viene de fuera del ecosistema.
+                    return fail(mode, warn, CODE_UNKNOWN_SIGNING_KEY,
+                            "evento " + event.id() + " firmado con signkeyid=" + quote(keyId)
+                                    + ", que no esta entre las claves conocidas. ¿Se retiro sin conservar "
+                                    + "la publica? Una clave retirada DEBE seguir verificando "
+                                    + "(07-signing.md §6)");
+                }
+                if (!verify(key, signablePayload(event), decodeSignature(firma))) {
+                    return fail(mode, warn, CODE_INVALID_SIGNATURE,
+                            "la firma del evento " + event.id() + " no verifica");
+                }
+                // La firma es buena, pero ¿de quien? Sin esto, cualquier servicio con una clave
+                // valida puede firmar eventos en nombre de otro — 07-signing.md §5.2.
+                if (!keyOwnsSource(keyId, event.source())) {
+                    return fail(mode, warn, CODE_SIGNING_KEY_MISMATCH,
+                            "evento " + event.id() + " con source=" + quote(event.source())
+                                    + ", firmado con " + quote(keyId) + ", que es la clave de otro servicio: "
+                                    + "alguien publica en su nombre");
+                }
+                return null;
             }
         };
     }
@@ -309,11 +372,12 @@ public final class Signing {
      * cuya firma no cuadra no es un evento que el handler deba ver, igual que uno cuyo JSON
      * no parsea. Y es el unico caso que debe despertar a alguien — 04-errors.md §1.3.
      */
-    private static void fail(VerificationMode mode, Consumer<String> warn, String code, String message) {
+    private static String fail(VerificationMode mode, Consumer<String> warn, String code, String message) {
         if (mode == VerificationMode.REQUIRE) {
             throw new FluxErrors.PoisonException(message, code);
         }
         warn.accept("[flux] " + code + ": " + message);
+        return code;
     }
 
     private static String quote(String value) {

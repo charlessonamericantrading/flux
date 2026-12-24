@@ -1729,7 +1729,7 @@ impl Bus {
     /// [`FluxError::PermissionDenied`] (la ACL lo deniega: en milisegundos, no por timeout),
     /// [`FluxError::RpcTimeout`] (**RETRYABLE y ambiguo**: la operación PUEDE haberse ejecutado),
     /// [`FluxError::RpcInvalidReply`] (lo que llegó no es la respuesta a esta petición), los de la firma
-    /// (`MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`) y, si quien responde falló, un
+    /// (`MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH`) y, si quien responde falló, un
     /// [`FluxError::Retryable`] o un [`FluxError::Permanent`] con **su** `code` y `message`: un handler de
     /// eventos que llama a una operación hereda la clasificación sin hacer nada.
     pub async fn request_with<T: Serialize + ?Sized>(

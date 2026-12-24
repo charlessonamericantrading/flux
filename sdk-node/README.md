@@ -180,6 +180,8 @@ const consumidor = await connect({
 ```
 
 - **Ed25519 sin negociación de algoritmo**, desde `node:crypto`. Sin dependencias.
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - Modos `off` (default) | `warn` | `require`.
 - **Conserva la pública de las claves retiradas** mientras existan eventos firmados con
   ellas — mínimo 90 días, la retención de la DLQ. Retirar una clave impide *emitir* con

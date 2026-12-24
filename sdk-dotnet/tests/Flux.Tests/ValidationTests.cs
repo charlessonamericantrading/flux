@@ -24,7 +24,7 @@ public class ValidationTests
     /// <c>bin/Debug/net8.0</c>, y cualquier ruta relativa fija sería correcta ahí y
     /// silenciosamente incorrecta desde un IDE o desde la raíz del repositorio.
     /// </summary>
-    private static string RepoRoot()
+    internal static string RepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)

@@ -66,7 +66,15 @@ from .protocol import (
     stream_name,
     uuid7,
 )
-from .signing import Signer, SigningOptions, Verifier, create_signer, create_verifier
+from .signing import (
+    Signer,
+    SigningKeyError,
+    SigningOptions,
+    Verifier,
+    create_signer,
+    create_verifier,
+    signing_key_service,
+)
 from .tenant import TenantIsolation, TenantIsolationError, resolve_tenant_filter
 from .validation import (
     SchemaBundle,
@@ -100,7 +108,7 @@ __all__ = [
 #: separa "un productor está publicando basura" de "un productor está publicando eventos
 #: que no son suyos", que son dos incidentes distintos con dos respuestas distintas.
 _SIGNING_CODES: Final[frozenset[str]] = frozenset(
-    {"MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY"}
+    {"MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY", "SIGNING_KEY_MISMATCH"}
 )
 
 #: Códigos que produce la validación L3 al consumir — 00-protocol.md §5.
@@ -460,6 +468,17 @@ class FluxBus:
             replay_policy=ReplayPolicy.INSTANT,
         )
 
+        # Se mira ANTES de crear: `add_consumer` le cambiaría el filtro a un durable de otro
+        # subject, y su suscripción dejaría de recibir sin que nada fallara (A-262).
+        try:
+            previo = (await self._js.consumer_info(stream, durable)).config
+        except NotFoundError:
+            previo = None
+        if previo is not None and previo.filter_subject != subject:
+            raise ConsumerConfigMismatchError(
+                durable, [("filter_subject", subject, previo.filter_subject)]
+            )
+
         try:
             effective = (await self._js.add_consumer(stream, config=requested)).config
         except Exception:
@@ -705,12 +724,13 @@ class FluxBus:
         # ejecute en concurrencia consigo mismo — 03-delivery.md §2.1.
         wip = asyncio.create_task(self._keep_alive(m))
         inicio = time.monotonic()
+        aviso_firma: str | None = None
         try:
             # La firma se comprueba ANTES de invocar al handler: si el evento fue
             # manipulado, su payload puede ser perfectamente válido y aun así no venir
             # del productor que dice — 07-signing.md §5.1.
             if self._verifier is not None:
-                self._verifier.check(event)
+                aviso_firma = self._verifier.check(event)
             # L3 al consumir: el evento es sintácticamente válido pero incumple su
             # contrato. Reintentarlo dará exactamente el mismo resultado, así que la
             # clasificación correcta es PERMANENT — la fija el propio error, que hereda
@@ -725,7 +745,10 @@ class FluxBus:
                 if inspect.isawaitable(result):
                     await result
             await m.ack()
-            self._metrics.event_consumed(subject, self._label(durable), "ok")
+            # Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
+            self._metrics.event_consumed(
+                subject, self._label(durable), "invalid_signature" if aviso_firma else "ok"
+            )
             self._metrics.handler_duration(subject, self._label(durable), time.monotonic() - inicio)
         except asyncio.CancelledError:
             # El SDK se está cerrando: ni ack ni term. El mensaje se reentregará, que es
@@ -795,7 +818,7 @@ class FluxBus:
             # (08-observability.md §2.1). El `reason` de la DLQ sigue siendo `poison`,
             # que es el enum de 04-errors.md §1.
             outcome: ConsumeOutcome = reason
-            if c.code in _SIGNING_CODES:
+            if aviso_firma or c.code in _SIGNING_CODES:
                 outcome = "invalid_signature"
             elif c.code in _SCHEMA_CODES:
                 outcome = "invalid_schema"
@@ -1046,6 +1069,19 @@ async def connect(
         on_dlq=on_dlq,
         logger=logger,
     )
+
+    # Antes de abrir la conexión: es un error de configuración — 07-signing.md §5.2.
+    if (
+        signing
+        and signing.private_key_pem
+        and signing.key_id
+        and signing_key_service(signing.key_id) != service
+    ):
+        raise SigningKeyError(
+            f"signing.key_id = {signing.key_id!r} no es una clave de este servicio: DEBE ser "
+            f"'{service}-<n>'. Quien verifica rechaza un evento firmado con la clave de otro "
+            f"(07-signing.md §5.2)"
+        )
 
     sink = options.metrics
 

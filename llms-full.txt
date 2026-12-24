@@ -414,6 +414,8 @@ await bus.respond("clientes.cliente.v1.calcular-descuento", async (peticion, ctx
   el orden de claves, el UTF-8 literal y el formato de `time` están fijados.
 - `signkeyid` **va dentro de lo firmado**. Fuera, un atacante lo cambiaría para que la
   verificación buscara otra clave.
+- `signkeyid` es `<servicio>-<n>` y ese servicio **es el del `source`**. Si no, `SIGNING_KEY_MISMATCH`
+  al verificar, y el SDK no conecta: un servicio no puede firmar en nombre de otro.
 - Una clave **retirada sigue verificando** mientras se conserve su pública. Retirarla
   impide *emitir*, no *verificar* lo ya emitido.
 - Generar claves: `flux keygen <servicio> <n>`.
@@ -1525,6 +1527,8 @@ El manifiesto lo declara en `consumes`: `{ "subject": "pedidos.pedido.v1.creado"
 
 **Un durable, un subject.** Al abrir un durable que ya existe, el SDK **DEBE** comprobar que su filtro es el subject pedido y fallar
 si no lo es: dos `subscribe()` con el mismo `durable` explícito y distinto subject dejaban a uno recibiendo los eventos del otro (A-262).
+**DEBE** comprobarlo **antes** de pedir la creación: una petición de crear o actualizar le cambia el filtro al durable que ya
+existe, y la suscripción que lo usaba deja de recibir sin ningún error (A-277).
 
 ### 4.1 Durables de estado
 
@@ -2471,7 +2475,7 @@ decir que la operación puede haberse ejecutado. `RPC_INVALID_REPLY` **DEBERÍA*
 | `data` no cumple el esquema de la petición o de la respuesta | `INVALID_SCHEMA` |
 | `classification` fuera del enum | `INVALID_DATACLASSIFICATION` ([01-envelope.md §3.1](01-envelope.md)) |
 | La ACL deniega la petición (o la suscripción de quien responde) | `PERMISSION_DENIED` — [§5](#5-errores-de-la-capacidad-security), con la regla de [06-security.md §3.7](06-security.md): el SDK escucha el `-ERR` y lo compite con la respuesta |
-| Firma ausente, inválida o con clave desconocida | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` ([07-signing.md §7](07-signing.md)) |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` ([07-signing.md §7](07-signing.md)) |
 | Sobre ilegible o sin una extensión obligatoria | Los de [01-envelope.md §3.1](01-envelope.md) |
 
 `NOT_PROVISIONED` **no aplica**: no hay streams ni consumidores que aprovisionar. Y una operación sin handler **no
@@ -3489,7 +3493,7 @@ extensión, y un servicio que no la use no debe pagarla.
 
 | Extensión | Tipo | Descripción |
 |---|---|---|
-| `signkeyid` | String | Identifica la clave pública. Formato `<servicio>-<n>`, p. ej. `pedidos-api-3`. **Va firmado**. |
+| `signkeyid` | String | Identifica la clave pública. **DEBE** ser `<servicio>-<n>`, p. ej. `pedidos-api-3`: el servicio es el dueño de la clave (§5.2) y `<n>` son dígitos. **Va firmado**. |
 | `signature` | String | Firma Ed25519 en **base64url sin padding**. **No va firmada** (no puede firmarse a sí misma). |
 
 ### 4.1 Posición exacta
@@ -3540,11 +3544,35 @@ firma = Ed25519(clave_privada, serialize(evento SIN el atributo `signature`))
 4. Serializar según 01-envelope.md §6.
 5. Resolver `signkeyid` a una clave pública.
 6. Verificar Ed25519.
+7. Comprobar que la clave es del servicio que figura en `source` (§5.2).
 ```
 
 Los pasos 2 y 3 son exactamente lo que hace el replay desde la DLQ, así que **un
 evento reproducido conserva su firma válida** — que es lo correcto: el replay
 redistribuye un hecho ya emitido, no crea uno nuevo.
+
+### 5.2 La clave DEBE ser del servicio que figura en `source`
+
+Los pasos 1 a 6 demuestran que el evento lo firmó **alguien** del ecosistema, no que lo
+firmó **quien dice ser**. Con solo esos pasos, un servicio comprometido usa su propia
+clave, que es válida, para firmar un evento con `source: /produccion/pagos-api` (A-276).
+
+```
+signkeyid = <servicio>-<n>          pedidos-api-3
+source    = /<entorno>/<servicio>   /produccion/pedidos-api
+```
+
+- Quien verifica **DEBE** rechazar con `SIGNING_KEY_MISMATCH` un evento cuya firma es
+  buena si el `<servicio>` de `signkeyid` no es, carácter a carácter, el de `source`; y
+  también si `signkeyid` o `source` no tienen esa forma.
+- Se comprueba **después** de la firma: antes, `signkeyid` y `source` son texto que
+  cualquiera ha podido escribir.
+- Un SDK **DEBE** negarse a conectar si el servicio de su clave de firma no es el suyo.
+  Si no, el error aparecería en los consumidores y no en quien se equivocó.
+- El entorno **no** se compara, porque la clave no lo lleva. Cada entorno **DEBE** tener
+  sus propias claves: quien verifica en producción no tiene las de pruebas y rechaza el
+  evento con `UNKNOWN_SIGNING_KEY`.
+- En la DLQ y en el replay no cambia nada: el evento conserva su `source` y su firma.
 
 ## 6. Rotación de claves
 
@@ -3581,12 +3609,15 @@ Códigos POISON:
 | Falta `signature` en modo `require` | `MISSING_SIGNATURE` |
 | La firma no verifica | `INVALID_SIGNATURE` |
 | `signkeyid` desconocido | `UNKNOWN_SIGNING_KEY` |
+| La firma verifica, pero la clave es de otro servicio (§5.2) | `SIGNING_KEY_MISMATCH` |
 
 ### 7.1 `warn` DEBE ser observable
 
 Un SDK en modo `warn` **DEBE** emitir
 `flux_events_consumed_total{outcome="invalid_signature"}` para cada evento que habría
-rechazado en `require`. **NO DEBE** limitarse a escribir en el log.
+rechazado en `require`. **NO DEBE** limitarse a escribir en el log. El evento se cuenta
+**una sola vez**: `invalid_signature` ocupa el lugar de `ok`, o del `outcome` con el que
+acabe en la DLQ. Así `sum(...)` sigue siendo el total de eventos consumidos.
 
 Sin esa métrica, `warn` es inútil para lo único que existe: **pilotar la migración**.
 La pregunta que hay que poder responder antes de pasar a `require` es "¿cuántos
@@ -3622,6 +3653,8 @@ Declarado para que nadie asuma de más:
 - **No impide el replay legítimo.** Una firma válida sigue siéndolo al reinyectar el
   evento. Contra el replay malicioso protege la ACL del broker, no la firma.
 - **No autentica al broker.** Solo al productor.
+- **No protege de quien roba la clave privada.** Quien la tiene firma como ese servicio.
+  §5.2 limita el daño a **ese** servicio: no puede firmar como los demás.
 - **No sustituye a las ACLs.** Un servicio sin permiso de publicación no debería poder
   publicar aunque tenga una clave válida. Las dos capas son complementarias:
   la ACL controla **quién puede escribir**, la firma **quién lo escribió**.
@@ -3840,7 +3873,7 @@ exactamente siete, y una capacidad opcional no puede cambiar esa cuenta (la de e
 | `retryable` / `permanent` | El handler falló con un error de esa clase (un error **desconocido** es `permanent`) |
 | `poison` | La petición **no se pudo interpretar**, o no traía subject de respuesta. **Es lo que debe despertar a alguien**: alguien publica a mano, o hay un SDK roto |
 | `invalid_schema` | La petición no cumple su esquema, o la respuesta del handler no cumple el suyo |
-| `invalid_signature` | Firma ausente o inválida en modo `require` |
+| `invalid_signature` | Firma ausente, inválida o de otro servicio en modo `require` |
 | `stale_request` | `STALE_REQUEST`: `time` a más de 300 s |
 
 **`invalid_schema` se emite también cuando la llamada lanza**, por la misma razón que en [§2.1](#21-valores-de-las-etiquetas).
@@ -4049,8 +4082,9 @@ ligado a la clave del productor**. Eso convierte tres amenazas de "posibles" en
 - Un evento reinyectado con el tenant cambiado se detecta.
 
 Lo que **no** cambia: un productor legítimo comprometido firma lo que quiera con su
-propia clave. La firma responde "¿quién lo escribió?", no "¿tenía derecho a
-escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
+propia clave, para cualquier tenant; lo que no puede es firmar como otro servicio
+([07-signing.md §5.2](07-signing.md)). La firma responde "¿quién lo escribió?", no
+"¿tenía derecho a escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
 Modelo B.
 
 ## 5. Reglas transversales
@@ -5411,7 +5445,7 @@ const r = await bus.request("clientes.cliente.v1.calcular-descuento",
      · un mensaje de respuesta                       → paso 3
      · se agota el timeout                           → RPC_TIMEOUT
 3. Comprobar que es la respuesta a ESTA petición (§4.3): si no, RPC_INVALID_REPLY.
-   Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY).
+   Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY, SIGNING_KEY_MISMATCH).
 4. Si es un error (`com.flux.rpc.error.v1`): lanzar RetryableError o PermanentError según su `class`.
 5. Si es una respuesta: con L3, validar `data` contra el esquema de la respuesta (INVALID_SCHEMA); devolverla.
 ```
@@ -5521,7 +5555,7 @@ límite efectivo es el del cuerpo.
 3. Interpretar el sobre (01-envelope.md): JSON, atributos obligatorios, extensiones, tipos exactos.
      Falla → error `permanent` con el código del sobre (MALFORMED_JSON, MISSING_REQUIRED_EXTENSION, …). outcome `poison`.
 4. `type` = el de la petición de ESTA operación. Si no → error `permanent` INVALID_RPC_CALL. outcome `poison`.
-5. Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY → error
+5. Con la firma en `require`: verificar (MISSING_SIGNATURE, INVALID_SIGNATURE, UNKNOWN_SIGNING_KEY, SIGNING_KEY_MISMATCH → error
      `permanent`, outcome `invalid_signature`) y comprobar que |ahora − time| ≤ 300 s (si no, STALE_REQUEST, outcome `stale_request`).
 6. Con L3: validar `data` contra el esquema de la petición. Falla → error `permanent` INVALID_SCHEMA con TODAS
      las rutas, el handler NO se invoca. outcome `invalid_schema`. (Modo `warn`: log y métrica, y se sigue.)
@@ -5546,7 +5580,7 @@ para un fallo que no se arregla esperando —el modo de fallo que la taxonomía 
 | Sin subject de respuesta (`nats pub` a mano) | **No se atiende**; log | — | `poison` |
 | JSON roto, falta una extensión, tipo equivocado, `specversion` desconocido | Error `permanent` con el código del sobre | los de [01-envelope.md §3.1](01-envelope.md) | `poison` |
 | `type` que no es el de la petición de esta operación | Error `permanent` | `INVALID_RPC_CALL` | `poison` |
-| Firma ausente, inválida o con clave desconocida (modo `require`) | Error `permanent` | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` | `invalid_signature` |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio (modo `require`) | Error `permanent` | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` | `invalid_signature` |
 | `time` a más de 300 s del reloj (modo `require`) | Error `permanent` | `STALE_REQUEST` | `stale_request` |
 | `data` que no cumple el esquema (L3) | Error `permanent`, **sin invocar al handler**; **todas** las rutas, **ningún valor** | `INVALID_SCHEMA` | `invalid_schema` |
 | La respuesta del handler no cumple su esquema (L3) | Error `permanent`: el fallo es **del que responde**, no de quien llama | `INVALID_SCHEMA` | `invalid_schema` |
@@ -5665,7 +5699,7 @@ cuál.
 | `data` no cumple el esquema de la petición o de la respuesta | `INVALID_SCHEMA` |
 | Clasificación fuera del enum | `INVALID_DATACLASSIFICATION` |
 | La ACL deniega la petición o la suscripción | `PERMISSION_DENIED` ([04-errors.md §5](04-errors.md)) |
-| Firma ausente, inválida o con clave desconocida | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY` |
+| Firma ausente, inválida, con clave desconocida o con la clave de otro servicio | `MISSING_SIGNATURE`, `INVALID_SIGNATURE`, `UNKNOWN_SIGNING_KEY`, `SIGNING_KEY_MISMATCH` |
 | Sobre ilegible o incompleto | Los de [01-envelope.md §3.1](01-envelope.md) |
 
 `NOT_PROVISIONED` **no aplica**: no hay streams ni consumidores que aprovisionar. Un dueño sin permiso de

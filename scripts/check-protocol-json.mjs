@@ -1613,6 +1613,18 @@ for (const [codigo, def] of codigosDe) {
   if (!Object.hasOwn(p.errors.classes, def.class)) fallos.push(`errors.codes.${codigo}: class "${def.class}" no es una clase de errors.classes`);
   if (!Object.hasOwn(capDefs, def.capability)) fallos.push(`errors.codes.${codigo}: capability "${def.capability}" no está en capabilities.definitions`);
 }
+{
+  const s = p.signing;
+  const b = s.sourceBinding ?? {};
+  const patron = new RegExp(s.attributes.signkeyid.pattern);
+  const quiere = { "pedidos-api-3": true, "crm-10": true, "pedidos-api": false, "Pedidos-api-1": false, "pedidos-api-1x": false, "a.b-1": false, "-1": false };
+  for (const [id, vale] of Object.entries(quiere)) {
+    if (patron.test(id) !== vale) fallos.push(`signing.attributes.signkeyid.pattern: ${id} ${vale ? "debe" : "no debe"} cumplirlo`);
+  }
+  if (b.checkedAfterSignature !== true || b.signerRefusesToConnect !== true || !(b.code in s.poisonCodes)) {
+    fallos.push("signing.sourceBinding: la clave DEBE ser del servicio de source, comprobada después de la firma y con código propio — 07-signing.md §5.2");
+  }
+}
 for (const codigo of Object.keys(p.signing.poisonCodes)) {
   if (!codePat.test(codigo)) fallos.push(`signing.poisonCodes.${codigo}: no cumple errors.codePattern`);
   if (p.errors.codes[codigo]) fallos.push(`${codigo} está en errors.codes y en signing.poisonCodes: una sola fuente por código`);

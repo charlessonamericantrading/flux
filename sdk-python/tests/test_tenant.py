@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -156,7 +155,7 @@ class TestDurablePorTenant:
 
         asyncio.run(prueba())
 
-    def test_un_durable_de_otro_subject_se_rechaza(self):
+    def test_un_durable_de_otro_subject_se_rechaza_sin_tocarlo(self):
         client = pytest.importorskip("flux.client")
         bus, js, _ = _bus_falso()
         js.filtro = "pedidos.pedido.v1.cancelado"
@@ -164,12 +163,16 @@ class TestDurablePorTenant:
         async def prueba():
             with pytest.raises(client.ConsumerConfigMismatchError, match="filter_subject"):
                 await bus.subscribe(SUBJECT, print, durable="mio")
+            # `add_consumer` le cambiaría el filtro al que ya existe, y su dueño dejaría de recibir.
+            assert js.durables == []
 
         asyncio.run(prueba())
 
 
 def _bus_falso():
     pytest.importorskip("nats", reason="FluxBus vive en client.py")
+    from nats.js.errors import NotFoundError
+
     from flux.client import ConnectOptions, FluxBus
     from flux.metrics import InMemoryMetrics
 
@@ -190,9 +193,12 @@ def _bus_falso():
 
         async def add_consumer(self, _stream, config):
             self.durables.append(config.durable_name)
-            if self.filtro:
-                config = replace(config, filter_subject=self.filtro)
             return SimpleNamespace(config=config)
+
+        async def consumer_info(self, _stream, _durable):
+            if self.filtro is None:
+                raise NotFoundError
+            return SimpleNamespace(config=SimpleNamespace(filter_subject=self.filtro))
 
         async def pull_subscribe_bind(self, **_):
             return _Pull()

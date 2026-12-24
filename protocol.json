@@ -1397,6 +1397,7 @@
       "signkeyid": {
         "type": "string",
         "format": "<servicio>-<n>",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*-[0-9]+$",
         "signed": true
       },
       "signature": {
@@ -1416,7 +1417,34 @@
     "poisonCodes": {
       "MISSING_SIGNATURE": "falta signature en modo require",
       "INVALID_SIGNATURE": "la firma no verifica",
-      "UNKNOWN_SIGNING_KEY": "signkeyid desconocido"
+      "UNKNOWN_SIGNING_KEY": "signkeyid desconocido",
+      "SIGNING_KEY_MISMATCH": "la firma verifica, pero la clave es de otro servicio que el de source"
+    },
+    "sourceBinding": {
+      "rule": "el <servicio> de signkeyid DEBE ser el <servicio> de source",
+      "checkedAfterSignature": true,
+      "code": "SIGNING_KEY_MISMATCH",
+      "signerRefusesToConnect": true,
+      "environmentCompared": false,
+      "examples": {
+        "accepted": [
+          ["pedidos-api-1", "/produccion/pedidos-api"],
+          ["pedidos-api-12", "/pruebas/pedidos-api"],
+          ["crm-1", "/produccion/crm"]
+        ],
+        "rejected": [
+          ["pedidos-api-1", "/produccion/pagos-api"],
+          ["pedidos-1", "/produccion/pedidos-api"],
+          ["pedidos-api-1", "/produccion/pedidos"],
+          ["pedidos-api", "/produccion/pedidos-api"],
+          ["pedidos-api-1x", "/produccion/pedidos-api"],
+          ["pedidos-api-1", "pedidos-api"],
+          ["pedidos-api-1", "//pedidos-api"],
+          ["pedidos-api-1", "/pagos-api/produccion/pedidos-api"],
+          ["pedidos-api-1", "/produccion/pedidos-api/"]
+        ]
+      },
+      "$comment": "Sin esto, la firma demuestra que el evento lo firmo ALGUIEN del ecosistema, no quien dice ser: un servicio comprometido firma con su clave, valida, un evento con el source de otro (A-276). El entorno no se compara porque la clave no lo lleva: cada entorno tiene sus propias claves."
     },
     "keyRotation": {
       "keyIdMustChange": true,
@@ -3333,7 +3361,8 @@
           "STATE_SUBJECT_MISMATCH": "consume",
           "MISSING_SIGNATURE": "signing-not-enabled-in-gateway",
           "INVALID_SIGNATURE": "signing-not-enabled-in-gateway",
-          "UNKNOWN_SIGNING_KEY": "signing-not-enabled-in-gateway"
+          "UNKNOWN_SIGNING_KEY": "signing-not-enabled-in-gateway",
+          "SIGNING_KEY_MISMATCH": "signing-not-enabled-in-gateway"
         },
         "codes": {
           "EDGE_UNAUTHENTICATED": {

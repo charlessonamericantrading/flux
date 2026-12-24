@@ -141,6 +141,28 @@
       }
     },
     {
+      "id": "firma-de-otro-servicio",
+      "spec": "07-signing.md §5.2",
+      "why": "La clave es pedidos-api-1 y el source es de pagos-api. Firmar a bajo nivel lo permite —es lo que haría un atacante con una clave válida—; quien lo rechaza es el verificador, en `verify-clave-de-otro-servicio`.",
+      "op": "sign",
+      "event": {
+        "subject": "pagos.pago.v1.confirmado",
+        "id": "01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e5a",
+        "source": "/produccion/pagos-api",
+        "time": "2025-08-20T10:25:39.410Z",
+        "dataschema": "https://schemas.internal/pagos/pago/confirmado/1.0.0.json",
+        "correlationid": "01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e5a",
+        "tenantid": "acme",
+        "producerversion": "3.4.1",
+        "dataclassification": "internal",
+        "aggregateId": "pag-123",
+        "data": {
+          "pagoId": "pag-123",
+          "totalCents": 9990
+        }
+      }
+    },
+    {
       "id": "firma-en-dlq",
       "spec": "07-signing.md §4.1, §5.1",
       "why": "Fija la posición de signkeyid/signature RESPECTO a las dlq*. Ponerlas detrás no rompe la verificación —el verificador quita las dlq* igual— pero sí la igualdad byte a byte del evento en la DLQ. Pasa todos los tests de firma de un solo SDK.",
@@ -306,6 +328,13 @@
       },
       "expect": "UNKNOWN_SIGNING_KEY",
       "why": "signkeyid va DENTRO de lo firmado justo para que cambiarlo no permita eludir la verificacion."
+    },
+    {
+      "id": "verify-clave-de-otro-servicio",
+      "spec": "07-signing.md §5.2",
+      "signVector": "firma-de-otro-servicio",
+      "expect": "SIGNING_KEY_MISMATCH",
+      "why": "La firma verifica: es una clave del ecosistema. Pero es la de pedidos-api y el evento dice venir de pagos-api. Sin esta comprobación, un servicio comprometido publica en nombre de cualquier otro."
     },
     {
       "id": "verify-sin-firma-en-require",

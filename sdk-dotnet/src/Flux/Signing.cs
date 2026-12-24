@@ -44,6 +44,13 @@ public interface IEventSigner
     /// <summary>Devuelve una copia firmada. El evento original no se toca.</summary>
     /// <param name="evento">Evento recién construido, aún sin publicar.</param>
     FluxEvent Sign(FluxEvent evento);
+
+    /// <summary>El <c>signkeyid</c> que escribe, o <see langword="null"/> si no se conoce.</summary>
+    /// <remarks>
+    /// <see cref="FluxBus.ConnectAsync(ConnectOptions, CancellationToken)"/> comprueba con él que la
+    /// clave es de este servicio — 07-signing.md §5.2.
+    /// </remarks>
+    string? KeyId => null;
 }
 
 /// <summary>Aplica la política de <see cref="VerificationMode"/> a un evento entrante.</summary>
@@ -56,6 +63,22 @@ public interface IEventVerifier
     /// <see cref="EventSigning"/> que corresponda.
     /// </exception>
     void Check(FluxEvent evento);
+
+    /// <summary>
+    /// <see cref="Check"/>, y además dice en modo <see cref="VerificationMode.Warn"/> QUÉ habría
+    /// rechazado <see cref="VerificationMode.Require"/>.
+    /// </summary>
+    /// <remarks>
+    /// El bus lo cuenta como <c>outcome="invalid_signature"</c>: sin esa métrica, <c>Warn</c> no sirve
+    /// para pilotar la migración — 07-signing.md §7.1.
+    /// </remarks>
+    /// <param name="evento">El evento tal y como llegó del stream.</param>
+    /// <returns>El código del aviso, o <see langword="null"/> si la firma es buena.</returns>
+    string? CheckCode(FluxEvent evento)
+    {
+        Check(evento);
+        return null;
+    }
 }
 
 /// <summary>
@@ -106,6 +129,40 @@ public static class EventSigning
 
     /// <summary>El <c>signkeyid</c> no está entre las claves públicas conocidas.</summary>
     public const string UnknownSigningKey = "UNKNOWN_SIGNING_KEY";
+
+    /// <summary>
+    /// La firma es buena, pero la clave es de otro servicio que el <c>source</c> — 07-signing.md §5.2.
+    /// </summary>
+    public const string SigningKeyMismatch = "SIGNING_KEY_MISMATCH";
+
+    private static readonly System.Text.RegularExpressions.Regex KeyIdPattern =
+        new(@"\A([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// El servicio dueño de un <c>signkeyid</c> (<c>pedidos-api-3</c> → <c>pedidos-api</c>), o
+    /// <see langword="null"/> si no tiene la forma <c>&lt;servicio&gt;-&lt;n&gt;</c> — 07-signing.md §4.
+    /// </summary>
+    /// <param name="signKeyId">El id de la clave.</param>
+    /// <returns>El nombre del servicio, o <see langword="null"/>.</returns>
+    public static string? KeyService(string? signKeyId)
+    {
+        var m = signKeyId is null ? null : KeyIdPattern.Match(signKeyId);
+        return m is { Success: true } ? m.Groups[1].Value : null;
+    }
+
+    /// <summary>
+    /// Si <c>source</c> (<c>/&lt;entorno&gt;/&lt;servicio&gt;</c>) es del dueño de la clave — 07-signing.md §5.2.
+    /// </summary>
+    /// <param name="signKeyId">El id de la clave que firmó.</param>
+    /// <param name="source">El <c>source</c> del evento.</param>
+    /// <returns><see langword="true"/> si coinciden.</returns>
+    public static bool KeyOwnsSource(string? signKeyId, string? source)
+    {
+        var servicio = KeyService(signKeyId);
+        var partes = source?.Split('/') ?? [];
+        return servicio is not null && partes.Length == 3 && partes[0].Length == 0 && partes[1].Length > 0
+               && string.Equals(partes[2], servicio, StringComparison.Ordinal);
+    }
 
     /// <summary>
     /// Los bytes canónicos que se firman: el evento SIN <c>signature</c> y SIN las

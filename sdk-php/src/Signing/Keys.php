@@ -32,6 +32,25 @@ namespace Flux\Signing;
 final class Keys
 {
     /**
+     * El servicio dueño de un `signkeyid` (`pedidos-api-3` → `pedidos-api`), o `null` si no
+     * tiene la forma `<servicio>-<n>` — 07-signing.md §4.
+     */
+    public static function serviceOf(string $keyId): ?string
+    {
+        return preg_match('/\A([a-z0-9]+(?:-[a-z0-9]+)*)-[0-9]+\z/', $keyId, $m) === 1 ? $m[1] : null;
+    }
+
+    /** Si `source` (`/<entorno>/<servicio>`) es del dueño de la clave — 07-signing.md §5.2. */
+    public static function ownsSource(string $keyId, string $source): bool
+    {
+        $servicio = self::serviceOf($keyId);
+        $partes = explode('/', $source);
+
+        return $servicio !== null && count($partes) === 3
+            && $partes[0] === '' && $partes[1] !== '' && $partes[2] === $servicio;
+    }
+
+    /**
      * Cabecera DER fija de una clave privada Ed25519 en PKCS#8 v1 — RFC 8410 §7.
      * `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 }, OCTET STRING { OCTET STRING } }`
      */

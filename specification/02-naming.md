@@ -272,6 +272,8 @@ El manifiesto lo declara en `consumes`: `{ "subject": "pedidos.pedido.v1.creado"
 
 **Un durable, un subject.** Al abrir un durable que ya existe, el SDK **DEBE** comprobar que su filtro es el subject pedido y fallar
 si no lo es: dos `subscribe()` con el mismo `durable` explícito y distinto subject dejaban a uno recibiendo los eventos del otro (A-262).
+**DEBE** comprobarlo **antes** de pedir la creación: una petición de crear o actualizar le cambia el filtro al durable que ya
+existe, y la suscripción que lo usaba deja de recibir sin ningún error (A-277).
 
 ### 4.1 Durables de estado
 

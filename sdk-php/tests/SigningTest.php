@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Flux\Tests;
 
+use Flux\ConnectOptions;
 use Flux\Envelope;
 use Flux\ErrorClass;
+use Flux\FluxBus;
 use Flux\FluxEvent;
 use Flux\PoisonError;
 use Flux\Signing\Base64Url;
@@ -15,6 +17,7 @@ use Flux\Signing\SigningKeyException;
 use Flux\Signing\SigningOptions;
 use Flux\Signing\VerificationMode;
 use Flux\Signing\Verifier;
+use Flux\Transport\InMemoryTransport;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
 
@@ -481,6 +484,47 @@ final class SigningTest extends TestCase
 
         self::assertSame(self::VECTOR_SIGNATURE, $reproducido->signature);
         self::verifier()->check($reproducido);
+    }
+
+    // ─── La clave es del servicio que figura en `source` — 07-signing.md §5.2 ──
+
+    /** Los ejemplos de protocol.json. La firma es BUENA en todos. */
+    public function testLaClaveEsDelServicioDeSource(): void
+    {
+        $par = Keys::generateKeyPair();
+        $ejemplos = ProtocolFixture::protocol()['signing']['sourceBinding']['examples'];
+        foreach (['accepted' => null, 'rejected' => 'SIGNING_KEY_MISMATCH'] as $grupo => $esperado) {
+            self::assertGreaterThanOrEqual(3, count($ejemplos[$grupo]));
+            foreach ($ejemplos[$grupo] as [$id, $source]) {
+                $firmado = Signer::fromOptions(new SigningOptions(privateKey: $par['privateKeyPem'], keyId: $id))
+                    ?->sign(ProtocolFixture::event(['source' => $source]));
+                self::assertNotNull($firmado);
+                $con = static fn (VerificationMode $m): ?Verifier => Verifier::fromOptions(
+                    new SigningOptions(publicKeys: [$id => $par['publicKeyPem']], verify: $m),
+                );
+                if ($esperado === null) {
+                    self::assertNull($con(VerificationMode::Require)?->check($firmado), "{$id} {$source}");
+                } else {
+                    $codigo = self::codeOf(static fn () => $con(VerificationMode::Require)?->check($firmado));
+                    self::assertSame($esperado, $codigo, "{$id} {$source}");
+                }
+                // En `warn` se acepta, pero el código sale para poder contarlo — §7.1.
+                self::assertSame($esperado, $con(VerificationMode::Warn)?->check($firmado), "{$id} {$source}");
+            }
+        }
+    }
+
+    public function testConnectRechazaLaClaveDeOtroServicio(): void
+    {
+        $this->expectException(SigningKeyException::class);
+        $this->expectExceptionMessage('pagos-api-<n>');
+
+        FluxBus::connect(new ConnectOptions(
+            service: 'pagos-api',
+            environment: 'produccion',
+            version: '1.0.0',
+            signing: new SigningOptions(privateKey: Keys::generateKeyPair()['privateKeyPem'], keyId: 'pedidos-api-1'),
+        ), new InMemoryTransport());
     }
 
     // ─── Modos ────────────────────────────────────────────────────────────────

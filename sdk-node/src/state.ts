@@ -650,7 +650,7 @@ interface StoredState {
 const EMPTY = new Uint8Array(0);
 const DECODER = new TextDecoder();
 /** Códigos de `signing.poisonCodes`: la métrica de consumo los llama `invalid_signature`. */
-const SIGNATURE_CODES = new Set(["MISSING_SIGNATURE", "UNKNOWN_SIGNING_KEY", "INVALID_SIGNATURE"]);
+const SIGNATURE_CODES = new Set(["MISSING_SIGNATURE", "UNKNOWN_SIGNING_KEY", "INVALID_SIGNATURE", "SIGNING_KEY_MISMATCH"]);
 const DIRECT_GET_TIMEOUT_MS = 5_000;
 /** Cada cuánto se vuelve a preguntar si un `watch` está al día, hasta que lo está. */
 const SYNC_POLL_MS = 2_000;
@@ -1153,6 +1153,7 @@ export class StateClient {
     const revision = m.info.streamSequence;
     const inicio = Date.now();
     const parsed: { event?: FluxEvent } = {};
+    let avisoFirma = false;
 
     try {
       const { event, entry, signatureWarning } = this.#decode<T>(
@@ -1160,12 +1161,12 @@ export class StateClient {
         { contract: w.contract, tenant, key, revision, subject: m.subject },
         parsed,
       );
-      if (signatureWarning) h.metrics.eventConsumed(w.subjectLabel, w.consumerLabel, "invalid_signature");
+      avisoFirma = signatureWarning;
       await runWithContext(contextFromEvent(event), async () =>
         w.handler(entry, { ack: () => {}, attempt, maxAttempts, subject: m.subject, contract: w.contract }),
       );
       m.ack();
-      h.metrics.eventConsumed(w.subjectLabel, w.consumerLabel, "ok");
+      h.metrics.eventConsumed(w.subjectLabel, w.consumerLabel, avisoFirma ? "invalid_signature" : "ok");
       h.metrics.handlerDuration(w.subjectLabel, w.consumerLabel, (Date.now() - inicio) / 1000);
     } catch (e) {
       const c = h.classify(e);
@@ -1183,7 +1184,7 @@ export class StateClient {
       }
 
       const reason = c.class === ErrorClass.POISON ? "poison" : c.class === ErrorClass.RETRYABLE ? "retryable" : "permanent";
-      const outcome = SIGNATURE_CODES.has(c.code)
+      const outcome = avisoFirma || SIGNATURE_CODES.has(c.code)
         ? "invalid_signature"
         : c.code === "INVALID_SCHEMA" || c.code === "SCHEMA_NOT_FOUND"
           ? "invalid_schema"
