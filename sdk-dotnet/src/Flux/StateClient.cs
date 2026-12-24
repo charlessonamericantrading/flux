@@ -1074,26 +1074,31 @@ public sealed class StateClient
             {
                 await w.Handler(entry, new StateDelivery(attempt, maxAttempts, m.Subject, w.Contract), ct).ConfigureAwait(false);
             }
-
-            await m.AckAsync().ConfigureAwait(false);
-            bus.Metrics.EventConsumed(
-                w.SubjectLabel, w.ConsumerLabel, holder.SignatureWarning ? ConsumeOutcome.InvalidSignature : ConsumeOutcome.Ok);
-            bus.Metrics.HandlerDuration(w.SubjectLabel, w.ConsumerLabel, Stopwatch.GetElapsedTime(inicio).TotalSeconds);
         }
         catch (EntryAbandonedException)
         {
             // El bucle de `WatchEntriesAsync` se abandonó: ni se confirma ni se rechaza.
+            return;
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             await ResolveFailureAsync(
                 m, w, attempt, maxAttempts, key, tenant, revision, holder.Event, holder.SignatureWarning, e, inicio, stopping)
                 .ConfigureAwait(false);
+            return;
         }
         catch (OperationCanceledException)
         {
             // Se agotó la espera de la parada: se reentregará.
+            return;
         }
+
+        // Fuera del `try`: la entrada ya está procesada, y un fallo del `ack` o del sumidero no puede mandarla a la DLQ. El `ack` va
+        // primero para que una métrica rota no impida confirmar.
+        await m.AckAsync().ConfigureAwait(false);
+        bus.Metrics.EventConsumed(
+            w.SubjectLabel, w.ConsumerLabel, holder.SignatureWarning ? ConsumeOutcome.InvalidSignature : ConsumeOutcome.Ok);
+        bus.Metrics.HandlerDuration(w.SubjectLabel, w.ConsumerLabel, Stopwatch.GetElapsedTime(inicio).TotalSeconds);
     }
 
     private sealed class EntryAbandonedException : Exception;

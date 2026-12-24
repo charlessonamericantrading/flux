@@ -156,3 +156,65 @@ public partial class CorreccionesTests
         Assert.Equal(Subject, c.Info.Config.FilterSubject);
     }
 }
+
+public partial class CorreccionesTests
+{
+    private sealed class SumideroRoto : IMetricsSink
+    {
+        public void EventPublished(string subject, PublishOutcome outcome)
+        {
+        }
+
+        public void EventConsumed(string subject, string consumer, ConsumeOutcome outcome)
+        {
+            if (outcome == ConsumeOutcome.Ok)
+            {
+                throw new InvalidOperationException("el sumidero del usuario falla");
+            }
+        }
+
+        public void HandlerDuration(string subject, string consumer, double seconds)
+        {
+        }
+
+        public void EventDlq(string subject, string consumer, DlqReason reason, string code)
+        {
+        }
+
+        public void EventRetried(string subject, string consumer, int attempt)
+        {
+        }
+
+        public void ConsumerPending(string subject, string consumer, long pending)
+        {
+        }
+
+        public void ConnectionState(ConnectionState state)
+        {
+        }
+    }
+
+    [BrokerFact]
+    public async Task Estado_UnaMetricaQueLanzaNoConvierteEnFallidaUnaEntradaYaProcesada()
+    {
+        await using var broker = await BrokerAsync();
+        var log = new CapturingLogger();
+        await using var bus = await FluxBus.ConnectAsync(
+            Opciones(broker, tenant: "acme") with { Metrics = new SumideroRoto(), Logger = log });
+        await using var duenio = await FluxBus.ConnectAsync(Opciones(broker, "crm-api", "acme"));
+        await CrearStreamDeEstadoAsync(broker);
+        await duenio.State.PutAsync("clientes.cliente.v1", "cli-1", new { clienteId = "cli-1", aggregateVersion = 1 });
+
+        var vistas = 0;
+        await using var watch = await bus.State.WatchAsync("clientes.cliente.v1", (_, _, _) =>
+        {
+            Interlocked.Increment(ref vistas);
+            return Task.CompletedTask;
+        });
+        Assert.True(await EsperarAsync(() => vistas == 1));
+        await Task.Delay(2500); // más que el primer reintento
+
+        Assert.Equal(1, vistas);
+        Assert.DoesNotContain(log.Lines, l => l.Contains("RETRYABLE", StringComparison.Ordinal));
+    }
+}
