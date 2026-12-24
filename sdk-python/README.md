@@ -105,6 +105,13 @@ await bus.subscribe("pedidos.pedido.v1.creado", handler)
   que se cierre el servicio (ese consumo no avanza mientras tanto).
 - Un evento ajeno que no quepa se guarda con `data` = `{"omitido": "data", "stream", "seq", "bytes"}`.
 
+## Tu código no decide qué pasa con el evento
+
+Las métricas, `on_poison`, `on_dlq` y las reglas del clasificador que lancen se dicen en el log (la primera vez y
+una de cada mil) y nada más: el evento sigue su curso y una regla cede a la siguiente
+([04-errors.md §3.2](../specification/04-errors.md)). Un aviso o una métrica `async` se ejecutan sin
+esperarlos. Una regla `async` se rechaza al conectar.
+
 ## Errores
 
 ```python

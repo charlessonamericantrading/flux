@@ -59,6 +59,7 @@ from .errors import Classification, ErrorClass, NotProvisionedError, PoisonError
 from .metrics import NO_METRICS, ConnectionState, ConsumeOutcome, MetricsSink
 from . import publish
 from .publish import publish_until_known
+from .user_code import isolate, unwrapped_sink
 from .pull import Disposition, PullLoop
 from .protocol import (
     CONSUMER_DEFAULTS,
@@ -365,23 +366,6 @@ async def _run_handler(handler: Handler, event: FluxEvent[Any], ctx: HandlerCont
     tarea.result()
 
 
-class _SafeMetrics:
-    """El sumidero del usuario, sin poder romper nada."""
-
-    def __init__(self, sink: MetricsSink, log: Callable[..., None]) -> None:
-        self._sink = sink
-        self._log = log
-
-    def __getattr__(self, name: str) -> Callable[..., None]:
-        def llamar(*args: Any) -> None:
-            try:
-                getattr(self._sink, name)(*args)
-            except Exception as e:
-                self._log("warning", "[flux] la métrica %s falló: %s", name, e)
-
-        return llamar
-
-
 # ─── Cliente ─────────────────────────────────────────────────────────────────
 
 
@@ -401,6 +385,7 @@ class FluxBus:
         #: subject → cuándo lo denegó el broker. Solo llega por el aviso de la conexión.
         self._denied = denied if denied is not None else {}
         self._closing = asyncio.Event()
+        options = isolate(options)
         self._opts = options
         self._classify = create_classifier(options.classifier)
         self._source = source_uri(options.environment, options.service)
@@ -410,8 +395,7 @@ class FluxBus:
         self._pending: dict[tuple[str, str], int] = {}
         self._ensured: set[str] = set()
         self._polls: set[asyncio.Task[None]] = set()
-        # Envueltas: un sumidero que lanza no puede romper un `publish()` ni un consumo (A-287).
-        self._metrics: MetricsSink = _SafeMetrics(options.metrics, self._log)
+        self._metrics: MetricsSink = options.metrics
         # Se construyen aquí y no por evento: parsear un PEM en la ruta caliente sería
         # tirar el throughput por comodidad de escritura.
         signing = options.signing or SigningOptions()
@@ -720,7 +704,7 @@ class FluxBus:
         resultado.
         """
         ms = self._opts.pending_poll_ms
-        if ms <= 0 or self._opts.metrics is NO_METRICS:
+        if ms <= 0 or unwrapped_sink(self._opts.metrics) is NO_METRICS:
             return None
         return ms / 1000
 
@@ -943,10 +927,7 @@ class FluxBus:
         self._log("error", "[flux] POISON en %s: %s", subject, err)
         # El aviso va antes de la DLQ: si la DLQ no contesta, alguien tiene que enterarse igual.
         if self._opts.on_poison is not None:
-            try:
-                self._opts.on_poison(PoisonInfo(subject=subject, error=err, raw=m.data))
-            except Exception as aviso:
-                self._log("warning", "[flux] on_poison falló en %s: %s", subject, aviso)
+            self._opts.on_poison(PoisonInfo(subject=subject, error=err, raw=m.data))
         guardado = await store_in_dlq(
             lambda: self._send_raw_to_dlq(subject, m.data, durable, seq, attempt, str(err)),
             que=f"el POISON de {subject} (secuencia {seq})",
@@ -1205,17 +1186,14 @@ async def connect(
             f"(07-signing.md §5.2)"
         )
 
+    options = isolate(options)
     sink = options.metrics
 
     # flux_connection_state: 1 conectado, 0 desconectado, 2 reconectando
     # — 08-observability.md §2.1. Sin estos callbacks el gauge valdría 1 hasta close() y
     # no diría nada, que es peor que no publicarlo.
     def _estado(estado: ConnectionState, nivel: str, texto: str) -> None:
-        try:
-            sink.connection_state(estado)
-        except Exception as e:
-            if logger is not None:
-                logger.warning("[flux] la métrica connection_state falló: %s", e)
+        sink.connection_state(estado)
         if logger is not None:
             getattr(logger, nivel)("[flux] %s", texto)
 
