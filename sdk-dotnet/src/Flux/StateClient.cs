@@ -108,6 +108,13 @@ public sealed record StateWatchOptions
     /// ha procesado todo lo que había pendiente al abrirlo. Con el contrato vacío, de inmediato y antes de entregar nada.
     /// </summary>
     public Action? OnSynced { get; init; }
+
+    /// <summary>
+    /// El número de ESTA copia del servicio, de 0 a 999: su durable termina en <c>__R&lt;n&gt;</c>. Para las copias que guardan cada una
+    /// su propia réplica (en memoria o en un fichero): sin él comparten durable y se <b>reparten</b> las claves. Las que escriben en
+    /// una base de datos común NO lo ponen (10-state.md §5.2).
+    /// </summary>
+    public int? Replica { get; init; }
 }
 
 /// <summary>Metadatos de ESTA entrega de una entrada de estado.</summary>
@@ -198,6 +205,33 @@ internal sealed class SyncTracker
     private bool _sawLast;
 
     public SyncTracker(Action fire) => _fire = fire;
+
+    public bool Done
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _done;
+            }
+        }
+    }
+
+    /// <summary>El broker no tiene nada por entregar ni sin confirmar: al día, salvo que un handler propio siga en marcha.</summary>
+    public void NothingPending()
+    {
+        lock (_gate)
+        {
+            if (_done || _inflight > 0)
+            {
+                return;
+            }
+
+            _done = true;
+        }
+
+        _fire();
+    }
 
     /// <summary>Al abrir: nada pendiente.</summary>
     public void Immediate()
@@ -618,7 +652,7 @@ public sealed class StateClient
         }
 
         var stream = StateProtocol.StreamName(c.Domain);
-        var durable = StateProtocol.DurableName(o.Service, c.Contract, tenant);
+        var durable = StateProtocol.DurableName(o.Service, c.Contract, tenant, options.Replica);
         var sincronizado = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var w = new WatchState(
             c.Contract,
@@ -931,6 +965,7 @@ public sealed class StateClient
         private readonly CancellationTokenSource _cts = new();
         private PullLoop? _loop;
         private Task? _poll;
+        private Task? _resync;
         private int _stopped;
 
         public Watch(StateClient client, WatchState w, ConsumerConfig requested)
@@ -961,6 +996,7 @@ public sealed class StateClient
                 VerifyAsync);
             _loop = loop;
             await loop.StartAsync(cancellationToken).ConfigureAwait(false);
+            _resync = Task.Run(ResyncAsync, CancellationToken.None);
             if (FluxBus.PendingPollEnabled(_client._bus.Options.PendingPollInterval, _client._bus.Metrics))
             {
                 _poll = Task.Run(PollPendingAsync, CancellationToken.None);
@@ -972,6 +1008,34 @@ public sealed class StateClient
         {
             var consumer = await _client._bus.JetStream.GetConsumerAsync(_w.Stream, _w.Durable, token).ConfigureAwait(false);
             _client.AssertWatchConfigHonored(_w.Durable, _requested, consumer.Info.Config);
+        }
+
+        // Si lo pendiente al abrir lo termina otra copia, a esta no le llega ninguna entrega con `pending == 0`: se pregunta hasta estar
+        // al día (10-state.md §5.5).
+        private async Task ResyncAsync()
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(_client._bus.Options.SyncPollInterval);
+                while (!_w.Sync.Done && await timer.WaitForNextTickAsync(_cts.Token).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        var c = await _client._bus.JetStream.GetConsumerAsync(_w.Stream, _w.Durable, _cts.Token).ConfigureAwait(false);
+                        if (c.Info.NumPending == 0 && c.Info.NumAckPending == 0)
+                        {
+                            _w.Sync.NothingPending();
+                        }
+                    }
+                    catch (Exception e) when (e is not OperationCanceledException)
+                    {
+                        // Se vuelve a preguntar en la siguiente.
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         private async Task PollPendingAsync()
@@ -1018,6 +1082,11 @@ public sealed class StateClient
             if (_poll is not null)
             {
                 await _poll.ConfigureAwait(false);
+            }
+
+            if (_resync is not null)
+            {
+                await _resync.ConfigureAwait(false);
             }
 
             _client.DropPending(_w);

@@ -382,6 +382,64 @@ public partial class CorreccionesTests
     }
 
     [BrokerFact]
+    public async Task F_AlCerrarConMensajesAunDeCaminoOtraCopiaLosTomaEnSegundos()
+    {
+        await using var broker = await BrokerAsync();
+        await using var proxy = new RetardoProxy(broker.Port);
+        await using var otro = await FluxBus.ConnectAsync(Opciones(broker));
+        var bus = await FluxBus.ConnectAsync(Opciones(broker) with { Servers = proxy.Url });
+        var deA = 0;
+        await bus.SubscribeAsync(Subject, (_, _, _) =>
+        {
+            Interlocked.Increment(ref deA);
+            return Task.CompletedTask;
+        });
+        for (var i = 0; i < 5; i++)
+        {
+            await otro.PublishAsync(Subject, Pedido(i)); // con esto el lote crece
+        }
+
+        Assert.True(await EsperarAsync(() => deA == 5));
+        await Task.Delay(200);
+        proxy.Retardo = TimeSpan.FromMilliseconds(400);
+        for (var i = 5; i < 15; i++)
+        {
+            await otro.PublishAsync(Subject, Pedido(i));
+        }
+
+        await bus.DisposeAsync();
+        var deB = 0;
+        await using var sub = await otro.SubscribeAsync(Subject, (_, _, _) =>
+        {
+            Interlocked.Increment(ref deB);
+            return Task.CompletedTask;
+        });
+        Assert.True(await EsperarAsync(() => deA + deB == 15, 8), $"A {deA}, B {deB}");
+    }
+
+    [BrokerTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_UnDurableConDosFiltrosOSinNingunoSeRechazaSinTocarlo(bool dos)
+    {
+        await using var broker = await BrokerAsync();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        await bus.PublishAsync(Subject, Pedido());
+        await using var ops = Abrir(broker);
+        var config = new ConsumerConfig(Durable) { AckPolicy = ConsumerConfigAckPolicy.Explicit };
+        if (dos)
+        {
+            config.FilterSubjects = [Subject, "pedidos.pedido.v1.anulado"];
+        }
+
+        await ops.Js.CreateConsumerAsync(Stream, config);
+        await Assert.ThrowsAsync<ConsumerConfigMismatchException>(() => bus.SubscribeAsync(Subject, Nada));
+        var despues = (await ops.InfoAsync()).Config;
+        Assert.Null(despues.FilterSubject);
+        Assert.Equal(dos ? 2 : 0, despues.FilterSubjects?.Count ?? 0);
+    }
+
+    [BrokerFact]
     public async Task F_UnHandlerColgadoNoImpideCerrar()
     {
         await using var broker = await BrokerAsync();

@@ -101,6 +101,7 @@ internal sealed class PullLoop
     private PulledMessage? _active;
     private Request? _request;
     private string? _interrupted;
+    private bool _returning;
     private int _interruptions;
     private long _requests;
     private double? _avgMs;
@@ -255,6 +256,7 @@ internal sealed class PullLoop
         PulledMessage[] devueltos;
         lock (_gate)
         {
+            _returning = true; // lo que llegue a partir de ahora lo devuelve el lector según llega
             devueltos = [.. _held];
             _held.Clear();
         }
@@ -282,6 +284,7 @@ internal sealed class PullLoop
         {
             await foreach (var m in _sub!.Msgs.ReadAllAsync(_closed.Token).ConfigureAwait(false))
             {
+                PulledMessage? sobra = null;
                 lock (_gate)
                 {
                     var code = m.Headers?.Code ?? 0;
@@ -307,7 +310,16 @@ internal sealed class PullLoop
                     else if (m.ReplyTo is not null)
                     {
                         _interruptions = 0;
-                        _held.Enqueue(new PulledMessage(_connection, m));
+                        var pedido = new PulledMessage(_connection, m);
+                        if (_returning)
+                        {
+                            sobra = pedido;
+                        }
+                        else
+                        {
+                            _held.Enqueue(pedido);
+                        }
+
                         if (_request is not null)
                         {
                             _request.LastSeen = Stopwatch.GetTimestamp();
@@ -320,8 +332,16 @@ internal sealed class PullLoop
                     }
                 }
 
+                if (sobra is not null)
+                {
+                    await sobra.NakAsync().ConfigureAwait(false);
+                }
+
                 Signal();
             }
+        }
+        catch (NatsException)
+        {
         }
         catch (OperationCanceledException)
         {

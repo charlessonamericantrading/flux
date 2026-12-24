@@ -246,6 +246,8 @@ public sealed record ConnectOptions
 
     internal TimeSpan DlqBudget { get; init; } = TimeSpan.FromSeconds(15);
 
+    internal TimeSpan SyncPollInterval { get; init; } = TimeSpan.FromSeconds(2);
+
     internal TimeSpan PublishConnectWait { get; init; } = TimeSpan.FromSeconds(5);
 
     internal TimeSpan PublishRepeatMax { get; init; } = TimeSpan.FromSeconds(60);

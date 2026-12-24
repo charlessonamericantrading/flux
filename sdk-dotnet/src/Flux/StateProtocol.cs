@@ -224,23 +224,34 @@ public static partial class StateProtocol
         return $"{baseUrl.TrimEnd('/')}/state/{c.Domain}/{c.Aggregate}/{c.Major}.0.0.json";
     }
 
+    private const int ReplicaMax = 999;
+
     /// <summary>
     /// <c>&lt;servicio&gt;__state_&lt;dom&gt;_&lt;agr&gt;_v&lt;M&gt;</c> y, si filtra por tenant, el sufijo <c>__&lt;tenant&gt;</c>. Los puntos y los
     /// guiones pasan a <c>_</c>; el nombre del servicio conserva los suyos. El tenant va en el nombre porque un durable
     /// compartido reparte los mensajes entre quienes lo usan (A-47).
     /// </summary>
-    public static string DurableName(string service, string contract, string? tenantId = null)
+    public static string DurableName(string service, string contract, string? tenantId = null, int? replica = null)
     {
+        if (replica is < 0 or > ReplicaMax)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(replica), replica,
+                $"`Replica` debe ser un entero de 0 a {ReplicaMax}: es el número de ESTA copia del servicio, distinto en cada una, y va en " +
+                "el nombre de su durable (10-state.md §5.2)");
+        }
+
         Protocol.ValidateService(service);
         var c = ParseContract(contract);
         var baseName = $"{service}__state_{c.Domain.Replace('-', '_')}_{c.Aggregate.Replace('-', '_')}_v{c.Major}";
+        var copia = replica is { } n ? "__R" + n.ToString(System.Globalization.CultureInfo.InvariantCulture) : string.Empty;
         if (tenantId is null)
         {
-            return baseName;
+            return baseName + copia;
         }
 
         AssertTenant(tenantId);
-        return $"{baseName}__{tenantId.Replace('-', '_')}";
+        return $"{baseName}__{tenantId.Replace('-', '_')}{copia}";
     }
 
     /// <summary><c>state.&lt;dom&gt;.&lt;agr&gt;.v&lt;M&gt;.&lt;tenant&gt;.*</c>, o <c>….*.*</c> sin tenant.</summary>
