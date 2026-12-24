@@ -1274,7 +1274,7 @@
       "state": {
         "spec": "specification/10-state.md",
         "evidence": "sdk-files",
-        "$commentEvidence": "Como `security`: cada SDK que la declara cita en `evidence` los ficheros que la ejecutan contra un nats-server real con los permisos exactos de estado que genera gen-acl.mjs; deben existir y, entre todos, nombrar cada codigo de la capacidad (check-sdk-codes.mjs). ADEMAS el arnes cruzado (conformance/cross-sdk.mjs) ejecuta las operaciones state-build, state-tombstone, state-subject y state-dlq contra los vectores de conformance/harness/vectors.json y compara los bytes de cada SDK que declara `state` con los de la referencia (Node); un SDK que la declara y no tiene la operacion FALLA (UNSUPPORTED_OP), y uno que no la declara sale como N/A. Hoy la declaran Node, Rust y PHP.",
+        "$commentEvidence": "Como `security`: cada SDK que la declara cita en `evidence` los ficheros que la ejecutan contra un nats-server real con los permisos exactos de estado que genera gen-acl.mjs; deben existir y, entre todos, nombrar cada codigo de la capacidad (check-sdk-codes.mjs). ADEMAS el arnes cruzado (conformance/cross-sdk.mjs) ejecuta las operaciones state-build, state-tombstone, state-subject y state-dlq contra los vectores de conformance/harness/vectors.json y compara los bytes de cada SDK que declara `state` con los de la referencia (Node); un SDK que la declara y no tiene la operacion FALLA (UNSUPPORTED_OP), y uno que no la declara sale como N/A.",
         "requires": [
           "put-delete-get-watch",
           "byte-exact-envelope-tombstone-dlq",
@@ -1289,7 +1289,7 @@
       "rpc": {
         "spec": "specification/11-request-reply.md",
         "evidence": "sdk-files",
-        "$commentEvidence": "Como `state`: cada SDK que la declara cita en `evidence` los ficheros que la ejecutan contra un nats-server real —dos instancias de quien responde, una sin nadie, una denegada— con los permisos exactos que genera gen-acl.mjs; deben existir y, entre todos, nombrar cada codigo de la capacidad (check-sdk-codes.mjs). ADEMAS el arnes cruzado (conformance/cross-sdk.mjs) ejecuta las operaciones rpc-request, rpc-reply, rpc-error, rpc-operation y rpc-timeout contra los `rpcVectors` de conformance/harness/vectors.json y compara los bytes de cada SDK que declara `rpc` con los de la referencia (Node) y, en los cuatro ejemplos de 11-request-reply.md §3.5, con su SHA-256 y su longitud; un SDK que la declara y no tiene la operacion FALLA (UNSUPPORTED_OP), y uno que no la declara sale como N/A. Hoy la declaran Node, Rust y PHP.",
+        "$commentEvidence": "Como `state`: cada SDK que la declara cita en `evidence` los ficheros que la ejecutan contra un nats-server real —dos instancias de quien responde, una sin nadie, una denegada— con los permisos exactos que genera gen-acl.mjs; deben existir y, entre todos, nombrar cada codigo de la capacidad (check-sdk-codes.mjs). ADEMAS el arnes cruzado (conformance/cross-sdk.mjs) ejecuta las operaciones rpc-request, rpc-reply, rpc-error, rpc-operation y rpc-timeout contra los `rpcVectors` de conformance/harness/vectors.json y compara los bytes de cada SDK que declara `rpc` con los de la referencia (Node) y, en los cuatro ejemplos de 11-request-reply.md §3.5, con su SHA-256 y su longitud; un SDK que la declara y no tiene la operacion FALLA (UNSUPPORTED_OP), y uno que no la declara sale como N/A.",
         "requires": [
           "request-respond",
           "byte-exact-request-reply-error",

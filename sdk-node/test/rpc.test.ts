@@ -1739,12 +1739,14 @@ describe("L3 — la operación se resuelve en el índice `rpc` del bundle (sin r
       await llama.bus.request(OP, { clienteId: EMAIL, totalCents: 99.5 });
       assert.equal(llama.nc.enviadas.length, 1, "warn no detiene la petición");
       assert.equal(llama.metricas.snapshot().counters.get(`flux_rpc_client_requests_total{operation="${OP}",outcome="invalid_schema"}`), 1);
+      assert.equal(llama.metricas.snapshot().counters.get(`flux_rpc_client_requests_total{operation="${OP}",outcome="ok"}`), undefined, "una vez por llamada");
     } finally {
       console.warn = original;
     }
     assert.ok(avisos.length >= 2 && avisos.every((a) => !a.includes(EMAIL)));
-    // dos peticiones llegaron al responder con L3 en `warn` (la entregada a mano y la de `llama`): cada fallo se cuenta
+    // dos peticiones llegaron al responder con L3 en `warn` (la entregada a mano y la de `llama`): una cuenta por petición
     assert.equal(crm.metricas.snapshot().counters.get(`flux_rpc_server_requests_total{operation="${OP}",outcome="invalid_schema"}`), 2);
+    assert.equal(crm.metricas.snapshot().counters.get(`flux_rpc_server_requests_total{operation="${OP}",outcome="ok"}`), undefined);
   });
 
   test("con L3 apagado no se valida nada", async () => {
