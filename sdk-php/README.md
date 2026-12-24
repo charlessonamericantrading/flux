@@ -16,7 +16,7 @@ composer require flux/sdk        # requiere PHP >= 8.2
 
 > ### Estado de verificación
 >
-> ✅ **Suite ejecutada y en verde: 668 tests sin broker (1 omitido) + 169 de integración** (PHP 8.3, PHPUnit 10.5; las 3 de `BasisNatsTransport`, aparte, con un broker abierto).
+> ✅ **Suite ejecutada y en verde: 668 tests sin broker (1 omitido) + 171 de integración** (PHP 8.3, PHPUnit 10.5; las 3 de `BasisNatsTransport`, aparte, con un broker abierto).
 > Cubre naming, envelope, serialización byte a byte, clasificación, firma Ed25519, validación L3, métricas,
 > aislamiento de tenant, el runtime del consumidor y **los vectores de conformidad cruzada** (87 de estado, 100 de
 > petición/respuesta y 93 de «Ajustes», idénticos a los de Node).

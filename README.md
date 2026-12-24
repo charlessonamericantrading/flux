@@ -171,7 +171,7 @@ protocolo a v2.
 | [Java](sdk-java/) | **L3** | 144 | ✅ (Maven en el runner) | `signing` |
 | [.NET](sdk-dotnet/) | **L3** | 189 | ✅ | `signing` |
 | [Rust](sdk-rust/) | L2 | 175 | ✅ (incl. 14 contra NATS real) | `signing` `security` `state` `rpc` |
-| [PHP](sdk-php/) | **L3** | 837 | ✅ incl. 169 contra un NATS real (las de seguridad, con TLS, nkeys y las ACLs generadas) | `signing` `security` `state` `rpc` |
+| [PHP](sdk-php/) | **L3** | 839 | ✅ incl. 171 contra un NATS real (las de seguridad, con TLS, nkeys y las ACLs generadas) | `signing` `security` `state` `rpc` |
 
 Los cinco primeros se compilan y ejecutan en CI en cada push. La suite de conformidad corre
 aparte, contra un NATS real: **14/14**.
