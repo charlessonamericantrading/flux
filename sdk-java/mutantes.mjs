@@ -104,6 +104,8 @@ const MUTANTES = [
   { id: "rpc-peticion-sin-reply-se-ejecuta", que: "atender una petición sin subject de respuesta: una orden que nadie espera se ejecuta a ciegas",
     archivo: "FluxRpc.java", de: "if (reply == null || reply.isEmpty()) {", a: "if (false) {", pruebas: ["RpcIntegrationTest#peticionesQueNoSePuedenAtender"] },
   // ── correcciones 1.1 ──
+  { id: "metricas-de-estado-tragadas", que: "el envoltorio por tenant no reenvia una metrica al sumidero del usuario",
+    archivo: "TenantLabels.java", de: "        sink.stateWrite(contract, outcome);", a: "        ;", pruebas: ["MetricasBusIntegrationTest#lasSeriesDeEstadoYDeRpcLleganAlSumideroDelUsuario"] },
   { id: "firma-de-otro-servicio", que: "aceptar la firma de una clave que no es del servicio de `source`",
     archivo: "Signing.java", de: "if (!keyOwnsSource(keyId, event.source())) {", a: "if (false) {", pruebas: ["FirmaTenantIntegrationTest#enEstadoLaClaveDeOtroServicioEsPoisonYCuentaComoFirma"] },
   { id: "durable-de-otro-subject", que: "usar un durable cuyo filtro es otro subject",
