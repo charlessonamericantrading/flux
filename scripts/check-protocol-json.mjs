@@ -857,6 +857,7 @@ function fallosDeEntrega(doc, emitir = permisosDe) {
   // Pedir y entregar.
   const pu = c.pull ?? {};
   if (!(pu.maxBatch >= 1 && pu.maxBatch <= c.maxAckPending) || pu.initialBatch !== 1 || !(pu.targetBatchMs <= (c.ackWaitSeconds * 1000) / 10)) f.push("consumer.pull: empieza en 1, no pide más que maxAckPending y un lote cabe de sobra en ack_wait");
+  if (!(pu.lostRequestDetectedWithinMs > 0 && pu.lostRequestDetectedWithinMs <= (c.ackWaitSeconds * 1000) / 2)) f.push("consumer.pull.lostRequestDetectedWithinMs: una petición perdida se nota antes de medio ack_wait");
   if (pu.wipCovers !== "every-message-held-by-the-client" || pu.reopenWhenConsumerMissing !== true) f.push("consumer.pull: WIP por todo lo que el cliente tiene, y reabrir si el durable desaparece");
   if (c.startFrom?.default !== c.deliverPolicy || JSON.stringify(c.startFrom?.values) !== '["all","new"]') f.push("consumer.startFrom: `all` (el deliverPolicy canónico) o `new`");
   const orden = c.shutdown?.order ?? [];
@@ -2354,6 +2355,7 @@ let mutacionesEntrega = 0;
     "un evento de 1 MiB exacto": (d) => { d.publish.maxEventBytes = 1048576; },
     "pedir 100 de entrada": (d) => { d.consumer.pull.initialBatch = 100; },
     "un lote que dura ack_wait": (d) => { d.consumer.pull.targetBatchMs = 30000; },
+    "una petición perdida que nadie nota en 30 s": (d) => { d.consumer.pull.lostRequestDetectedWithinMs = 30000; },
     "WIP solo del mensaje en curso": (d) => { d.consumer.pull.wipCovers = "running-handler"; },
     "no reabrir": (d) => { d.consumer.pull.reopenWhenConsumerMissing = false; },
     "otro inicio por defecto": (d) => { d.consumer.startFrom.default = "new"; },
