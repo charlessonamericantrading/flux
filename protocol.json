@@ -365,6 +365,7 @@
       "maxBatch": 100,
       "targetBatchMs": 1000,
       "initialBatch": 1,
+      "lostRequestDetectedWithinMs": 15000,
       "wipCovers": "every-message-held-by-the-client",
       "reopenWhenConsumerMissing": true,
       "spec": "specification/03-delivery.md §2.3",

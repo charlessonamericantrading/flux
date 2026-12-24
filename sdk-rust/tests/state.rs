@@ -22,7 +22,7 @@
 //! Sin binario, los tests se **saltan con un aviso**… salvo que `FLUX_REQUIRE_BROKER=1`: en CI eso
 //! los convierte en un fallo. Un fixture que nadie ejecuta aparenta cobertura.
 //!
-//! Los puertos salen del rango `FLUX_TEST_PORT_BASE` (default 4500) + 50. Se usan hasta 6 a la
+//! Los puertos salen del rango `FLUX_TEST_PORT_BASE` (default 4500) + 100. Se usan hasta 6 a la
 //! vez (el cluster de tres nodos).
 //!
 //! Los siete códigos de estado —`INVALID_STATE_CONTRACT`, `INVALID_TENANT_FOR_STATE`,
@@ -101,7 +101,7 @@ fn free_port() -> u16 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4500);
-    const SPAN: u16 = 50;
+    const SPAN: u16 = 100;
     for _ in 0..SPAN {
         let port = base + NEXT_PORT.fetch_add(1, Ordering::SeqCst) % SPAN;
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
@@ -121,15 +121,25 @@ fn temp_dir(prefijo: &str) -> PathBuf {
     dir
 }
 
+/// ¿Contesta un `nats-server` en `port`? Se exige su saludo: que la conexión se abra no prueba que
+/// sea él, y entonces el primer cliente recibía «connection refused».
+fn saluda(port: u16) -> bool {
+    use std::io::Read;
+    let plazo = Duration::from_millis(500);
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), plazo)
+    else {
+        return false;
+    };
+    let mut saludo = [0u8; 5];
+    c.set_read_timeout(Some(plazo)).is_ok()
+        && c.read_exact(&mut saludo).is_ok()
+        && &saludo == b"INFO "
+}
+
 fn espera_puerto(child: &mut Child, port: u16, dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if std::net::TcpStream::connect_timeout(
-            &([127, 0, 0, 1], port).into(),
-            Duration::from_millis(200),
-        )
-        .is_ok()
-        {
+        if saluda(port) {
             return;
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -245,12 +255,7 @@ impl Cluster {
         }
         for (client, _) in &nodes {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while std::net::TcpStream::connect_timeout(
-                &([127, 0, 0, 1], *client).into(),
-                Duration::from_millis(200),
-            )
-            .is_err()
-            {
+            while !saluda(*client) {
                 assert!(Instant::now() < deadline, "el nodo {client} no arrancó");
                 std::thread::sleep(Duration::from_millis(50));
             }

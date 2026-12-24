@@ -6,7 +6,7 @@
  * `entrega-plazos.test.ts`, que acorta los plazos.
  */
 
-import { after, afterEach, before, describe, test } from "node:test";
+import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { connect as abrir, createServer, type Socket } from "node:net";
@@ -101,16 +101,14 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
     return { l, logger: { warn: (m: string) => void l.push(m), error: (m: string) => void l.push(m) } };
   };
 
-  before(async () => {
+  // Un broker por prueba: borrar y recrear el mismo stream sin pausa devuelve a veces los mensajes viejos (A-279).
+  beforeEach(async () => {
     broker = await startBroker(config);
     nc = await natsConnect({ servers: broker.url });
     jsm = await jetstreamManager(nc);
   });
   afterEach(async () => {
     await Promise.all(abiertos.splice(0).map((b) => b.close().catch(() => {})));
-    for await (const s of jsm.streams.list()) await jsm.streams.delete(s.config.name);
-  });
-  after(async () => {
     await nc?.close();
     await broker?.stop();
   });
@@ -197,10 +195,23 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
 
     const { config: canonica } = await jsm.consumers.info("EVT_PEDIDOS", sub.durable);
     await jsm.consumers.delete("EVT_PEDIDOS", sub.durable);
-    assert.ok(await esperarHasta(() => l.some((m) => m.includes(sub.durable) && /se borró/.test(m)), 3_000), `debe avisar: ${l.join(" | ")}`);
+    // Casi siempre al instante. Si el borrado coincide con una petición nueva, nadie la contesta y lo delata el latido (A-285).
+    const aviso = (m: string) => m.includes(sub.durable) && /se borró|se interrumpió/.test(m);
+    assert.ok(await esperarHasta(() => l.some(aviso), 15_000), `debe avisar: ${l.join(" | ")}`);
     await jsm.consumers.add("EVT_PEDIDOS", canonica);
     await bus.publish(SUBJECT, { i: 2 });
     assert.ok(await esperarHasta(() => vistos.includes(2), 8_000), `debe reanudar en segundos: ${JSON.stringify(vistos)}\n${l.join("\n")}`);
+  });
+
+  test("cada petición lleva latido: una que se pierde sin respuesta se nota en 15 s o menos (A-285)", { timeout: 20_000 }, async () => {
+    const peticiones: { expires: number; idle_heartbeat?: number }[] = [];
+    nc.subscribe("$JS.API.CONSUMER.MSG.NEXT.>", { callback: (_e, m) => void peticiones.push(m.json()) });
+    await nc.flush();
+    const bus = await abrir("facturacion-api");
+    await bus.subscribe(SUBJECT, async () => {});
+    assert.ok(await esperarHasta(() => peticiones.length > 0, 5_000));
+    const latidoMs = (peticiones[0].idle_heartbeat ?? Infinity) / 1e6;
+    assert.ok(3 * latidoMs < 15_000, `con un latido de ${latidoMs} ms tarda ${3 * latidoMs}`); // la librería espera a que falten tres
   });
 
   // ─── parada ────────────────────────────────────────────────────────────────
