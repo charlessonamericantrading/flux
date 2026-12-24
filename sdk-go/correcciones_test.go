@@ -712,7 +712,7 @@ func TestD_UnDurableBorradoSeVuelveAAbrirYSeAvisa(t *testing.T) {
 			if err := js.DeleteConsumer(context.Background(), "EVT_PEDIDOS", durablePedidos); err != nil {
 				t.Fatal(err)
 			}
-			esperaHasta(t, 10*time.Second, "el aviso", func() bool { return log.Contains("se borró") })
+			esperaHasta(t, 20*time.Second, "el aviso", func() bool { return log.Contains("se borró") }) // o el latido (A-285)
 			cfg.DeliverPolicy = jetstream.DeliverNewPolicy
 			if _, err := js.CreateConsumer(context.Background(), "EVT_PEDIDOS", cfg); err != nil {
 				t.Fatal(err)
@@ -735,7 +735,7 @@ func TestD_UnDurableRecreadoConOtroFiltroNoSeReabre(t *testing.T) {
 	if err := js.DeleteConsumer(context.Background(), "EVT_PEDIDOS", durablePedidos); err != nil {
 		t.Fatal(err)
 	}
-	esperaHasta(t, 10*time.Second, "el aviso", func() bool { return log.Contains("se borró") })
+	esperaHasta(t, 20*time.Second, "el aviso", func() bool { return log.Contains("se borró") }) // o el latido (A-285)
 	cfg.FilterSubject = "pedidos.pedido.v1.cancelado"
 	if _, err := js.CreateConsumer(context.Background(), "EVT_PEDIDOS", cfg); err != nil {
 		t.Fatal(err)
