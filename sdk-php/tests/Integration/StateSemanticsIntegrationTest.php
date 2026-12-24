@@ -99,10 +99,7 @@ final class StateSemanticsIntegrationTest extends TestCase
         }
         $this->ops = $this->broker->ops();
         // cada caso parte de un broker sin streams
-        $names = $this->ops->api('$JS.API.STREAM.NAMES')['streams'] ?? [];
-        foreach ($names as $n) {
-            $this->ops->api('$JS.API.STREAM.DELETE.' . $n);
-        }
+        OpenBroker::vaciar($this->ops);
         $this->principal = $this->instance('crm-api');
         $this->rival = $this->instance('crm-rival');
 

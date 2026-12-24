@@ -200,4 +200,16 @@ final class OpenBroker
             }
         }
     }
+
+    /**
+     * Borra todos los streams. La pausa no es de adorno: el broker contesta al borrado antes de terminarlo, y un stream recreado al
+     * momento puede traer los mensajes del anterior (A-279).
+     */
+    public static function vaciar(SocketTransport $ops): void
+    {
+        foreach ($ops->api('$JS.API.STREAM.NAMES')['streams'] ?? [] as $n) {
+            $ops->api('$JS.API.STREAM.DELETE.' . $n);
+        }
+        usleep(100_000);
+    }
 }

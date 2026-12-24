@@ -32,9 +32,7 @@ abstract class CorreccionesTestCase extends TestCase
     protected function setUp(): void
     {
         $this->ops = self::$broker->ops();
-        foreach ($this->ops->api('$JS.API.STREAM.NAMES')['streams'] ?? [] as $n) {
-            $this->ops->api('$JS.API.STREAM.DELETE.' . $n);
-        }
+        OpenBroker::vaciar($this->ops);
         $this->logger = new ArrayLogger();
     }
 
