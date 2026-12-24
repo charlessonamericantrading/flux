@@ -260,6 +260,14 @@ public record FluxEvent(
      * <p>Existe aqui por el mismo motivo que {@link #withDlq}: la unica invocacion del
      * constructor canonico de 24 componentes vive junto a la definicion del record.
      */
+    FluxEvent withData(JsonNode other) {
+        return new FluxEvent(specversion, id, source, type, time, datacontenttype, dataschema,
+                aggregateId, correlationid, tenantid, producerversion, dataclassification,
+                causationid, partitionkey, traceparent, tracestate,
+                signkeyid, signature,
+                dlqreason, dlqattempts, dlqconsumer, dlqerror, dlqtime, other);
+    }
+
     FluxEvent withSigning(String keyId, String sig) {
         return new FluxEvent(specversion, id, source, type, time, datacontenttype, dataschema,
                 aggregateId, correlationid, tenantid, producerversion, dataclassification,

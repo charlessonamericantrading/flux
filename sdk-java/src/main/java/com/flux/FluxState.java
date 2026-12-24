@@ -1089,12 +1089,17 @@ public final class FluxState {
                         : StateEnvelope.buildUnreadableDlqEvent(contract, msgTenant, key, revision, bus.source, o.version,
                                 Protocol.uuidV7(), Envelope.formatTime(Instant.now()), schemaForSafe(contract), reason, attempt, durable,
                                 dlqerror, dlqtime);
-                bus.jetStream.publish(StateEnvelope.dlqSubject(contract), Envelope.serialize(dlqEvent),
-                        io.nats.client.PublishOptions.builder().messageId("dlq-" + dlqEvent.id() + "-" + durable + "-" + revision).build());
-            } catch (Exception dlqError) {
-                // NO se hace term(): terminar aqui borraria la entrada sin haberla guardado en ningun sitio.
-                log(System.Logger.Level.ERROR, "no se pudo publicar en la DLQ de estado para " + subjectLabel + " (clave " + key + "): "
-                        + dlqError + ". El mensaje NO se termina; se reentregara.");
+                byte[] body = Envelope.serialize(dlqEvent);
+                String msgId = Dlq.msgId(dlqEvent.id(), durable, revision);
+                // NO se hace term() sin guardarla: borraria la entrada sin dejarla en ningun sitio.
+                if (!Dlq.store(() -> bus.jetStream.publish(StateEnvelope.dlqSubject(contract), body,
+                                io.nats.client.PublishOptions.builder().messageId(msgId).build()),
+                        "de estado para " + subjectLabel + " (clave " + key + ")", attempt, () -> stopped, bus::log)) {
+                    return;
+                }
+            } catch (RuntimeException dlqError) {
+                log(System.Logger.Level.ERROR, "no se pudo construir la entrada de la DLQ de estado para " + subjectLabel + " (clave "
+                        + key + "): " + dlqError + ". El mensaje NO se termina.");
                 return;
             }
 

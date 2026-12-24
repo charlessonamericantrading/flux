@@ -53,6 +53,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import javax.net.ssl.SSLContext;
 
 /**
@@ -557,10 +559,11 @@ public final class FluxBus implements AutoCloseable {
         private final MessageConsumer consumer;
         /** {@code null} si el sondeo esta desactivado. Ver {@link #startPendingPoll}. */
         private final ScheduledFuture<?> pendingPoll;
-        private volatile boolean stopped;
+        private final AtomicBoolean stopped;
 
         private Subscription(String subject, String durable, MessageConsumer consumer,
-                             ScheduledFuture<?> pendingPoll) {
+                             ScheduledFuture<?> pendingPoll, AtomicBoolean stopped) {
+            this.stopped = stopped;
             this.subject = subject;
             this.durable = durable;
             this.consumer = consumer;
@@ -580,10 +583,9 @@ public final class FluxBus implements AutoCloseable {
          * eso es correcto, y es exactamente el caso que cubre la idempotencia.
          */
         public void unsubscribe() {
-            if (stopped) {
+            if (!stopped.compareAndSet(false, true)) {
                 return;
             }
-            stopped = true;
             if (pendingPoll != null) {
                 pendingPoll.cancel(false);
             }
@@ -1040,7 +1042,7 @@ public final class FluxBus implements AutoCloseable {
         if (signer != null) {
             event = signer.sign(event);
         }
-        byte[] payload = Envelope.serialize(event);
+        byte[] payload = Envelope.serialize(event, Protocol.MAX_EVENT_BYTES);
 
         try {
             // messageId pone la cabecera Nats-Msg-Id. Deduplica reintentos de PUBLICACION
@@ -1184,9 +1186,10 @@ public final class FluxBus implements AutoCloseable {
 
             ConsumerContext consumerContext = api(List.of("$JS.API.CONSUMER.INFO." + stream + "." + durable), null,
                     () -> jetStream.getConsumerContext(stream, durable));
+            AtomicBoolean stopped = new AtomicBoolean();
             MessageConsumer consumer = consumerContext.consume(msg -> {
                 try {
-                    dispatch(msg, subject, durable, handler, tenantFilter);
+                    dispatch(msg, subject, durable, handler, tenantFilter, stopped::get);
                 } catch (Throwable t) {
                     // Sin este catch, un fallo inesperado del despacho —por ejemplo que la
                     // publicacion en la DLQ falle— sube a la libreria y puede detener la
@@ -1201,7 +1204,7 @@ public final class FluxBus implements AutoCloseable {
             });
 
             Subscription subscription =
-                    new Subscription(subject, durable, consumer, startPendingPoll(stream, subject, durable));
+                    new Subscription(subject, durable, consumer, startPendingPoll(stream, subject, durable), stopped);
             subscriptions.add(subscription);
             return subscription;
         } catch (PermissionDeniedException | NotProvisionedException e) {
@@ -1525,9 +1528,10 @@ public final class FluxBus implements AutoCloseable {
     }
 
     private void dispatch(io.nats.client.Message msg, String subject, String durable,
-                          Handler handler, String tenantFilter) {
+                          Handler handler, String tenantFilter, BooleanSupplier stopped) {
         // deliveredCount empieza en 1 en la primera entrega, no en 0.
         int attempt = 1;
+        long sequence = 0;
         try {
             io.nats.client.impl.NatsJetStreamMetaData meta = msg.metaData();
             long delivered = meta.deliveredCount();
@@ -1542,6 +1546,7 @@ public final class FluxBus implements AutoCloseable {
             // muere dejan de llegar mensajes, y una metrica alimentada solo desde aqui se
             // queda PLANA en su ultimo valor en vez de crecer — que es exactamente lo
             // contrario de la senal que hace falta (08-observability.md §2.3).
+            sequence = meta.streamSequence();
             metrics.consumerPending(subject, durable, meta.pendingCount());
         } catch (RuntimeException e) {
             // Un mensaje sin metadatos de JetStream no deberia llegar aqui; si llega, se
@@ -1555,7 +1560,7 @@ public final class FluxBus implements AutoCloseable {
         try {
             event = Envelope.parseEvent(msg.getData());
         } catch (RuntimeException e) {
-            handlePoison(subject, durable, msg, e);
+            handlePoison(subject, durable, msg, e, attempt, sequence, stopped);
             return;
         }
 
@@ -1640,17 +1645,12 @@ public final class FluxBus implements AutoCloseable {
                     ? FluxEvent.DlqReason.RETRYABLE // agoto los reintentos
                     : classification.errorClass().toDlqReason();
 
-            try {
-                sendToDlq(subject, event, durable, attempt, reason,
-                        classification.code() + ": " + messageOf(handlerError));
-            } catch (Exception dlqError) {
-                // NO se hace term(): terminar aqui borraria el evento sin haberlo guardado
-                // en ningun sitio. Se deja reentregar — es preferible reprocesar un evento
-                // que perderlo sin rastro. La causa suele ser un problema del broker, no del
-                // evento.
-                log(System.Logger.Level.ERROR, "no se pudo publicar en la DLQ para " + subject
-                        + " (evento " + event.id() + "): " + dlqError
-                        + ". El mensaje NO se termina; se reentregara.");
+            // Sin guardarlo no hay term(): terminar borraria el evento sin que este en ningun sitio — 04-errors.md §3.1.
+            long seq = sequence;
+            int attempts = attempt;
+            String error = classification.code() + ": " + messageOf(handlerError);
+            if (!Dlq.store(() -> sendToDlq(subject, event, durable, seq, attempts, reason, error),
+                    "para " + subject + " (evento " + event.id() + ")", attempt, stopped, this::log)) {
                 return;
             }
 
@@ -1819,7 +1819,7 @@ public final class FluxBus implements AutoCloseable {
     }
 
     private void handlePoison(String subject, String durable, io.nats.client.Message msg,
-                              RuntimeException error) {
+                              RuntimeException error, int attempt, long sequence, BooleanSupplier stopped) {
         if (options.onPoison != null) {
             options.onPoison.onPoison(new PoisonInfo(subject, error, msg.getData()));
         }
@@ -1827,30 +1827,28 @@ public final class FluxBus implements AutoCloseable {
         // nunca el mensaje: un mensaje lleva ids y timestamps y su cardinalidad infinita
         // tumba el almacenamiento de metricas — 08-observability.md §2.2.
         String code = error instanceof FluxErrors.PoisonException poison ? poison.code() : "POISON";
-        metrics.eventConsumed(subject, durable, consumeOutcome(FluxEvent.DlqReason.POISON, code));
-        metrics.eventDlq(subject, durable, FluxEvent.DlqReason.POISON, code);
         log(System.Logger.Level.ERROR, "POISON en " + subject + ": " + error.getMessage());
-        try {
-            sendRawToDlq(subject, msg.getData(), durable, messageOf(error));
-        } catch (Exception e) {
-            // Igual que en el despacho: no se termina lo que no se ha llegado a guardar.
-            log(System.Logger.Level.ERROR, "no se pudo guardar el POISON de " + subject
-                    + " en la DLQ; se reentregara: " + e);
+        // Igual que en el despacho: no se termina ni se cuenta lo que no se ha llegado a guardar.
+        if (!Dlq.store(() -> sendRawToDlq(subject, msg.getData(), durable, sequence, attempt, messageOf(error)),
+                "el POISON de " + subject + " (secuencia " + sequence + ")", attempt, stopped, this::log)) {
             return;
         }
+        metrics.eventConsumed(subject, durable, consumeOutcome(FluxEvent.DlqReason.POISON, code));
+        metrics.eventDlq(subject, durable, FluxEvent.DlqReason.POISON, code);
         msg.term();
     }
 
     /** Publica el CloudEvent original integro mas las extensiones {@code dlq*}. */
-    private void sendToDlq(String subject, FluxEvent event, String consumer, int attempts,
+    private void sendToDlq(String subject, FluxEvent event, String consumer, long sequence, int attempts,
                            FluxEvent.DlqReason reason, String errorText)
             throws IOException, JetStreamApiException {
         FluxEvent dlqEvent = Envelope.toDlqEvent(event,
                 new Envelope.DlqInfo(reason, attempts, consumer, errorText));
         // El msgID incluye el consumidor: dos consumidores distintos del mismo evento
         // producen dos entradas de DLQ, y son dos hechos distintos.
-        publishDlq(subject, dlqEvent.dataclassification(), Envelope.serialize(dlqEvent),
-                "dlq-" + event.id() + "-" + consumer);
+        publishDlq(subject, dlqEvent.dataclassification(),
+                Dlq.fit(dlqEvent, Protocol.streamName(Protocol.parseSubject(subject).domain()), sequence),
+                Dlq.msgId(event.id(), consumer, sequence));
     }
 
     /** La copia de la DLQ caduca como el evento: 90 dias de un dato que se prometio borrar a los 7 es la misma fuga. */
@@ -1915,7 +1913,7 @@ public final class FluxBus implements AutoCloseable {
      * en un envelope sintetico del dominio {@code system}. Es la unica excepcion a la regla
      * de "el mensaje de DLQ es el original integro": no habia original que preservar.
      */
-    private void sendRawToDlq(String subject, byte[] raw, String consumer, String errorText)
+    private void sendRawToDlq(String subject, byte[] raw, String consumer, long sequence, int attempts, String errorText)
             throws IOException, JetStreamApiException {
         String id = Protocol.uuidV7();
         String now = Envelope.formatTime(Instant.now());
@@ -1944,10 +1942,12 @@ public final class FluxBus implements AutoCloseable {
                 // Lleva el cuerpo entero: hereda lo que diga de si mismo.
                 .dataClassification(declaredClassification(raw))
                 .build()
-                .withDlq(FluxEvent.DlqReason.POISON, 1, consumer,
+                .withDlq(FluxEvent.DlqReason.POISON, attempts, consumer,
                         Envelope.truncate(errorText, 1024), now);
 
-        publishDlq(subject, envelope.dataclassification(), Envelope.serialize(envelope), "poison-" + id);
+        // El `id` es nuevo en cada intento: la identidad del mensaje es su secuencia, y con ella un reintento no lo duplica.
+        publishDlq(subject, envelope.dataclassification(), Envelope.serialize(envelope),
+                "poison-" + Protocol.streamName(Protocol.parseSubject(subject).domain()) + "-" + consumer + "-" + sequence);
     }
 
     // ─── provision de streams ────────────────────────────────────────────────

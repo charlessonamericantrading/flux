@@ -48,6 +48,9 @@ public final class Protocol {
      */
     public static final int MAX_MESSAGE_BYTES = 1_048_576;
 
+    /** Lo que admite {@code publish()}: 1 MiB menos el sitio de las extensiones {@code dlq*} (A-268). */
+    public static final int MAX_EVENT_BYTES = 1_040_384;
+
     /** La cabecera con la que el broker borra un mensaje antes que el resto del stream — 06-security.md §5. */
     public static final String TTL_HEADER = "Nats-TTL";
 

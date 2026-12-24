@@ -527,10 +527,15 @@ public final class Envelope {
      * payload exceeded", que no dice que hacer al respecto — 01-envelope.md §6.
      */
     public static byte[] serialize(FluxEvent event) {
+        return serialize(event, Protocol.MAX_MESSAGE_BYTES);
+    }
+
+    static byte[] serialize(FluxEvent event, int limit) {
         byte[] bytes = serializeUnbounded(event);
-        if (bytes.length > Protocol.MAX_MESSAGE_BYTES) {
+        if (bytes.length > limit) {
             throw new EnvelopeException("evento de " + bytes.length + " bytes supera el limite de "
-                    + Protocol.MAX_MESSAGE_BYTES + " (1 MiB). Aplica claim-check: sube el contenido a "
+                    + limit + (limit == Protocol.MAX_MESSAGE_BYTES ? " (1 MiB)" : " (1 MiB menos el sitio de las extensiones dlq*)")
+                    + ". Aplica claim-check: sube el contenido a "
                     + "almacenamiento de objetos y publica {uri, sha256, bytes} en su lugar "
                     + "(01-envelope.md §6). El sha256 no es decorativo: sin el, el consumidor no puede "
                     + "distinguir \"aun no replicado\" de \"fue sustituido\"");
