@@ -1764,7 +1764,7 @@ public final class FluxBus implements AutoCloseable {
             return null;
         }
         try {
-            validator.check(event, subject);
+            validator.read(event, subject);
             return null;
         } catch (RuntimeException e) {
             return e;

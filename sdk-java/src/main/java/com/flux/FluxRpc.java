@@ -440,13 +440,16 @@ public final class FluxRpc {
         // 5. Una respuesta: con L3, `data` contra el esquema de la respuesta; se devuelve el `data`.
         Validation.Validator v = bus.validator;
         if (v != null) {
-            FluxEvent candidate = event.withSchemaAndData(p.replyUri, event.data());
-            RuntimeException failure = v.failure(candidate, p.operation);
+            // El esquema que declara la respuesta, si es de esta operacion: quien responde puede ir un MINOR por delante
+            // (05-compatibility.md §2). Si declara otra cosa, el que se espera.
+            FluxEvent candidate = event.withSchemaAndData(
+                    sameSchemaFamily(event.dataschema(), p.replyUri) ? event.dataschema() : p.replyUri, event.data());
+            RuntimeException failure = v.readFailure(candidate, p.operation);
             if (failure != null) {
                 if (v.mode() == Validation.Mode.STRICT) {
                     throw asRpcSchemaError(failure, "respuesta", p.operation);
                 }
-                v.check(candidate, p.operation);
+                v.read(candidate, p.operation);
                 bus.metrics.rpcClientRequest(p.operation, MetricsSink.RpcClientOutcome.INVALID_SCHEMA);
             }
         }
@@ -1249,4 +1252,11 @@ public final class FluxRpc {
         }
         return null;
     }
+    /** Dos versiones del mismo contrato y mayor: {@code …/reply/1.2.0.json} y {@code …/reply/1.0.0.json}. */
+    static boolean sameSchemaFamily(String a, String b) {
+        String version = "(/[0-9]+)\\.[0-9]+\\.[0-9]+\\.json$";
+        return a != null && b != null && a.matches(".+" + version) && b.matches(".+" + version)
+                && a.replaceFirst(version, "$1").equals(b.replaceFirst(version, "$1"));
+    }
+
 }

@@ -1182,8 +1182,8 @@ public final class FluxState {
         d.signatureWarning = bus.verify(event);
 
         // 5. Si hay L3 al consumir: `data` contra su esquema.
-        if (bus.validateOnConsume) {
-            validate(event, subject);
+        if (bus.validateOnConsume && bus.validator != null) {
+            bus.validator.read(event, subject);
         }
         d.entry = new Entry(key, tenant, deleted, deleted ? null : event.data(), aggregateVersion, revision);
         return d;

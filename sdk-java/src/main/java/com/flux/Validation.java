@@ -165,6 +165,19 @@ public final class Validation {
             }
         }
 
+        /**
+         * {@link #check} para lo que se LEE (un evento, un estado, la respuesta de una peticion): un MINOR que el bundle no
+         * tiene se valida con el mas alto de su mayor en modo lector — 05-compatibility.md §2.
+         */
+        default void read(FluxEvent event, String subject) {
+            check(event, subject);
+        }
+
+        /** {@link #failure} para lo que se lee; ver {@link #read}. */
+        default RuntimeException readFailure(FluxEvent event, String subject) {
+            return failure(event, subject);
+        }
+
         /** El modo con el que se creo. */
         default Mode mode() {
             return Mode.STRICT;
