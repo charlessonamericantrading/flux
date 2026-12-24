@@ -185,13 +185,13 @@ sobre un `nats-server` real con la configuración segura. Se publica lo que sale
 
 | SDK | Nivel | Tests | Verificado | Capacidades |
 |---|---|---|---|---|
-| [Node / TypeScript](sdk-node/) | **L3** | 105 | ✅ | `signing` `security` `state` `rpc` |
-| [Python](sdk-python/) | **L3** | 205 | ✅ | `signing` |
-| [Go](sdk-go/) | **L3** | 206 | ✅ (también con `-race`; incl. los de integración contra NATS real) | `signing` `security` `state` `rpc` |
-| [Java](sdk-java/) | **L3** | 319 | ✅ (Maven en el runner; incl. integración contra NATS real) | `signing` `security` `state` `rpc` |
-| [.NET](sdk-dotnet/) | **L3** | 707 | ✅ (incl. INTEG contra NATS real con permisos generados) | `signing` `security` `state` `rpc` |
-| [Rust](sdk-rust/) | L2 | 175 | ✅ (incl. 14 contra NATS real) | `signing` `security` `state` `rpc` |
-| [PHP](sdk-php/) | **L3** | 839 | ✅ incl. 171 contra un NATS real (las de seguridad, con TLS, nkeys y las ACLs generadas) | `signing` `security` `state` `rpc` |
+| [Node / TypeScript](sdk-node/) | **L3** | 779 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
+| [Python](sdk-python/) | **L3** | 354 | ✅ incl. integración contra NATS real | `signing` |
+| [Go](sdk-go/) | **L3** | 245 | ✅ incl. integración contra NATS real (también con `-race`) | `signing` `security` `state` `rpc` |
+| [Java](sdk-java/) | **L3** | 372 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
+| [.NET](sdk-dotnet/) | **L3** | 724 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
+| [Rust](sdk-rust/) | **L3** con la feature `validation` (L2 sin ella) | 528 con `--all-features` (452 sin features) | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
+| [PHP](sdk-php/) | **L3** | 860 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
 
 Los siete tienen su job en CI (`.github/workflows/spec.yml`), con un NATS real y sin permitir que una prueba se
 salte por no encontrarlo. Otro job, `cross-sdk`, compara los siete byte a byte. Los recuentos son los de una
