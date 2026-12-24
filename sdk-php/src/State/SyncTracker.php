@@ -38,6 +38,14 @@ final class SyncTracker
         ($this->fire)();
     }
 
+    /** El broker dice que no queda nada pendiente ni en vuelo (lo terminó otra copia). Con un handler propio en curso, aún no. */
+    public function nothingPending(): void
+    {
+        if ($this->inflight === 0) {
+            $this->immediate();
+        }
+    }
+
     /** Una entrega empieza. `$pending` es lo que quedaba por entregar tras ella (0 = la última de la foto: A-35). */
     public function started(?int $pending): void
     {

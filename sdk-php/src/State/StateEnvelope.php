@@ -190,22 +190,35 @@ final class StateEnvelope
         return rtrim($base, '/') . "/state/{$c->domain}/{$c->aggregate}/{$c->major}.0.0.json";
     }
 
+    /** El mayor número de réplica de un `watch` — 02-naming.md §4.1. */
+    public const REPLICA_MAX = 999;
+
     /**
      * `<servicio>__state_<dom>_<agr>_v<M>` y, si filtra por tenant, el sufijo `__<tenant>`. Los puntos y los guiones pasan a
      * `_`. El tenant va en el nombre porque **un durable compartido reparte los mensajes entre quienes lo usan** (A-47).
      */
-    public static function durableName(string $service, string $contract, ?string $tenantId = null): string
+    public static function durableName(string $service, string $contract, ?string $tenantId = null, ?int $replica = null): string
     {
         Protocol::assertServiceName($service);
         $c = self::parseContract($contract);
         // El servicio conserva sus guiones (`tienda-web__…`); lo que viene después, no.
         $base = "{$service}__state_" . str_replace('-', '_', $c->domain) . '_' . str_replace('-', '_', $c->aggregate) . "_v{$c->major}";
-        if ($tenantId === null) {
+        if ($tenantId !== null) {
+            self::assertTenant($tenantId);
+            $base .= '__' . str_replace('-', '_', $tenantId);
+        }
+        if ($replica === null) {
             return $base;
         }
-        self::assertTenant($tenantId);
+        if ($replica < 0 || $replica > self::REPLICA_MAX) {
+            throw new \InvalidArgumentException(
+                '`replica` debe ser un entero de 0 a ' . self::REPLICA_MAX . " y es {$replica}: es el número de ESTA copia del servicio, "
+                . 'distinto en cada una, y va en el nombre de su durable (10-state.md §5.2).'
+            );
+        }
 
-        return $base . '__' . str_replace('-', '_', $tenantId);
+        // Mayúscula para que no se confunda con un tenant.
+        return "{$base}__R{$replica}";
     }
 
     /** `state.<dom>.<agr>.v<M>.<tenant>.*`, o `….*.*` sin tenant. */

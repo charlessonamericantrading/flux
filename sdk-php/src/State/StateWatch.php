@@ -14,6 +14,8 @@ final class StateWatch
 {
     public bool $active = true;
     /** El durable se borró bajo el watch (`flux state resync`): se reabre el consumo cuando exista de nuevo. */
+    public float $nextSyncPoll = 0.0;
+
     public function __construct(
         public readonly string $contract,
         public readonly ?string $tenantId,

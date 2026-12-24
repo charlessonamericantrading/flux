@@ -67,6 +67,8 @@ final class StateClient
     private array $dlqChecked = [];
     private readonly PendingSum $pending;
 
+    private const SYNC_POLL_MS = 2_000;
+
     public function __construct(
         private readonly ?StateTransport $transport,
         private readonly ConnectOptions $options,
@@ -322,7 +324,13 @@ final class StateClient
      * @param (callable():void)|null $onSynced Se invoca UNA vez por `watch()` —no una por reconexión, ni tras un `resync`— cuando el handler
      *        ya ha procesado todo lo que había pendiente al abrirlo. Con el contrato vacío (o el durable al día), de inmediato.
      */
-    public function watch(string $contract, callable $handler, ?string $tenantId = null, ?callable $onSynced = null): StateWatch
+    public function watch(
+        string $contract,
+        callable $handler,
+        ?string $tenantId = null,
+        ?callable $onSynced = null,
+        ?int $replica = null,
+    ): StateWatch
     {
         $c = StateEnvelope::parseContract($contract);
         $tenant = $this->watchTenant($tenantId);
@@ -330,7 +338,7 @@ final class StateClient
             throw new TenantIsolationException("state.{$c->name}", 'no hay tenantId ni en connect() ni en watch()');
         }
         $stream = StateEnvelope::streamName($c->domain);
-        $durable = StateEnvelope::durableName($this->options->service, $c->name, $tenant);
+        $durable = StateEnvelope::durableName($this->options->service, $c->name, $tenant, $replica);
 
         // El SDK comprueba la DLQ al ARRANCAR, no cuando llega el primer mensaje envenenado.
         $this->ensureStateDlq($c->domain);
@@ -395,6 +403,7 @@ final class StateClient
             if (!$w->active) {
                 continue;
             }
+            $this->pollSynced($w);
             if (!$w->reopen->ready()) {
                 continue;
             }
@@ -424,6 +433,26 @@ final class StateClient
     }
 
     /** ¿Hay algún `watch` activo? */
+    /**
+     * Si lo pendiente al abrir lo tiene otra copia, a esta no le llegará ninguna entrega con `pending == 0`: se pregunta cada
+     * poco hasta estar al día (10-state.md §5.5, punto 4).
+     */
+    private function pollSynced(StateWatch $w): void
+    {
+        if ($w->sync->isDone() || microtime(true) < $w->nextSyncPoll) {
+            return;
+        }
+        $w->nextSyncPoll = microtime(true) + self::SYNC_POLL_MS / 1000;
+        try {
+            $info = $this->t()->consumerInfo($w->stream, $w->durable);
+        } catch (\Throwable) {
+            return; // quien avisa de un consumo interrumpido es el pull
+        }
+        if ($info !== null && $info['numPending'] === 0 && $info['numAckPending'] === 0) {
+            $w->sync->nothingPending();
+        }
+    }
+
     public function hasActiveWatches(): bool
     {
         foreach ($this->watches as $w) {
@@ -618,7 +647,7 @@ final class StateClient
      * Lo que comprueba el SDK al consumir, en el orden de 10-state.md §5.4. Lo que falla **nunca** se aplica y **nunca** llega al handler.
      * `$holder` se rellena en cuanto el sobre es un CloudEvent válido, para que la DLQ pueda partir de él.
      *
-     * @return array{event:FluxEvent,entry:StateEntry,signatureWarning:bool}
+     * @return array{event:FluxEvent,entry:StateEntry}
      */
     private function decode(string $bytes, string $contract, string $tenant, string $key, int $revision, string $subject, ?FluxEvent &$holder = null, bool &$warning = false): array
     {
