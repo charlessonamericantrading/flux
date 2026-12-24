@@ -32,10 +32,10 @@ _NOT_SENT: Final = (
     nats.errors.ConnectionDrainingError,
 )
 #: El mensaje nunca podrá enviarse.
-_UNSENDABLE: Final = (
-    nats.errors.MaxPayloadError,
-    nats.errors.BadSubjectError,
-    nats.errors.BadHeaderError,
+_UNSENDABLE: Final = tuple(
+    getattr(nats.errors, nombre)
+    for nombre in ("MaxPayloadError", "BadSubjectError", "BadHeaderError")
+    if hasattr(nats.errors, nombre)  # `BadHeaderError` no está en todas las versiones
 )
 
 

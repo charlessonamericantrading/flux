@@ -10,9 +10,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "UNLICENSED" }
 dependencies = [
-    # 2.6 es el mínimo con `backoff` en ConsumerConfig y `nak(delay=…)`: sin ambos no
-    # se puede implementar el backoff canónico de 03-delivery.md §2.
-    "nats-py>=2.6",
+    # 2.12 es el primero con el que pasa la suite: antes, `StreamConfig` no tiene `allow_msg_ttl`
+    # (06-security.md §5) o falla `publish`. Probado con 2.12, 2.14, 2.16 y 2.17.
+    "nats-py>=2.12",
 ]
 
 [project.optional-dependencies]
