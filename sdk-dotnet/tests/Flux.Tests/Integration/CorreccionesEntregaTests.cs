@@ -139,7 +139,10 @@ public partial class CorreccionesTests
         {
             await foreach (var m in espia.Msgs.ReadAllAsync())
             {
-                peticiones.Enqueue(m.Data!);
+                if (m.Data!.Length > 1) // el pull mal formado a propósito que comprueba el permiso
+                {
+                    peticiones.Enqueue(m.Data);
+                }
             }
         });
         await ops.Nc.PingAsync();
