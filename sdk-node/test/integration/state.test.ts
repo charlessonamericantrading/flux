@@ -244,11 +244,29 @@ describeBroker("SDK Node: estado replicado bajo ACL exacta", () => {
     return bus;
   }
 
+  /**
+   * Crea un durable que se acaba de borrar. nats-server 2.14.5 contesta al borrado sin esperar a la escritura de estado que tenga a
+   * medias, y esa escritura y la del durable nuevo comparten el fichero temporal: una de cada ~10 000 veces la creación falla con 10012
+   * «rename …o.dat.tmp …: no such file or directory» y el durable NO queda creado (Apéndice A, A-328). Se repite SOLO ese error.
+   */
+  async function recrear(config: Parameters<JetStreamManager["consumers"]["add"]>[1]): Promise<void> {
+    for (let intento = 1; ; intento++) {
+      try {
+        await jsm.consumers.add(STREAM, config);
+        return;
+      } catch (e) {
+        const carrera = (e as { code?: number }).code === 10012 && String((e as Error).message).includes("no such file or directory");
+        if (!carrera || intento >= 5) throw e;
+        await new Promise((r) => setTimeout(r, 20 * intento));
+      }
+    }
+  }
+
   /** Lo que `flux provision` hará: el durable del observador con la config canónica y `last_per_subject`. */
   async function provisionar(service: string, tenant?: string, extra: Record<string, unknown> = {}): Promise<string> {
     const durable = durableDeEstado(service, C, tenant);
     await jsm.consumers.delete(STREAM, durable).catch(() => {});
-    await jsm.consumers.add(STREAM, {
+    await recrear({
       durable_name: durable,
       filter_subject: `state.${C}.${tenant ?? "*"}.*`,
       deliver_policy: DeliverPolicy.LastPerSubject,
@@ -1045,7 +1063,7 @@ describeBroker("SDK Node: estado replicado bajo ACL exacta", () => {
     // alguien lo recrea con el filtro de TODOS los tenants
     const durable = durableDeEstado("tienda-web", C, "acme");
     await jsm.consumers.delete(STREAM, durable);
-    await jsm.consumers.add(STREAM, {
+    await recrear({
       durable_name: durable,
       filter_subject: `state.${C}.*.*`,
       deliver_policy: DeliverPolicy.LastPerSubject,

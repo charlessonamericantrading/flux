@@ -6,6 +6,9 @@ package com.flux;
 
 import static org.junit.jupiter.api.Assertions.fail;
 
+import io.nats.client.JetStreamApiException;
+import io.nats.client.JetStreamManagement;
+import io.nats.client.api.ConsumerConfiguration;
 import java.util.List;
 import java.util.ResourceBundle;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -44,6 +47,27 @@ final class TestSupport {
         /** Las lineas de nivel ERROR o WARNING que contienen {@code text}. */
         List<String> containing(String text) {
             return lines.stream().filter(l -> l.contains(text)).toList();
+        }
+    }
+
+    /**
+     * Crea un durable que se acaba de borrar. nats-server 2.14.5 contesta al borrado sin esperar a la escritura de estado que tenga a
+     * medias, y esa escritura y la del durable nuevo comparten el fichero temporal: una de cada ~10 000 veces la creacion falla con
+     * 10012 «rename …o.dat.tmp …: no such file or directory» y el durable NO queda creado (Apendice A, A-328). Se repite SOLO ese
+     * error, y pocas veces: cualquier otro sale tal cual. {@code flux state resync} hace lo mismo.
+     */
+    static void recreateConsumer(JetStreamManagement jsm, String stream, ConsumerConfiguration config) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                jsm.addOrUpdateConsumer(stream, config);
+                return;
+            } catch (JetStreamApiException e) {
+                boolean race = e.getApiErrorCode() == 10012 && String.valueOf(e.getMessage()).contains("no such file or directory");
+                if (!race || attempt >= 5) {
+                    throw e;
+                }
+                Thread.sleep(20L * attempt);
+            }
         }
     }
 

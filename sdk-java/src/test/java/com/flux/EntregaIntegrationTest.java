@@ -4,6 +4,7 @@
 package com.flux;
 
 import static com.flux.TestSupport.await;
+import static com.flux.TestSupport.recreateConsumer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -203,7 +204,7 @@ class EntregaIntegrationTest {
                 if (!filtros.isEmpty()) {
                     c.filterSubjects(filtros);
                 }
-                b.jsm.addOrUpdateConsumer("EVT_PEDIDOS", c.build());
+                recreateConsumer(b.jsm, "EVT_PEDIDOS", c.build());
                 assertEquals(filtros.size(), b.consumer("EVT_PEDIDOS", durable).getConsumerConfiguration()
                         .getFilterSubjects() == null ? 0
                         : b.consumer("EVT_PEDIDOS", durable).getConsumerConfiguration().getFilterSubjects().size());

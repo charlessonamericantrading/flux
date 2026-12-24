@@ -10,6 +10,7 @@
 package com.flux;
 
 import static com.flux.TestSupport.await;
+import static com.flux.TestSupport.recreateConsumer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -103,7 +104,7 @@ class StateIntegrationTest {
             } catch (Exception notThere) {
                 // ya no estaba
             }
-            jsm.addOrUpdateConsumer(STREAM, e.getValue());
+            recreateConsumer(jsm, STREAM, e.getValue());
         }
     }
 
@@ -656,7 +657,7 @@ class StateIntegrationTest {
             } catch (Exception notThere) {
                 // ya no estaba
             }
-            jsm.addOrUpdateConsumer(STREAM, e.getValue());
+            recreateConsumer(jsm, STREAM, e.getValue());
         }
     }
 
@@ -779,7 +780,7 @@ class StateIntegrationTest {
         jsm.deleteConsumer(STREAM, INFORMES_DURABLE);
         ConsumerConfiguration otro = ConsumerConfiguration.builder(PROVISIONED.get(INFORMES_DURABLE))
                 .filterSubject("state.clientes.cliente.v1.globex.*").build();
-        jsm.addOrUpdateConsumer(STREAM, otro);
+        recreateConsumer(jsm, STREAM, otro);
         try (FluxBus informes = connect("informes-api")) {
             ConsumerConfigMismatchException e = assertThrows(ConsumerConfigMismatchException.class,
                     () -> informes.state().watch(CONTRACT, (ctx, entry, d) -> { }));
@@ -788,7 +789,7 @@ class StateIntegrationTest {
         jsm.deleteConsumer(STREAM, INFORMES_DURABLE);
         ConsumerConfiguration politica = ConsumerConfiguration.builder(PROVISIONED.get(INFORMES_DURABLE))
                 .deliverPolicy(io.nats.client.api.DeliverPolicy.All).build();
-        jsm.addOrUpdateConsumer(STREAM, politica);
+        recreateConsumer(jsm, STREAM, politica);
         try (FluxBus informes = connect("informes-api")) {
             ConsumerConfigMismatchException e = assertThrows(ConsumerConfigMismatchException.class,
                     () -> informes.state().watch(CONTRACT, (ctx, entry, d) -> { }));
@@ -813,7 +814,7 @@ class StateIntegrationTest {
             jsm.deleteConsumer(STREAM, INFORMES_DURABLE);
             crm.state().put(CONTRACT, "cli-2", cliente("cli-2", 1));
             Thread.sleep(500);
-            jsm.addOrUpdateConsumer(STREAM, PROVISIONED.get(INFORMES_DURABLE));
+            recreateConsumer(jsm, STREAM, PROVISIONED.get(INFORMES_DURABLE));
             // Recreado: last_per_subject → la foto ENTERA otra vez (cli-1 y cli-2)
             await("la foto nueva", 30_000, () -> vistas.contains("cli-2@1") && vistas.size() >= 3);
             long ms = (System.nanoTime() - t0) / 1_000_000;
