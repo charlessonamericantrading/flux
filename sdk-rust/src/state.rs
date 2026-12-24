@@ -3071,15 +3071,6 @@ impl Bus {
         } else {
             ConsumeOutcome::Poison
         };
-        self.inner
-            .metrics
-            .event_consumed(&w.metric_subject, &w.consumer_label, outcome);
-        self.inner.metrics.event_dlq(
-            &w.metric_subject,
-            &w.consumer_label,
-            DlqReasonLabel::Poison,
-            &code,
-        );
         self.log(
             LogLevel::Error,
             &format!(
@@ -3098,11 +3089,19 @@ impl Bus {
         }
 
         // NO se hace term() si no se guardó: terminar borraría la entrada sin rastro.
-        if self.publish_state_dlq(w, &dlq_event, attempt, stop).await {
-            Disposition::Term
-        } else {
-            Disposition::Leave
+        if !self.publish_state_dlq(w, &dlq_event, attempt, stop).await {
+            return Disposition::Leave;
         }
+        self.inner
+            .metrics
+            .event_consumed(&w.metric_subject, &w.consumer_label, outcome);
+        self.inner.metrics.event_dlq(
+            &w.metric_subject,
+            &w.consumer_label,
+            DlqReasonLabel::Poison,
+            &code,
+        );
+        Disposition::Term
     }
 
     /// El sobre de un mensaje ilegible: no hay original que conservar, así que se sintetiza con

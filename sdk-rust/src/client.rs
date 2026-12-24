@@ -953,6 +953,8 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
 
     let servers = require_servers(&opts.servers)?;
 
+    crate::user_code::isolate(&mut opts);
+
     // El firmante y el verificador se construyen ANTES de tocar la red: una clave mal
     // configurada es un fallo de arranque, no algo que descubrir con el primer evento
     // — 07-signing.md §7.
@@ -2284,12 +2286,6 @@ impl Bus {
         let durable = name.durable.as_str();
         let text = describe(&err);
         let code = err.code().unwrap_or("POISON").to_string();
-        self.inner
-            .metrics
-            .event_consumed(subject, &name.label, ConsumeOutcome::Poison);
-        self.inner
-            .metrics
-            .event_dlq(subject, &name.label, DlqReasonLabel::Poison, &code);
         self.log(LogLevel::Error, &format!("POISON en {subject}: {text}"));
         if let Some(cb) = &self.inner.opts.on_poison {
             cb(PoisonInfo {
@@ -2299,14 +2295,19 @@ impl Bus {
             });
         }
         // Igual que arriba: no se termina lo que no se ha llegado a guardar.
-        if self
+        if !self
             .send_raw_to_dlq(subject, msg, durable, &text, stop)
             .await
         {
-            Disposition::Term
-        } else {
-            Disposition::Leave
+            return Disposition::Leave;
         }
+        self.inner
+            .metrics
+            .event_consumed(subject, &name.label, ConsumeOutcome::Poison);
+        self.inner
+            .metrics
+            .event_dlq(subject, &name.label, DlqReasonLabel::Poison, &code);
+        Disposition::Term
     }
 
     /// Publica el CloudEvent original **íntegro** más las extensiones `dlq*`. `None` si no se
