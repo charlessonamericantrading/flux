@@ -419,8 +419,19 @@ public static class Envelope
     /// Los mismos bytes que <see cref="Serialize"/>, SIN comprobar el tamaño. Lo usa petición/respuesta: su límite es el mínimo entre 1 MiB y el
     /// <c>max_payload</c> del broker, y lo comprueba quien envía con el código <c>RPC_MESSAGE_TOO_LARGE</c> (11-request-reply.md §4.4).
     /// </summary>
-    internal static byte[] SerializeUnbounded(FluxEvent evento) =>
-        CanonicalJson.Canonicalize(JsonSerializer.SerializeToUtf8Bytes(evento, JsonOptions));
+    internal static byte[] SerializeUnbounded(FluxEvent evento)
+    {
+        if (!evento.Received)
+        {
+            return CanonicalJson.Canonicalize(JsonSerializer.SerializeToUtf8Bytes(evento, JsonOptions));
+        }
+
+        // Uno recibido se escribe con el `data` que llegó, byte a byte (01-envelope.md §2.5): `null` ocupa su sitio, el último.
+        var sobre = CanonicalJson.Canonicalize(JsonSerializer.SerializeToUtf8Bytes(evento with { Data = Nulo }, JsonOptions));
+        return [.. sobre.AsSpan(0, sobre.Length - "null}".Length), .. Encoding.UTF8.GetBytes(evento.Data.GetRawText()), (byte)'}'];
+    }
+
+    private static readonly JsonElement Nulo = JsonSerializer.SerializeToElement<object?>(null);
 
     // ─── Parseo ──────────────────────────────────────────────────────────────
 
@@ -559,8 +570,9 @@ public static class Envelope
             // El deserializador vuelve a leer los bytes originales. Es una segunda pasada,
             // sí, pero preserva el payload sin interpretar y mantiene el parseo del
             // envelope en un único sitio con tipos.
-            return JsonSerializer.Deserialize<FluxEvent>(body.Span, JsonOptions)
-                   ?? throw new PoisonException("el cuerpo del mensaje es `null`", code: "NOT_AN_OBJECT");
+            var evento = JsonSerializer.Deserialize<FluxEvent>(body.Span, JsonOptions)
+                         ?? throw new PoisonException("el cuerpo del mensaje es `null`", code: "NOT_AN_OBJECT");
+            return evento with { Received = true };
         }
         catch (JsonException e)
         {

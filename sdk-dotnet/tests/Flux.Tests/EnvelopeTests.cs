@@ -671,4 +671,39 @@ public class EnvelopeTests
         [JsonPropertyName("totalCents")]
         public long TotalCents { get; init; }
     }
+
+    // ─── `data` como llegó (A-296) ───────────────────────────────────────────
+
+    private static string Sobre() => Json(Envelope.BuildEvent(FixtureInput())).Split("\"data\":")[0];
+
+    [Theory]
+    [InlineData("{\"a\":4995.00}")]
+    [InlineData("{\"a\":1E5}")]
+    [InlineData("{\"a\":-0.0}")]
+    [InlineData("{ \"a\" : [ 1 , {\"data\":2} ] }")]
+    [InlineData("{\"a\":1,\"a\":2}")]
+    [InlineData("{\"a\":\"\\u00e1\\/\"}")]
+    [InlineData("{\"a\":\"}\\\"{🚀\"}")]
+    [InlineData("{}")]
+    public void ElDataDeUnEventoRecibidoSaleComoLlego(string data)
+    {
+        var original = Sobre() + "\"data\":" + data + "}";
+        var recibido = Envelope.ParseEvent(Encoding.UTF8.GetBytes(original));
+        Assert.Equal(original, Json(recibido));
+
+        var muerto = recibido with { DlqReason = DlqReason.Permanent, DlqAttempts = 1, DlqConsumer = "c", DlqError = "e", DlqTime = recibido.Time };
+        Assert.EndsWith("\",\"data\":" + data + "}", Json(muerto), StringComparison.Ordinal);
+        Assert.Equal(original, Json(Envelope.StripDlqExtensions(muerto)));
+
+        var otro = recibido with { Data = JsonSerializer.SerializeToElement(new { a = "ñ" }) };
+        Assert.EndsWith(",\"data\":{\"a\":\"ñ\"}}", Json(otro), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PublicarElDataDeUnEventoRecibidoLoEscribeEnFormaCanonica()
+    {
+        var recibido = Envelope.ParseEvent(Encoding.UTF8.GetBytes(Sobre() + "\"data\":{ \"a\" : 1 }}"));
+        var nuevo = Envelope.BuildEvent(FixtureInput() with { Data = recibido.Data });
+        Assert.EndsWith(",\"data\":{\"a\":1}}", Json(nuevo), StringComparison.Ordinal);
+    }
 }

@@ -268,16 +268,33 @@ public sealed record FluxEvent
     /// <c>Dictionary&lt;string, object&gt;</c> convertiría los enteros grandes en
     /// <c>double</c> y perdería el orden. Para tiparlo, <see cref="Envelope.DataAs{T}"/>.
     /// <para>
-    /// Matiz frente a Go: allí <c>json.RawMessage</c> se reemite byte a byte, incluidos
-    /// los espacios. <see cref="JsonElement"/> reemite token a token, así que un
-    /// <c>data</c> que llegase con espacios se reemitiría minificado. Los eventos de flux
-    /// siempre viajan minificados, así que en la práctica no cambia nada; conviene saberlo
-    /// si alguien compara con un fichero formateado a mano.
+    /// El de un evento <b>recibido</b> se vuelve a escribir con los bytes que llegaron, espacios y escapes incluidos: con
+    /// ellos se verifica la firma y se guarda en la DLQ (01-envelope.md §2.5, 07-signing.md §5.1). El de uno que se
+    /// construye, en forma canónica (§4.1).
     /// </para>
     /// </remarks>
     [JsonPropertyName("data")]
     [JsonPropertyOrder(23)]
-    public required JsonElement Data { get; init; }
+    public required JsonElement Data
+    {
+        get => _data;
+        init
+        {
+            _data = value;
+            _received = false; // también en `evento with { Data = … }`: ya no es el que llegó
+        }
+    }
+
+    private readonly JsonElement _data;
+    private readonly bool _received;
+
+    /// <summary>Si <see cref="Data"/> es el que llegó en un mensaje.</summary>
+    [JsonIgnore]
+    internal bool Received
+    {
+        get => _received;
+        init => _received = value;
+    }
 
     // ── Utilidades ──
 
