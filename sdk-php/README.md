@@ -890,7 +890,7 @@ cualquier firma criptográfica futura.
 `Envelope::JSON_FLAGS` usa:
 
 ```php
-JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR
+JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR
 ```
 
 `tests/JsonEncodingTest.php` lo comprueba **a nivel de bytes**, incluida una comparación
@@ -908,13 +908,11 @@ fingir que no existen.
    Al parsear, el primer carácter no blanco del cuerpo distingue `{` de `[` sin volver a
    decodificar el mensaje entero.
 2. **Fidelidad numérica ([§2.5](../specification/)).** `json_decode` convierte los números
-   de `data` a `int`/`float`, así que un `4995.00` vuelve a salir como `4995.0` — igual que
-   en Python, y a diferencia de Go y Java, que guardan bytes crudos.
-   `JSON_PRESERVE_ZERO_FRACTION` evita al menos que `4995.0` se convierta en `4995`. La
-   forma de no tener el problema es la que recomienda la propia spec: **no metas decimales
-   en `data`**; los importes van como entero en la unidad mínima.
-   Un entero por encima de `PHP_INT_MAX` se degrada a `float` al decodificar; si algún día
-   hace falta, la salida sería `JSON_BIGINT_AS_STRING` y un cambio de tipo en la API.
+   de `data` a `int`/`float`: tu handler ve `4995.0` donde llegó `4995.00`, y un entero por
+   encima de `PHP_INT_MAX` se degrada a `float`. **Los bytes no se pierden**: el evento
+   recuerda el texto que llegó, y con él se verifica la firma y se guarda en la DLQ (A-296).
+   Al publicar, un `49.0` tuyo sale como `49`. Mejor no metas decimales en `data`: los
+   importes van como entero en la unidad mínima.
 3. **Coerción de tipos.** PHP coacciona con entusiasmo (`"42" == 42` es `true`), así que
    `is_string()` explícito no es una comprobación defensiva: es **la** comprobación. Sin
    ella, `{"tenantid": 42}` llegaría al handler como entero y "funcionaría" hasta que

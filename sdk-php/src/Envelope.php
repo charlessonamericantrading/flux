@@ -251,8 +251,16 @@ final class Envelope
             $payload['data'] = new \stdClass();
         }
 
+        // Uno recibido se escribe con el `data` que llegó, byte a byte — §2.5.
+        $data = $event->received !== null ? Json::dataText($event->received) : null;
+        if ($data !== null) {
+            unset($payload['data']);
+        }
+
         try {
-            return Json::encode($payload);
+            $json = Json::encode($payload);
+
+            return $data !== null ? substr($json, 0, -1) . ',"data":' . $data . '}' : $json;
         } catch (\JsonException $e) {
             throw new EnvelopeException(
                 'el evento no es serializable a JSON: ' . $e->getMessage()
@@ -297,10 +305,8 @@ final class Envelope
      * §8.1): `MALFORMED_JSON`.
      *
      * Sobre fidelidad numérica (01-envelope.md §2.5): `json_decode` convierte los números de `data` a
-     * `int`/`float` de PHP, así que un `4995.00` vuelve a salir como `4995` —igual que en Node, la referencia—,
-     * a diferencia de Rust, Go y Java, que conservan los bytes crudos. La forma de no tener el problema es la
-     * que recomienda la propia spec: no metas decimales en `data`; los importes van como entero en la unidad
-     * mínima.
+     * `int`/`float` de PHP, así que un `4995.00` volvería a salir como `4995`. El evento recuerda el texto que llegó, y de
+     * él salen los bytes de `data` al verificar la firma y al guardarlo en la DLQ.
      *
      * @throws PoisonError
      */
@@ -438,7 +444,7 @@ final class Envelope
         $raw['data'] = $data instanceof \stdClass ? get_object_vars($data) : $data;
 
         // Con los nombres del constructor idénticos a los del envelope no hay mapeo que desincronizar.
-        return new FluxEvent(...$raw);
+        return new FluxEvent(...$raw, received: $payload);
     }
 
     private const OPTIONAL_STRINGS = [

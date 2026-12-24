@@ -172,7 +172,7 @@ final class EnvelopeTest extends TestCase
     {
         $original = ProtocolFixture::event(['aggregateId' => 'ped-123']);
 
-        self::assertEquals($original, Envelope::parse(Envelope::serialize($original)));
+        self::assertEquals($original->toArray(), Envelope::parse(Envelope::serialize($original))->toArray());
     }
 
     public function testJsonMalformado(): void

@@ -9,6 +9,7 @@ use Flux\Json;
 use Flux\PoisonError;
 use Flux\Text;
 use Flux\Time;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -87,6 +88,7 @@ final class CanonicalFormTest extends TestCase
 
     public function testUnFlotanteEnteroSaleSinPuntoCeroComoEnLaReferencia(): void
     {
+        // Esto es al CONSTRUIR: uno recibido sale con los bytes que llegaron (`testDataDeUnEventoRecibidoSaleComoLlego`).
         // `JSON.stringify(4995.0)` es `4995`; con JSON_PRESERVE_ZERO_FRACTION saldría `4995.0` y los bytes divergirían de Node.
         self::assertSame('{"a":4995,"b":0.1,"c":49.5}', Json::encode(['a' => 4995.0, 'b' => 0.1, 'c' => 49.5]));
     }
@@ -110,7 +112,7 @@ final class CanonicalFormTest extends TestCase
             . '"datacontenttype":"application/json","dataschema":"https://s/x","correlationid":"a","tenantid":"t",'
             . '"producerversion":"1","dataclassification":"internal","data":{"a":{},"b":[],"c":{"d":{}},"e":[{}]}}';
 
-        self::assertSame($cuerpo, Envelope::serialize(Envelope::parse($cuerpo)));
+        self::assertSame($cuerpo, self::reconstruido($cuerpo));
     }
 
     public function testUnaClaveRepetidaConservaLaPosicionDeLaPrimeraYElValorDeLaUltima(): void
@@ -119,7 +121,15 @@ final class CanonicalFormTest extends TestCase
             . '"datacontenttype":"application/json","dataschema":"https://s/x","correlationid":"a","tenantid":"t",'
             . '"producerversion":"1","dataclassification":"internal","data":{"a":1,"b":3,"a":2}}';
 
-        self::assertStringContainsString('"data":{"a":2,"b":3}', Envelope::serialize(Envelope::parse($cuerpo)));
+        self::assertStringContainsString('"data":{"a":2,"b":3}', self::reconstruido($cuerpo));
+    }
+
+    /** El evento con el mismo `data`, escrito por PHP y no copiado del mensaje que llegó. */
+    private static function reconstruido(string $cuerpo): string
+    {
+        $evento = Envelope::parse($cuerpo);
+
+        return Envelope::serialize($evento->withData($evento->data));
     }
 
     public function testUnCuerpoQueNoEsUtf8OLlevaBomEsMalformedJson(): void
@@ -131,6 +141,39 @@ final class CanonicalFormTest extends TestCase
             } catch (PoisonError $e) {
                 self::assertSame('MALFORMED_JSON', $e->errorCode);
             }
+        }
+    }
+
+    /** @return iterable<string, array{string, string|null}> */
+    public static function textosDeData(): iterable
+    {
+        yield 'vacío' => ['{"data":{}}', '{}'];
+        yield 'con espacios y anidados' => ['{ "a":{"data":1,"x":["]}",{"data":2}]} , "data" : [ 1, {"b":"}\\"{"} ] ' . "\n}", '[ 1, {"b":"}\\"{"} ]'];
+        yield 'escalar' => ['{"data":true,"z":null}', 'true'];
+        yield 'barra al final' => ['{"data":"a\\\\","z":"data"}', '"a\\\\"'];
+        yield 'clave escapada' => ['{"d\\u0061ta":{"x":1}}', '{"x":1}'];
+        yield 'repetido: el último' => ['{"data":{"x":1},"data":-1.50 }', '-1.50'];
+        yield 'solo anidado' => ['{"dato":{"data":1}}', null];
+        yield 'sin miembros' => ['{}', null];
+    }
+
+    #[DataProvider('textosDeData')]
+    public function testEncuentraElDataDeLaRaiz(string $json, ?string $esperado): void
+    {
+        self::assertSame($esperado, Json::dataText($json));
+        if ($esperado !== null) {
+            self::assertEquals(json_decode($json)->data, json_decode($esperado));
+        }
+    }
+
+    public function testDataDeUnEventoRecibidoSaleComoLlego(): void
+    {
+        $sobre = substr(Envelope::serialize(ProtocolFixture::event(['data' => ['a' => 1]])), 0, -strlen('{"a":1}}'));
+        foreach (['{"a":2.0}', '{"a":1E5}', '{"a":-0.0}', '{"a":12345678901234567890}', '{ "a" : "\\u00e1\\/" }', '{"a":1,"a":2}'] as $data) {
+            $evento = Envelope::parse($sobre . $data . '}');
+            self::assertNotSame($data, Json::encode($evento->data), 'el caso no prueba nada');
+            self::assertSame($sobre . $data . '}', Envelope::serialize($evento));
+            self::assertStringEndsWith(',"data":{"a":3}}', Envelope::serialize($evento->withData(['a' => 3])));
         }
     }
 }

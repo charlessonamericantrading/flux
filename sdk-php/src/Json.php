@@ -71,6 +71,64 @@ final class Json
     }
 
     /**
+     * El texto del miembro `data` de un objeto JSON **ya validado**, tal como está escrito. Si se repite, el último: el mismo
+     * que elige `json_decode`. `null` si no lo tiene.
+     */
+    public static function dataText(string $json): ?string
+    {
+        $found = null;
+        $i = strpos($json, '{') + 1;
+        while (true) {
+            $i += strspn($json, " \t\n\r,", $i);
+            if (($json[$i] ?? '}') !== '"') {
+                return $found; // el `}` que cierra
+            }
+            $key = $i;
+            $i = self::endOfString($json, $i);
+            $name = json_decode(substr($json, $key, $i - $key));
+            $i += strspn($json, " \t\n\r:", $i);
+            $value = $i;
+            $i = self::endOfValue($json, $i);
+            if ($name === 'data') {
+                $found = substr($json, $value, $i - $value);
+            }
+        }
+    }
+
+    /** La posición siguiente a la comilla que cierra la cadena que empieza en `$i`. */
+    private static function endOfString(string $json, int $i): int
+    {
+        for ($i++; ; $i += 2) { // una barra invertida se salta con el carácter que escapa
+            $i += strcspn($json, '"\\', $i);
+            if ($json[$i] === '"') {
+                return $i + 1;
+            }
+        }
+    }
+
+    private static function endOfValue(string $json, int $i): int
+    {
+        if ($json[$i] === '"') {
+            return self::endOfString($json, $i);
+        }
+        if ($json[$i] !== '{' && $json[$i] !== '[') {
+            return $i + strcspn($json, " \t\n\r,}]", $i);
+        }
+        $open = 0;
+        do {
+            $i += strcspn($json, '"{}[]', $i);
+            if ($json[$i] === '"') {
+                $i = self::endOfString($json, $i);
+                continue;
+            }
+            $open += $json[$i] === '{' || $json[$i] === '[' ? 1 : -1;
+            $i++;
+        } while ($open > 0);
+
+        return $i;
+    }
+
+    /**
      * Convierte un árbol de `json_decode(…, false)` en el que acepta `json_encode` **sin perder qué era un
      * objeto**: un `{}` se queda en `new \stdClass` (si fuese `[]` saldría `[]`), y un objeto cuyas claves
      * serían una lista (`{"0":…}`) también. El resto pasa a `array`, que es lo que los handlers esperan

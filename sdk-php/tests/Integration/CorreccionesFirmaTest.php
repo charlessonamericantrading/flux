@@ -31,6 +31,42 @@ final class CorreccionesFirmaTest extends CorreccionesTestCase
         }
     }
 
+    /** A-296: lo firmó otro lenguaje, que escribe `2.0`. PHP lo reescribía como `2`: firma inválida y otros bytes en la DLQ. */
+    public function testUnEventoFirmadoPorOtroLenguajeSeVerificaYLlegaALaDlqConLosMismosBytes(): void
+    {
+        $this->crearStream('EVT_PEDIDOS', ['pedidos.>']);
+        $this->crearStream('DLQ_PEDIDOS', ['dlq.pedidos.>']);
+        $par = Keys::generateKeyPair();
+        $data = '{"pesoKg":2.0,"b":1,"10":1E5,"largo":12345678901234567890}';
+        $firmado = static function (int $n, string $enviado) use ($par, $data): string {
+            $sobre = '{"specversion":"1.0","id":"019f0000-0000-7000-8000-00000000000' . $n . '","source":"/produccion/pedidos-api",'
+                . '"type":"com.flux.pedidos.pedido.creado.v1","time":"2026-08-20T10:25:39.412Z","datacontenttype":"application/json",'
+                . '"dataschema":"https://schemas.internal/pedidos/pedido/creado/1.0.0.json","correlationid":"c","tenantid":"system",'
+                . '"producerversion":"1.0.0","dataclassification":"internal","signkeyid":"pedidos-api-1"';
+            $firma = sodium_crypto_sign_detached($sobre . ',"data":' . $data . '}', Keys::secretKeyFromSeed(Keys::privateKeySeed($par['privateKeyPem'])));
+
+            return $sobre . ',"signature":"' . rtrim(strtr(base64_encode($firma), '+/', '-_'), '=') . '","data":' . $enviado . '}';
+        };
+
+        $metricas = new InMemoryMetrics();
+        $bus = $this->bus('facturacion-api', [
+            'metrics' => $metricas,
+            'signing' => new SigningOptions(publicKeys: ['pedidos-api-1' => $par['publicKeyPem']], verify: VerificationMode::Require),
+        ]);
+        $bus->subscribe('pedidos.pedido.v1.creado', static function (): void {
+            throw new \Flux\PermanentError('no', 'DEL_HANDLER');
+        });
+        $this->ops->publish('pedidos.pedido.v1.creado', $firmado(1, $data));
+        $this->ops->publish('pedidos.pedido.v1.creado', $firmado(2, str_replace('2.0', '2', $data)));
+        $bus->run(maxMessages: 2, maxSeconds: 10, idleTimeoutMs: 500);
+
+        $texto = $metricas->render();
+        self::assertStringContainsString('code="DEL_HANDLER"', $texto);
+        self::assertStringContainsString('code="INVALID_SIGNATURE"', $texto);
+        $crudo = (string) base64_decode($this->ops->api('$JS.API.STREAM.MSG.GET.DLQ_PEDIDOS', ['seq' => 1])['message']['data']);
+        self::assertSame($firmado(1, $data), preg_replace('/"dlqreason".*?"dlqtime":"[^"]*",/', '', $crudo), 'sin las dlq*, el original byte a byte');
+    }
+
     /** Un dueño firma con la clave de OTRO: `signkeyid` de `pedidos-api` en un `source` de `crm-api`. */
     public function testEnEstadoLaClaveAjenaEsSigningKeyMismatchYCuentaUnaVez(): void
     {

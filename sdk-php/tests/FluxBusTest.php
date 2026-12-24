@@ -357,7 +357,8 @@ final class FluxBusTest extends TestCase
 
         // Sin wrapper: el replay es quitar las `dlq*` y republicar — 04-errors.md §3.
         $dead = Envelope::parse($this->transport->publishedTo(self::DLQ)[0]['payload']);
-        self::assertEquals($original, Envelope::stripDlqExtensions($dead));
+        self::assertEquals($original->toArray(), Envelope::stripDlqExtensions($dead)->toArray());
+        self::assertSame(Envelope::serialize($original), Envelope::serialize(Envelope::stripDlqExtensions($dead)), 'y los mismos bytes');
     }
 
     // ─── el presupuesto acotado de lo desconocido ─────────────────────────────
