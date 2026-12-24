@@ -237,6 +237,8 @@ func (bundleOnlyLoader) Load(url string) (any, error) {
 type schemaValidator struct {
 	mode    ValidationMode
 	schemas map[string]*jsonschema.Schema
+	// readers es, por contrato y mayor, su versión más alta compilada en modo lector (reader.go).
+	readers map[string]*jsonschema.Schema
 	// logger solo se usa en modo warn. Nil significa silencio, como en ConnectOptions y
 	// como en Verifier — con la consecuencia de que `warn` sin Logger no hace nada
 	// observable, igual que la firma.
@@ -308,7 +310,29 @@ func newSchemaValidator(opts ValidationOptions, logger *slog.Logger) (*schemaVal
 		compilados[uri] = sch
 	}
 
-	return &schemaValidator{mode: mode, schemas: compilados, logger: logger}, nil
+	// Otro compilador: el esquema de lectura conserva su `$id`, y uno no admite dos con el mismo.
+	rc := jsonschema.NewCompiler()
+	rc.DefaultDraft(jsonschema.Draft2020)
+	rc.UseLoader(bundleOnlyLoader{})
+	for _, uri := range uris {
+		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(opts.Bundle.Schemas[uri]))
+		if err == nil {
+			err = rc.AddResource(uri, readerSchema(doc))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("flux: no se pudo preparar la lectura del esquema %q: %w", uri, err)
+		}
+	}
+	readers := map[string]*jsonschema.Schema{}
+	for family, uri := range latestByFamily(uris) {
+		sch, err := rc.Compile(uri)
+		if err != nil {
+			return nil, fmt.Errorf("flux: no se pudo compilar para lectura el esquema %q: %w", uri, err)
+		}
+		readers[family] = sch
+	}
+
+	return &schemaValidator{mode: mode, schemas: compilados, readers: readers, logger: logger}, nil
 }
 
 // check valida el payload del evento contra su dataschema.
@@ -317,6 +341,17 @@ func newSchemaValidator(opts ValidationOptions, logger *slog.Logger) (*schemaVal
 // Verifier.Check con la firma.
 func (v *schemaValidator) check(event Event, subject string) error {
 	return v.run(event, subject, false)
+}
+
+// checkRead es check al LEER: si el bundle no tiene ese `dataschema` pero sí otro del mismo contrato y mayor, valida en
+// modo lector — 05-compatibility.md §2.
+func (v *schemaValidator) checkRead(event Event, subject string) error {
+	return v.validateEvent(event, subject, false, true)
+}
+
+// checkReadRedacted es checkRedacted al leer (estado y respuesta de rpc).
+func (v *schemaValidator) checkReadRedacted(event Event, subject string) error {
+	return v.validateEvent(event, subject, true, true)
 }
 
 // checkRedacted es check para una entrada de ESTADO o una petición/respuesta: el mensaje de cada incumplimiento cita la RUTA del
@@ -328,7 +363,17 @@ func (v *schemaValidator) checkRedacted(event Event, subject string) error {
 }
 
 func (v *schemaValidator) run(event Event, subject string, redact bool) error {
+	return v.validateEvent(event, subject, redact, false)
+}
+
+// validateEvent es el cuerpo común; `read` admite el modo lector.
+func (v *schemaValidator) validateEvent(event Event, subject string, redact, read bool) error {
 	sch, ok := v.schemas[event.DataSchema]
+	if !ok && read {
+		if family, _, _, known := schemaFamily(event.DataSchema); known {
+			sch, ok = v.readers[family]
+		}
+	}
 	if !ok {
 		err := &SchemaNotFoundError{Subject: subject, DataSchema: event.DataSchema}
 		if v.mode == ValidationStrict {

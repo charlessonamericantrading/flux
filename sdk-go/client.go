@@ -1114,7 +1114,7 @@ func (b *Bus) dispatch(stopped <-chan struct{}, msg pulled, subject, durable str
 	// clasificador. Va DESPUÉS de la firma a propósito: si el evento fue manipulado, su
 	// payload puede validar perfectamente y aun así no ser del productor que dice.
 	if handlerErr == nil && b.opts.Validation.OnConsume && b.validate != nil {
-		handlerErr = b.validate.check(event, subject)
+		handlerErr = b.validate.checkRead(event, subject)
 	}
 	if handlerErr == nil {
 		handlerErr = b.invoke(ctx, handler, event, delivery)

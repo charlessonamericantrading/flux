@@ -709,8 +709,8 @@ func (s *State) decode(raw []byte, c decodeCtx, holder *Event) (decoded, error) 
 	warning := aviso != ""
 
 	// 5. Si hay L3 al consumir: `data` contra su esquema.
-	if s.bus.opts.Validation.OnConsume {
-		if err := s.validate(ev, c.subject); err != nil {
+	if v := s.bus.validate; v != nil && s.bus.opts.Validation.OnConsume {
+		if err := v.checkReadRedacted(ev, c.subject); err != nil {
 			return decoded{signatureWarning: warning}, err
 		}
 	}

@@ -431,8 +431,11 @@ func (c *rpcClient) attempt(ctx context.Context, p *preparedRequest) (json.RawMe
 	// 5. Una respuesta: con L3, `data` contra el esquema de la respuesta; se devuelve el `data`.
 	if b.validate != nil {
 		ev := event
-		ev.DataSchema = p.replyURI
-		if err := b.validate.checkRedacted(ev, p.operation); err != nil {
+		// La de un dueño con otro MINOR se lee en modo lector; la de otro contrato, contra el propio, tal cual.
+		if !sameSchemaFamily(ev.DataSchema, p.replyURI) {
+			ev.DataSchema = p.replyURI
+		}
+		if err := b.validate.checkReadRedacted(ev, p.operation); err != nil {
 			return nil, c.asRPCSchemaError(err, "respuesta", p.operation)
 		}
 	}
