@@ -465,6 +465,33 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
     for (let i = 0; i < n; i++) await dueno.state.put(CONTRATO, `cli-${i}`, { clienteId: `cli-${i}`, aggregateVersion: 1 });
   };
 
+  test("una métrica que lanza no manda a la DLQ lo que el handler ya procesó (A-287)", { timeout: 30_000 }, async () => {
+    await prepararEstado(1);
+    const metrics: MetricsSink = {
+      ...NO_METRICS,
+      eventConsumed: (_s, _c, outcome) => {
+        if (outcome === "ok") throw new PermanentError("el exportador se cayó");
+      },
+    };
+    const muertos: string[] = [];
+    const { l, logger } = logs();
+    const bus = await abrir("facturacion-api", { metrics, logger, onDlq: ({ subject }) => void muertos.push(subject) });
+    let eventos = 0;
+    let entradas = 0;
+    const sub = await bus.subscribe(SUBJECT, async () => void eventos++);
+    const watch = await bus.state.watch(CONTRATO, async () => void entradas++);
+    await bus.publish(SUBJECT, { i: 1 });
+    const confirmado = async (stream: string, durable: string) => {
+      const i = await jsm.consumers.info(stream, durable);
+      return i.delivered.consumer_seq === 1 && i.num_ack_pending === 0;
+    };
+    const avisos = () => l.filter((m) => /fallo inesperado despachando/.test(m)).length;
+    assert.ok(await esperarHasta(() => eventos === 1 && entradas === 1 && avisos() === 2, 10_000), l.join("\n"));
+    assert.deepEqual(muertos, []);
+    assert.ok(await confirmado("EVT_PEDIDOS", sub.durable), "el evento queda confirmado");
+    assert.ok(await confirmado("STATE_CLIENTES", watch.durable), "la entrada queda confirmada");
+  });
+
   test("dos copias con `replica` tienen cada una la foto entera; sin él, se la reparten (A-263)", { timeout: 40_000 }, async () => {
     await prepararEstado(40);
     const copias = [new Set<string>(), new Set<string>()];
