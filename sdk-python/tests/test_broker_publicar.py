@@ -195,3 +195,30 @@ def test_una_publicacion_denegada_es_permission_denied():
                 assert e.value.code == "PERMISSION_DENIED"
 
     asyncio.run(caso())
+
+
+def test_nadie_contesta_solo_se_repite_tras_un_acuse_perdido():
+    """A la primera es que ningún stream captura el subject; después, que el broker aún arranca."""
+
+    async def caso(respuestas):
+        intentos = 0
+
+        async def send(_timeout):
+            nonlocal intentos
+            intentos += 1
+            if respuestas:
+                raise respuestas.pop(0)
+
+        await flux.publish.publish_until_known(
+            send,
+            subject=SUBJECT,
+            connected=lambda: True,
+            closing=asyncio.Event(),
+            denied_since=lambda _s, _t: False,
+            log=lambda *_: None,
+        )
+        return intentos
+
+    assert asyncio.run(caso([TimeoutError(), NoStreamResponseError()])) == 3
+    with pytest.raises(NoStreamResponseError):
+        asyncio.run(caso([NoStreamResponseError()]))
