@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.flux.TestSupport.CapturingLogger;
 import io.nats.client.api.ConsumerConfiguration;
 import io.nats.client.api.ConsumerInfo;
+import io.nats.client.api.StreamConfiguration;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -158,6 +159,30 @@ class EntregaIntegrationTest {
             await("se dice por que", 20_000, () -> !log.containing("filter_subject").isEmpty());
             sleep(1_000);
             assertEquals(0, ejecuciones.get(), "lo que no se pidio no llega al handler");
+        }
+    }
+
+    @Test
+    void unDurableDeEstadoRecreadoConElFiltroDeOtroTenantNoSeConsume() throws Exception {
+        CapturingLogger log = new CapturingLogger();
+        try (Broker b = Broker.start()) {
+            b.jsm.addStream(StreamConfiguration.builder().name("STATE_CLIENTES")
+                    .subjects("state.clientes.>").maxMessagesPerSubject(1).allowDirect(true).build());
+            try (FluxBus crm = FluxBus.connect(b.options("crm-api").tenantId("globex"));
+                 FluxBus web = FluxBus.connect(b.options("web-api").tenantId("acme").logger(log))) {
+                AtomicInteger vistos = new AtomicInteger();
+                web.state().watch("clientes.cliente.v1", (ctx, e, d) -> vistos.incrementAndGet());
+                String durable = "web-api__state_clientes_cliente_v1__acme";
+                ConsumerInfo info = b.consumer("STATE_CLIENTES", durable);
+                b.jsm.deleteConsumer("STATE_CLIENTES", durable);
+                await("el aviso", 20_000, () -> !log.containing("se borro con el watch").isEmpty());
+                b.jsm.addOrUpdateConsumer("STATE_CLIENTES", ConsumerConfiguration.builder(info.getConsumerConfiguration())
+                        .filterSubject("state.clientes.cliente.v1.globex.*").build());
+                crm.state().put("clientes.cliente.v1", "cli-1", Map.of("clienteId", "cli-1", "aggregateVersion", 1));
+                await("se dice por que", 20_000, () -> !log.containing("filter_subject").isEmpty());
+                sleep(1_000);
+                assertEquals(0, vistos.get(), "las claves de otro tenant no llegan al handler");
+            }
         }
     }
 

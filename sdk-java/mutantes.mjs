@@ -68,7 +68,7 @@ const MUTANTES = [
   { id: "estado-no-reabre-un-durable-borrado", que: "no avisar ni reabrir cuando el durable se borra (`flux state resync`)",
     archivo: "PullLoop.java", de: "if (code == 404 || code == 503 || code == 409 && text.contains(\"Deleted\")) {", a: "if (code == -1) {", pruebas: ["StateIntegrationTest#resync", "EntregaIntegrationTest#unDurableBorradoSeReabreYSeAvisa"] },
   { id: "estado-filtro-sin-comprobar", que: "no comprobar el filtro del durable aprovisionado: entregaría las claves de otro tenant sin ningún error",
-    archivo: "FluxState.java", de: "if (!java.util.Objects.equals(requested.getFilterSubject(), eff) || (filters != null && filters.size() > 1)) {", a: "if (false) {", pruebas: ["StateIntegrationTest#durableConOtroFiltro"] },
+    archivo: "FluxState.java", de: "if (!java.util.Objects.equals(requested.getFilterSubject(), eff) || (filters != null && filters.size() > 1)) {", a: "if (false) {", pruebas: ["EntregaIntegrationTest#unDurableDeEstadoRecreadoConElFiltroDeOtroTenantNoSeConsume"] },
   { id: "estado-identidad-del-sobre", que: "fiarse del sobre y no del subject: un mensaje de otro tenant llega al handler",
     archivo: "FluxState.java", de: "if (!tenant.equals(event.tenantid())) {", a: "if (false) {", pruebas: ["StateIntegrationTest#sobreQueMiente"] },
   { id: "estado-clasificacion-de-la-conexion", que: "usar `internal` y no `confidential` como clasificación por defecto de un estado (retención de 30 días en vez de 7 para un dato personal)",
