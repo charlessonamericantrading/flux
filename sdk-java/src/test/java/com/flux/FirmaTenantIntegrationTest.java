@@ -148,4 +148,43 @@ class FirmaTenantIntegrationTest {
             }
         }
     }
+
+    /** A-296: lo firmo otro lenguaje, que escribe `1E5`. Java lo reescribia como `1E+5`: firma invalida y otros bytes en la DLQ. */
+    @Test
+    void unEventoFirmadoPorOtroLenguajeSeVerificaYLlegaALaDlqConLosMismosBytes() throws Exception {
+        String data = "{ \"tarifa\": 1E5, \"b\": 1, \"10\": 2.0, \"nota\": \"\\u00e1\\/\" }";
+        try (Broker b = Broker.start()) {
+            try (FluxBus bus = FluxBus.connect(b.options("facturacion-api").signing(verifica(Signing.VerificationMode.REQUIRE)))) {
+                bus.subscribe(CREADO, (ctx, e, d) -> {
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) e.data()).put("tocado", true);
+                    throw new FluxErrors.PermanentException("no");
+                });
+                String original = firmado(data, data);
+                b.js.publish(CREADO, original.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                await("a la DLQ", 10_000, () -> b.messages("DLQ_PEDIDOS") == 1);
+                String copia = new String(b.jsm.getMessage("DLQ_PEDIDOS", 1).getData(), java.nio.charset.StandardCharsets.UTF_8);
+                assertTrue(copia.contains("\"dlqreason\":\"permanent\""), copia);
+                assertEquals(original, copia.replaceFirst("\"dlqreason\".*?\"dlqtime\":\"[^\"]*\",", ""));
+
+                b.js.publish(CREADO, firmado(data, data.replace("1E5", "100000")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                await("el alterado a la DLQ", 10_000, () -> b.messages("DLQ_PEDIDOS") == 2);
+                String rechazado = new String(b.jsm.getMessage("DLQ_PEDIDOS", 2).getData(), java.nio.charset.StandardCharsets.UTF_8);
+                assertTrue(rechazado.contains("\"dlqerror\":\"INVALID_SIGNATURE"), rechazado);
+            }
+        }
+    }
+
+    /** Un sobre firmado sobre `firmado`, con `enviado` en su sitio: los bytes se escriben a mano, como los escribiria otro SDK. */
+    private static String firmado(String firmado, String enviado) throws Exception {
+        String sobre = "{\"specversion\":\"1.0\",\"id\":\"" + Protocol.uuidV7() + "\",\"source\":\"/produccion/crm-api\","
+                + "\"type\":\"com.flux.pedidos.pedido.creado.v1\",\"time\":\"2026-08-20T10:25:39.412Z\",\"datacontenttype\":\"application/json\","
+                + "\"dataschema\":\"https://schemas.internal/pedidos/pedido/creado/1.0.0.json\",\"correlationid\":\"c\",\"tenantid\":\"system\","
+                + "\"producerversion\":\"1.0.0\",\"dataclassification\":\"internal\",\"signkeyid\":\"crm-api-1\"";
+        byte[] pkcs8 = java.util.Base64.getMimeDecoder().decode(PAR.privateKeyPem().replaceAll("-----[^-]+-----", ""));
+        java.security.Signature ed = java.security.Signature.getInstance("Ed25519");
+        ed.initSign(java.security.KeyFactory.getInstance("Ed25519").generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(pkcs8)));
+        ed.update((sobre + ",\"data\":" + firmado + "}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return sobre + ",\"signature\":\"" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(ed.sign())
+                + "\",\"data\":" + enviado + "}";
+    }
 }

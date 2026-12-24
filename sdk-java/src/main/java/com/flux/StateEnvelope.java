@@ -400,7 +400,7 @@ public final class StateEnvelope {
             return null;
         }
         if (data instanceof JsonNode node) {
-            return node;
+            return ReceivedData.forget(node);
         }
         try {
             return Envelope.mapper().valueToTree(data);

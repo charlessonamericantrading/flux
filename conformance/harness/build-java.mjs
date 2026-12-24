@@ -118,7 +118,8 @@ const DIR_FUENTES = join(SDK, "src", "main", "java", "com", "flux");
 // `Validation` no importa networknt (carga `NetworkntValidator`, de su mismo paquete, a propósito): se detecta por nombrarlo.
 const habla = (f) => {
   const t = readFileSync(join(DIR_FUENTES, f), "utf8");
-  return /^\s*import\s+(static\s+)?(io\.nats|com\.networknt)\./m.test(t) || /\bNetworkntValidator\b/.test(t);
+  return /^\s*import\s+(static\s+)?(io\.nats|com\.networknt)\./m.test(t) || /\bNetworkntValidator\b/.test(t)
+    || /^(?!\s*(\*|\/[/*])).*\bFluxBus\./m.test(t); // `UserCode` usa sus tipos sin importar io.nats
 };
 const fuentes = readdirSync(DIR_FUENTES)
   .filter((f) => f.endsWith(".java") && !habla(f))

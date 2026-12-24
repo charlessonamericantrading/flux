@@ -676,4 +676,38 @@ class EnvelopeTest {
         assertEquals(esperados.size(), Envelope.ALLOWED_ROOT_ATTRIBUTES.size());
         assertTrue(Envelope.ALLOWED_ROOT_ATTRIBUTES.containsAll(esperados));
     }
+
+    // ─── `data` como llego (A-296) ───────────────────────────────────────────
+
+    private static final String SOBRE = ENVELOPE_VALIDO.substring(0, ENVELOPE_VALIDO.indexOf("\"data\":"));
+
+    @Test
+    @DisplayName("un evento recibido se vuelve a escribir con los bytes de data que llegaron")
+    void dataRecibidoSaleComoLlego() {
+        for (String data : List.of("{\"a\":4995.00}", "{\"a\":1E5}", "{\"a\":-0.0}", "{ \"a\" : [ 1 , {\"data\":2} ] }",
+                "{\"a\":1,\"a\":2}", "{\"a\":\"\\u00e1\\/\"}", "{\"a\":\"}\\\"{\"}", "{}",
+                "{\"a\":\"" + "x".repeat(70_000) + "\",\"b\":1E5}")) {
+            FluxEvent recibido = Envelope.parseEvent((SOBRE + "\"data\":" + data + "}").getBytes(StandardCharsets.UTF_8));
+            assertEquals(SOBRE + "\"data\":" + data + "}", Envelope.serializeToString(recibido));
+            FluxEvent muerto = recibido.withDlq(FluxEvent.DlqReason.PERMANENT, 1, "c", "e", "2026-08-20T10:25:39.412Z");
+            assertTrue(Envelope.serializeToString(muerto).endsWith("\",\"data\":" + data + "}"));
+            assertEquals(Envelope.serializeToString(recibido), Envelope.serializeToString(muerto.withoutDlq()));
+        }
+    }
+
+    @Test
+    @DisplayName("si data se repite o no va el ultimo, vale el ultimo")
+    void dataRepetidoEsElUltimo() {
+        FluxEvent e = Envelope.parseEvent(("{\"data\":{\"x\":1}, \"d\\u0061ta\" :\n{\"x\":2.0} ," + SOBRE.substring(1, SOBRE.length() - 1) + "}")
+                .getBytes(StandardCharsets.UTF_8));
+        assertEquals(SOBRE + "\"data\":{\"x\":2.0}}", Envelope.serializeToString(e));
+    }
+
+    @Test
+    @DisplayName("publicar el data de un evento recibido escribe lo que tiene AHORA, en forma canonica")
+    void dataRecibidoQueSePublicaDeNuevo() {
+        JsonNode data = Envelope.parseEvent((SOBRE + "\"data\":{ \"a\" : 1 }}").getBytes(StandardCharsets.UTF_8)).data();
+        ((ObjectNode) data).put("b", 2);
+        assertTrue(Envelope.serializeToString(entradaValida().data(data).build()).endsWith(",\"data\":{\"a\":1,\"b\":2}}"));
+    }
 }

@@ -157,7 +157,7 @@ public final class RpcEnvelope {
         if (data == null) {
             node = null;
         } else if (data instanceof JsonNode n) {
-            node = n;
+            node = ReceivedData.forget(n);
         } else {
             try {
                 node = Envelope.mapper().valueToTree(data);

@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.type.LogicalType;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -501,9 +502,8 @@ public final class Envelope {
         }
         JsonNode node;
         if (data instanceof JsonNode existing) {
-            // Un JsonNode que ya viene del transporte se respeta tal cual: volver a
-            // pasarlo por el mapper reordenaria claves y romperia la fidelidad del replay.
-            node = existing;
+            // Un JsonNode se respeta: volver a pasarlo por el mapper reordenaria claves.
+            node = ReceivedData.forget(existing);
         } else {
             try {
                 node = MAPPER.valueToTree(data);
@@ -565,8 +565,15 @@ public final class Envelope {
             //
             // El String intermedio cuesta una copia por evento. Es el precio de la paridad
             // byte a byte, y el limite de 1 MiB de mas abajo acota lo que puede costar.
-            bytes = MAPPER.writeValueAsString(event).getBytes(StandardCharsets.UTF_8);
-        } catch (JsonProcessingException e) {
+            String json;
+            if (event.data() instanceof ReceivedData received) {
+                String envelope = MAPPER.writeValueAsString(event.withData(null)); // sin `data`: los null se omiten
+                json = envelope.substring(0, envelope.length() - 1) + ",\"data\":" + received.text() + "}";
+            } else {
+                json = MAPPER.writeValueAsString(event);
+            }
+            bytes = json.getBytes(StandardCharsets.UTF_8);
+        } catch (IOException e) {
             throw new EnvelopeException("el evento no es serializable a JSON: " + e.getMessage(), e);
         }
         return bytes;
@@ -590,8 +597,10 @@ public final class Envelope {
      */
     public static FluxEvent parseEvent(byte[] body) {
         JsonNode root;
+        String text;
         try {
-            root = MAPPER.readTree(decodeUtf8Strict(body));
+            text = decodeUtf8Strict(body);
+            root = MAPPER.readTree(text);
         } catch (Exception e) {
             throw new FluxErrors.PoisonException(
                     "el cuerpo del mensaje no es JSON valido", "MALFORMED_JSON", e);
@@ -713,7 +722,8 @@ public final class Envelope {
         }
 
         try {
-            return MAPPER.treeToValue(root, FluxEvent.class);
+            FluxEvent event = MAPPER.treeToValue(root, FluxEvent.class);
+            return event.withData(ReceivedData.of(event.data(), text));
         } catch (Exception e) {
             // Llegar aqui significa que un atributo conocido tiene el tipo equivocado
             // (p. ej. `"dlqattempts": "seis"`) o un enum fuera de rango. Sigue siendo un
