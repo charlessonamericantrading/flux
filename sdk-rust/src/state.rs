@@ -83,6 +83,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::client::pending_poll;
 use crate::client::{
     assert_config_honored, effective_budget, is_schema_code, lock, permission_denied, retry_delay,
     transport, Bus, Delivery, DlqEventInfo, LogLevel, PoisonInfo, TenantIsolation,
@@ -2282,7 +2283,7 @@ impl Bus {
         #[cfg(feature = "validation")]
         if self.inner.opts.validation.on_consume {
             if let Some(validator) = &self.inner.validator {
-                validator.validate_state(event, &c.name())?;
+                validator.validate_state_read(event, &c.name())?;
             }
         }
         #[cfg(not(feature = "validation"))]
@@ -2769,8 +2770,8 @@ impl State {
         ctx: &Arc<WatchCtx>,
         stop_tx: &watch::Sender<bool>,
     ) {
-        let every = self.bus.inner.opts.pending_poll;
-        if every.is_zero() || self.bus.inner.opts.metrics.is_none() {
+        let every = pending_poll(self.bus.inner.opts.pending_poll);
+        if self.bus.inner.opts.metrics.is_none() {
             return;
         }
         let bus = self.bus.clone();

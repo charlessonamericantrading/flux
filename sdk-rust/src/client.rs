@@ -45,10 +45,10 @@ use crate::metrics::{
     ConnectionState, ConsumeOutcome, DlqReasonLabel, MetricsSink, NoMetrics, PublishOutcome,
 };
 use crate::protocol::{
-    dlq_stream_name, dlq_subject, durable_name, inbox_prefix, parse_subject, source_uri,
-    stream_name, validate_service_name, ParsedSubject, CANONICAL_BACKOFF, DEFAULT_ACK_WAIT,
-    DEFAULT_MAX_ACK_PENDING, DEFAULT_MAX_DELIVER, DLQ_STREAM_MAX_AGE, DUPLICATE_WINDOW,
-    MAX_MESSAGE_BYTES, MAX_PUBLISH_BYTES, STREAM_MAX_AGE,
+    dlq_stream_name, dlq_subject, durable_name, inbox_prefix, is_kebab_lower, parse_subject,
+    source_uri, stream_name, validate_service_name, ParsedSubject, CANONICAL_BACKOFF,
+    DEFAULT_ACK_WAIT, DEFAULT_MAX_ACK_PENDING, DEFAULT_MAX_DELIVER, DLQ_STREAM_MAX_AGE,
+    DUPLICATE_WINDOW, MAX_MESSAGE_BYTES, MAX_PUBLISH_BYTES, STREAM_MAX_AGE,
 };
 use crate::pull::{BoxFuture, Disposition, SHUTDOWN_WAIT};
 use crate::security::{
@@ -65,6 +65,15 @@ use crate::security::{
 /// consumidor es despreciable frente al tráfico de eventos, y es de sobra frecuente para
 /// una alerta de "consumidor atascado" que dispara a los 10 minutos.
 pub const DEFAULT_PENDING_POLL: Duration = Duration::from_secs(15);
+
+/// El intervalo efectivo: `0` es «el de siempre», no «nunca».
+pub(crate) fn pending_poll(configured: Duration) -> Duration {
+    if configured.is_zero() {
+        DEFAULT_PENDING_POLL
+    } else {
+        configured
+    }
+}
 
 /// Cuánto espera la sonda del permiso de pull (`Bus::ensure_pull_allowed`) antes de darse por
 /// no concluyente. Una respuesta o una denegación llegan en ~1 ms; 2 s solo se agotan con un
@@ -258,8 +267,9 @@ pub struct ConnectOptions {
     /// Base para derivar `dataschema` cuando el subject no está en [`Self::schemas`].
     pub schema_base_url: Option<String>,
 
-    /// Cada cuánto preguntar al servidor el `num_pending` de cada consumidor.
-    /// [`Duration::ZERO`] lo desactiva. Default: 15 s.
+    /// Cada cuánto preguntar al servidor el `num_pending` de cada consumidor. Default: 15 s,
+    /// que es también lo que significa [`Duration::ZERO`]: el sondeo no se desactiva
+    /// (08-observability.md §2.3).
     ///
     /// No es un capricho de configuración: `flux_consumer_pending` tiene **dos** fuentes y
     /// un SDK L2 **DEBE** usar las dos, porque cada una falla justo donde la otra sirve
@@ -300,7 +310,7 @@ pub struct ConnectOptions {
 impl fmt::Debug for ConnectOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectOptions")
-            .field("servers", &self.servers)
+            .field("servers", &redact_servers(&self.servers))
             .field("service", &self.service)
             .field("environment", &self.environment)
             .field("version", &self.version)
@@ -315,6 +325,44 @@ impl fmt::Debug for ConnectOptions {
             .field("tls", &self.tls)
             .finish_non_exhaustive()
     }
+}
+
+/// La lista de servidores sin las credenciales que lleve en la URL (`nats://usuario:clave@host`):
+/// es lo único que puede salir en un `Debug`, un log o un error.
+pub(crate) fn redact_servers(servers: &str) -> String {
+    servers
+        .split(',')
+        .map(|address| {
+            let start = address.find("://").map_or(0, |i| i + 3);
+            // `rfind`: una clave puede llevar `@` o `/`, y la URL de un broker no tiene ruta.
+            match address[start..].rfind('@') {
+                Some(at) => format!("{}***{}", &address[..start], &address[start + at..]),
+                None => address.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Quita de un texto ajeno (un error de la librería) las credenciales de la lista de servidores.
+fn scrub(text: &str, servers: &str) -> String {
+    let mut clean = text.to_string();
+    for address in split_servers(servers) {
+        let rest = address
+            .find("://")
+            .map_or(&address[..], |i| &address[i + 3..]);
+        if let Some(at) = rest.rfind('@') {
+            let userinfo = &rest[..at];
+            // Con usuario y clave, la clave sola también; sin `:`, todo es un token.
+            let secret = userinfo.split_once(':').map_or(userinfo, |(_, p)| p);
+            for s in [userinfo, secret] {
+                if !s.is_empty() {
+                    clean = clean.replace(s, "***");
+                }
+            }
+        }
+    }
+    clean
 }
 
 /// Separa la lista de servidores de [`ConnectOptions::servers`]: por comas, sin espacios
@@ -456,7 +504,7 @@ impl ConnectOptions {
         self
     }
 
-    /// Cada cuánto sondear `num_pending`. [`Duration::ZERO`] lo desactiva
+    /// Cada cuánto sondear `num_pending`. [`Duration::ZERO`] es el default (15 s)
     /// — 08-observability.md §2.3.
     #[must_use]
     pub fn with_pending_poll(mut self, every: Duration) -> Self {
@@ -713,11 +761,18 @@ impl Subscription {
     }
 }
 
+/// Los dos nombres de un consumidor. La métrica lleva el durable **sin** el sufijo de tenant: un
+/// tenant nuevo no debe crear series (08-observability.md §2.2). El resto, el durable entero.
+struct ConsumerName {
+    durable: String,
+    label: String,
+}
+
 /// Lo que el bucle de [`crate::pull`] necesita saber de una suscripción de eventos.
 struct EventSink {
     bus: Bus,
     subject: String,
-    durable: String,
+    name: ConsumerName,
     handler: Arc<dyn Handler>,
     tenant_filter: Option<String>,
     stream_name: String,
@@ -733,7 +788,7 @@ impl crate::pull::Sink for EventSink {
         Box::pin(self.bus.dispatch(
             msg,
             &self.subject,
-            &self.durable,
+            &self.name,
             self.handler.as_ref(),
             self.tenant_filter.as_deref(),
             stop,
@@ -748,16 +803,16 @@ impl crate::pull::Sink for EventSink {
                 .bus
                 .inner
                 .js
-                .get_consumer_from_stream(&self.durable, &self.stream_name)
+                .get_consumer_from_stream(&self.name.durable, &self.stream_name)
                 .await
                 .map_err(|e| {
                     transport(
-                        format!("no se pudo consultar el consumidor `{}`", self.durable),
+                        format!("no se pudo consultar el consumidor `{}`", self.name.durable),
                         e,
                     )
                 })?;
             assert_config_honored(
-                &self.durable,
+                &self.name.durable,
                 &self.requested,
                 &consumer.cached_info().config,
             )?;
@@ -907,10 +962,23 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
     let denials = Arc::new(DenialLog::new());
     let inbox = inbox_prefix(&opts.service);
 
+    let metrics: Arc<dyn MetricsSink> = opts
+        .metrics
+        .clone()
+        .unwrap_or_else(|| Arc::new(NoMetrics) as Arc<dyn MetricsSink>);
+    // `true` desde la primera conexión: antes de ella no hay nada que escalonar ni que anunciar.
+    let link = Arc::new(LinkState::default());
+
     let mut nats = async_nats::ConnectOptions::new()
         .name(format!("{}@{}", opts.service, opts.environment))
         // -1 en Go, None aquí: reconexión indefinida.
         .max_reconnects(None)
+        // Con jitter: sin él, todos los clientes de un broker que vuelve reconectan a la vez
+        // (03-delivery.md §6).
+        .reconnect_delay_callback({
+            let link = Arc::clone(&link);
+            move |attempts| link.reconnect_delay(attempts)
+        })
         // Inbox PRIVADO del servicio, siempre — 06-security.md §3. async-nats lo usa para
         // TODO lo que viaja por un inbox: las peticiones a la API de JetStream (la
         // multiplexión de `request`), las entregas de los consumidores pull y el acuse de
@@ -924,10 +992,15 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
             let denials = Arc::clone(&denials);
             let slow = Arc::new(SlowConsumerLog::default());
             let logger = opts.logger.clone();
+            let (link, metrics) = (Arc::clone(&link), Arc::clone(&metrics));
             move |event| {
                 let (denials, slow, logger) =
                     (Arc::clone(&denials), Arc::clone(&slow), logger.clone());
-                async move { handle_connection_event(&denials, &slow, logger.as_ref(), event) }
+                let (link, metrics) = (Arc::clone(&link), Arc::clone(&metrics));
+                async move {
+                    link.observe(&event, metrics.as_ref(), logger.as_ref());
+                    handle_connection_event(&denials, &slow, logger.as_ref(), event);
+                }
             }
         });
 
@@ -945,6 +1018,8 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
     }
 
     let client = open_connection(&nats, &opts, &servers).await?;
+    link.connected_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 
     let js = async_nats::jetstream::new(client.clone());
     let source = source_uri(&opts.environment, &opts.service);
@@ -953,10 +1028,6 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
     // cambiar bajo los pies de un consumidor en marcha.
     let classifier = Classifier::new(std::mem::take(&mut opts.classifier));
 
-    let metrics: Arc<dyn MetricsSink> = opts
-        .metrics
-        .clone()
-        .unwrap_or_else(|| Arc::new(NoMetrics) as Arc<dyn MetricsSink>);
     metrics.connection_state(ConnectionState::Connected);
 
     Ok(Bus {
@@ -983,6 +1054,56 @@ pub async fn connect(mut opts: ConnectOptions) -> Result<Bus, FluxError> {
             rpc: crate::rpc::RpcRegistry::default(),
         }),
     })
+}
+
+/// Lo que se sabe del enlace con el broker a lo largo de la vida del bus.
+#[derive(Default)]
+struct LinkState {
+    connected_once: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl LinkState {
+    fn reconnect_delay(&self, attempts: usize) -> Duration {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.connected_once.load(SeqCst) {
+            return Duration::ZERO;
+        }
+        connect_backoff(u32::try_from(attempts).unwrap_or(u32::MAX))
+    }
+
+    /// Cada caída y cada vuelta se anuncian: `flux_connection_state` fijo en `1` con el broker
+    /// muerto es peor que no tenerlo (08-observability.md §2.1).
+    fn observe(
+        &self,
+        event: &async_nats::Event,
+        metrics: &dyn MetricsSink,
+        logger: Option<&LogFn>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (state, message) = match event {
+            async_nats::Event::Disconnected => {
+                self.down.store(true, SeqCst);
+                (
+                    ConnectionState::Reconnecting,
+                    Some((
+                        LogLevel::Error,
+                        "se perdió la conexión con el broker: reconectando",
+                    )),
+                )
+            }
+            async_nats::Event::Connected if self.down.swap(false, SeqCst) => (
+                ConnectionState::Connected,
+                Some((LogLevel::Warn, "conexión con el broker restablecida")),
+            ),
+            async_nats::Event::Closed => (ConnectionState::Disconnected, None),
+            _ => return,
+        };
+        metrics.connection_state(state);
+        if let (Some(log), Some((level, text))) = (logger, message) {
+            log(level, &format!("[flux] {text}"));
+        }
+    }
 }
 
 /// Traduce [`Credentials`] a las del cliente de NATS, validando antes de tocar la red.
@@ -1076,8 +1197,9 @@ async fn open_connection(
             log(
                 LogLevel::Warn,
                 &format!(
-                    "[flux] el broker `{}` aún no responde ({err}). Reintento en {wait:?}",
-                    opts.servers
+                    "[flux] el broker `{}` aún no responde ({}). Reintento en {wait:?}",
+                    redact_servers(&opts.servers),
+                    scrub(&err.to_string(), &opts.servers)
                 ),
             );
         }
@@ -1110,17 +1232,17 @@ fn fatal_connect_error(
     match fatal {
         FatalConnect::Rejected(reason) => FluxError::ConnectionRejected {
             reason,
-            servers: opts.servers.clone(),
-            detail: connect_error_detail(&err),
-            source: Box::new(err),
+            servers: redact_servers(&opts.servers),
+            detail: scrub(&connect_error_detail(&err), &opts.servers),
+            source: scrub(&describe(&err), &opts.servers).into(),
         },
         FatalConnect::BadServers => transport(
             format!(
                 "no se pudo conectar a `{}`: la lista de servidores no se entiende \
                  (`nats://host:4222`, o varias direcciones separadas por coma)",
-                opts.servers
+                redact_servers(&opts.servers)
             ),
-            err,
+            scrub(&describe(&err), &opts.servers),
         ),
     }
 }
@@ -1672,12 +1794,29 @@ impl Bus {
             });
         }
 
+        if let Some(tenant) = &tenant_filter {
+            validate_tenant_filter(tenant)?;
+        }
+
         self.ensure_stream(&parsed).await?;
         self.ensure_dlq_stream(&parsed).await?;
 
+        // Un durable compartido REPARTE: con filtro de tenant, cada tenant necesita el suyo, o
+        // una copia confirma y descarta lo que era de otra (A-261).
+        let label = match &opts.durable {
+            Some(d) => d.clone(),
+            None => durable_name(&self.inner.opts.service, subject)?,
+        };
         let durable = match opts.durable.clone() {
             Some(d) => d,
-            None => durable_name(&self.inner.opts.service, subject)?,
+            None => match &tenant_filter {
+                Some(tenant) => format!(
+                    "{}__{}",
+                    durable_name(&self.inner.opts.service, subject)?,
+                    tenant.replace('-', "_")
+                ),
+                None => durable_name(&self.inner.opts.service, subject)?,
+            },
         };
         let max_ack_pending = opts.max_ack_pending.unwrap_or(DEFAULT_MAX_ACK_PENDING);
 
@@ -1713,25 +1852,37 @@ impl Bus {
         let (stop_tx, stop_rx) = watch::channel(false);
         lock(&self.inner.stops).push(stop_tx.clone());
 
-        self.spawn_pending_poll(&js_stream, subject, &durable, &stop_tx);
+        self.spawn_pending_poll(&js_stream, subject, &durable, &label, &stop_tx);
 
         let sink = EventSink {
             bus: self.clone(),
             subject: subject.to_string(),
-            durable: durable.clone(),
+            name: ConsumerName {
+                durable: durable.clone(),
+                label: label.clone(),
+            },
             handler: Arc::new(handler),
             tenant_filter,
             stream_name,
             requested,
         };
-        let task = tokio::spawn(crate::pull::run(
-            self.clone(),
-            consumer,
-            DEFAULT_ACK_WAIT,
-            durable.clone(),
-            sink,
-            stop_rx,
-        ));
+        let bus = self.clone();
+        let (series, held) = (subject.to_string(), durable.clone());
+        let task = tokio::spawn(async move {
+            crate::pull::run(
+                bus.clone(),
+                consumer,
+                DEFAULT_ACK_WAIT,
+                held.clone(),
+                sink,
+                stop_rx,
+            )
+            .await;
+            // El `pending` de un durable que se va no debe seguir sumando.
+            if let Some(rest) = bus.inner.state_pending.forget(&series, &label, &held) {
+                bus.inner.metrics.consumer_pending(&series, &label, rest);
+            }
+        });
         lock(&self.inner.loops).push(task);
 
         Ok(Subscription {
@@ -1753,17 +1904,17 @@ impl Bus {
     ///
     /// El sondeo sigue corriendo y reporta el `num_pending` creciente. Ésa es la señal.
     ///
-    /// Se salta si no hay destino de métricas —la petición no le serviría a nadie— o si el
-    /// intervalo es cero.
+    /// Se salta si no hay destino de métricas: la petición no le serviría a nadie.
     fn spawn_pending_poll(
         &self,
         js_stream: &stream::Stream,
         subject: &str,
         durable: &str,
+        label: &str,
         stop_tx: &watch::Sender<bool>,
     ) {
-        let every = self.inner.opts.pending_poll;
-        if every.is_zero() || self.inner.opts.metrics.is_none() {
+        let every = pending_poll(self.inner.opts.pending_poll);
+        if self.inner.opts.metrics.is_none() {
             return;
         }
 
@@ -1772,6 +1923,8 @@ impl Bus {
         let mut stop = stop_tx.subscribe();
         let subject = subject.to_string();
         let durable = durable.to_string();
+        let label = label.to_string();
+        let bus = self.clone();
 
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
@@ -1786,7 +1939,13 @@ impl Bus {
                         // siguiente tick. Ni se propaga ni se registra: un broker con hipos
                         // llenaría el log de ruido y escondería los fallos de verdad.
                         if let Ok(info) = stream.consumer_info(&durable).await {
-                            metrics.consumer_pending(&subject, &durable, info.num_pending);
+                            let sum = bus.inner.state_pending.set(
+                                &subject,
+                                &label,
+                                &durable,
+                                info.num_pending,
+                            );
+                            metrics.consumer_pending(&subject, &label, sum);
                         }
                     }
                 }
@@ -1800,11 +1959,12 @@ impl Bus {
         &self,
         msg: &async_nats::jetstream::Message,
         subject: &str,
-        durable: &str,
+        name: &ConsumerName,
         handler: &dyn Handler,
         tenant_filter: Option<&str>,
         stop: watch::Receiver<bool>,
     ) -> Disposition {
+        let durable = name.durable.as_str();
         let info = msg.info().ok();
         // `delivered` empieza en 1 en la primera entrega, no en 0.
         let attempt = info
@@ -1814,9 +1974,13 @@ impl Bus {
         // La única señal que delata a un consumidor cuyo bucle murió: la conexión sigue
         // sana y solo el crecimiento de `pending` lo evidencia — 08-observability.md §4.
         if let Some(i) = &info {
-            self.inner
-                .metrics
-                .consumer_pending(subject, durable, i.pending);
+            self.inner.metrics.consumer_pending(
+                subject,
+                &name.label,
+                self.inner
+                    .state_pending
+                    .set(subject, &name.label, durable, i.pending),
+            );
         }
 
         // POISON se detecta ANTES del handler: el mensaje no es interpretable, así que el
@@ -1824,7 +1988,7 @@ impl Bus {
         let event = match parse_event(&msg.payload) {
             Ok(e) => e,
             Err(err) => {
-                return self.handle_poison(subject, durable, msg, err, stop).await;
+                return self.handle_poison(subject, name, msg, err, stop).await;
             }
         };
 
@@ -1855,7 +2019,7 @@ impl Bus {
                 // contarlo dos veces rompería `sum by (outcome) == total consumido`.
                 self.inner.metrics.event_consumed(
                     subject,
-                    durable,
+                    &name.label,
                     if signature_warning {
                         ConsumeOutcome::InvalidSignature
                     } else {
@@ -1864,7 +2028,7 @@ impl Bus {
                 );
                 self.inner.metrics.handler_duration(
                     subject,
-                    durable,
+                    &name.label,
                     inicio.elapsed().as_secs_f64(),
                 );
                 return Disposition::Ack;
@@ -1893,14 +2057,16 @@ impl Bus {
                     c.code, delay
                 ),
             );
-            self.inner.metrics.event_retried(subject, durable, attempt);
+            self.inner
+                .metrics
+                .event_retried(subject, &name.label, attempt);
             return Disposition::Nak(Some(delay));
         }
 
         self.route_to_dlq(
             msg,
             subject,
-            durable,
+            name,
             event,
             &handler_err,
             &c,
@@ -1977,7 +2143,7 @@ impl Bus {
         if self.inner.opts.validation.on_consume {
             if let Some(validator) = &self.inner.validator {
                 validator
-                    .validate(event, subject)
+                    .validate_read(event, subject)
                     .map_err(|e| Box::new(e) as HandlerError)?;
             }
         }
@@ -1996,7 +2162,7 @@ impl Bus {
         &self,
         msg: &async_nats::jetstream::Message,
         subject: &str,
-        durable: &str,
+        name: &ConsumerName,
         event: Event,
         handler_err: &HandlerError,
         c: &Classification,
@@ -2005,6 +2171,7 @@ impl Bus {
         signature_warning: bool,
         stop: watch::Receiver<bool>,
     ) -> Disposition {
+        let durable = name.durable.as_str();
         let reason = DlqReason::from(c.class);
         let error_text = format!("{}: {}", c.code, describe(handler_err.as_ref()));
 
@@ -2032,7 +2199,7 @@ impl Bus {
         // "mi lógica de negocio rechazó el evento". Son dos preguntas con dos dueños.
         self.inner.metrics.event_consumed(
             subject,
-            durable,
+            &name.label,
             if signature_warning || is_signature_code(&c.code) {
                 ConsumeOutcome::InvalidSignature
             } else if is_schema_code(&c.code) {
@@ -2043,10 +2210,10 @@ impl Bus {
         );
         self.inner
             .metrics
-            .event_dlq(subject, durable, DlqReasonLabel::from(reason), &c.code);
+            .event_dlq(subject, &name.label, DlqReasonLabel::from(reason), &c.code);
         self.inner
             .metrics
-            .handler_duration(subject, durable, inicio.elapsed().as_secs_f64());
+            .handler_duration(subject, &name.label, inicio.elapsed().as_secs_f64());
 
         if let Some(cb) = &self.inner.opts.on_dlq {
             cb(DlqEventInfo {
@@ -2087,19 +2254,20 @@ impl Bus {
     async fn handle_poison(
         &self,
         subject: &str,
-        durable: &str,
+        name: &ConsumerName,
         msg: &async_nats::jetstream::Message,
         err: FluxError,
         stop: watch::Receiver<bool>,
     ) -> Disposition {
+        let durable = name.durable.as_str();
         let text = describe(&err);
         let code = err.code().unwrap_or("POISON").to_string();
         self.inner
             .metrics
-            .event_consumed(subject, durable, ConsumeOutcome::Poison);
+            .event_consumed(subject, &name.label, ConsumeOutcome::Poison);
         self.inner
             .metrics
-            .event_dlq(subject, durable, DlqReasonLabel::Poison, &code);
+            .event_dlq(subject, &name.label, DlqReasonLabel::Poison, &code);
         self.log(LogLevel::Error, &format!("POISON en {subject}: {text}"));
         if let Some(cb) = &self.inner.opts.on_poison {
             cb(PoisonInfo {
@@ -2863,6 +3031,17 @@ fn effective_tenant_filter(subscription: Option<&str>, connection: Option<&str>)
         .or(connection)
         .filter(|t| !t.is_empty() && *t != "system")
         .map(ToString::to_string)
+}
+
+/// El tenant de un filtro forma parte del nombre del durable — 02-naming.md §4.
+fn validate_tenant_filter(tenant: &str) -> Result<(), FluxError> {
+    if tenant.len() <= 64 && is_kebab_lower(tenant) {
+        return Ok(());
+    }
+    Err(FluxError::Config(format!(
+        "el tenant del filtro `{tenant}` no cumple `^[a-z0-9]+(-[a-z0-9]+)*$` (64 caracteres como \
+         máximo) y forma parte del nombre del durable (02-naming.md §4)"
+    )))
 }
 
 /// Por qué `strict` no encontró filtro, dicho de forma accionable.

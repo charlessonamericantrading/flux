@@ -1524,6 +1524,28 @@ impl Bus {
         Ok(true)
     }
 
+    /// La respuesta, en quien la recibe: con modo lector para un MINOR que no conoce
+    /// (05-compatibility.md §2).
+    #[cfg_attr(
+        not(feature = "validation"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
+    fn validate_reply_data(&self, op: &RpcOperation, reply: &Event) -> Result<bool, FluxError> {
+        #[cfg(feature = "validation")]
+        if let Some(validator) = &self.inner.validator {
+            let local = self.rpc_schema_uri(op, RpcSide::Reply)?;
+            return validator.validate_rpc_reply(
+                &op.name_with_path(),
+                &local,
+                &reply.dataschema,
+                &reply.data,
+            );
+        }
+        #[cfg(not(feature = "validation"))]
+        let _ = (op, reply);
+        Ok(true)
+    }
+
     /// Todo lo de §4.1 paso 0: validar y construir **sin red**, en este orden —el primero que falla
     /// gana—: `RESERVED_DOMAIN`, `INVALID_RPC_CALL` (operación, timeout, `data` objeto),
     /// `INVALID_DATACLASSIFICATION` (aquí no puede darse: la clasificación es un enum), L3 (todos los
@@ -1779,7 +1801,7 @@ impl Bus {
                 if let Err(e) = self.verify_reply(&event) {
                     return (Err(e), false);
                 }
-                match self.validate_rpc_data(&prepared.op, RpcSide::Reply, &event.data) {
+                match self.validate_reply_data(&prepared.op, &event) {
                     Ok(true) => (Ok(event), false),
                     Ok(false) => {
                         self.log(
