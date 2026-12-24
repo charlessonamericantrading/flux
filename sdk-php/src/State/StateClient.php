@@ -520,13 +520,16 @@ final class StateClient
             ['entry' => $entry] = $this->decode($m->payload, $w->contract, $tenant, $key, $revision, $m->subject, $event, $warn);
             $ctx = new StateHandlerContext($attempt, $maxAttempts, $m->subject, $w->contract);
             EventContext::run(EventContext::fromEvent($event), fn () => ($w->handler)($entry, $ctx));
-            $this->respond($m, Ack::ACK);
-            // El aviso de firma GANA sobre el `ok` (como en los eventos): se procesó, pero hay que poder contar cuántos siguen sin firma.
-            $this->metrics->eventConsumed($w->subjectLabel, $w->consumerLabel, $warn ? ConsumeOutcome::InvalidSignature : ConsumeOutcome::Ok);
-            $this->metrics->handlerDuration($w->subjectLabel, $w->consumerLabel, microtime(true) - $started);
         } catch (\Throwable $e) {
             $this->fail($w, $m, $e, $event, $tenant, $key, $revision, $attempt, $maxAttempts, $started, $warn);
+
+            return;
         }
+        // Fuera del `try`: ni un ACK que no sale ni una métrica que lanza son un fallo del handler.
+        $this->respond($m, Ack::ACK);
+        // El aviso de firma GANA sobre el `ok` (como en los eventos): se procesó, pero hay que poder contar cuántos siguen sin firma.
+        $this->metrics->eventConsumed($w->subjectLabel, $w->consumerLabel, $warn ? ConsumeOutcome::InvalidSignature : ConsumeOutcome::Ok);
+        $this->metrics->handlerDuration($w->subjectLabel, $w->consumerLabel, microtime(true) - $started);
     }
 
     private function fail(

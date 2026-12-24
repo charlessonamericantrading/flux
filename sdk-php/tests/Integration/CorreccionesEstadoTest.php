@@ -72,4 +72,27 @@ final class CorreccionesEstadoTest extends CorreccionesTestCase
         $segunda->run(maxSeconds: 3, idleTimeoutMs: 300);
         self::assertTrue($listo);
     }
+
+    public function testUnAckQueNoSaleNoConvierteUnExitoEnFallo(): void
+    {
+        $opciones = new \Flux\ConnectOptions(
+            service: 'tienda-web', environment: 'test', version: '1.0.0', tenantId: 'acme', schemaBaseUrl: 'https://schemas.internal',
+            servers: self::$broker->servers(), logger: $this->logger, pendingPollMs: 0,
+        );
+        $hook = new HookedStateTransport(\Flux\Transport\SocketTransport::connect($opciones));
+        $hook->loseConfirm = true;
+        $bus = FluxBus::connect($opciones, $hook);
+        $vistas = 0;
+        $bus->state->watch(self::C, function () use (&$vistas): void {
+            $vistas++;
+        });
+        $bus->run(maxMessages: 3, maxSeconds: 10, idleTimeoutMs: 300);
+        $bus->close();
+
+        self::assertSame(3, $vistas);
+        self::assertSame(0, $this->mensajes('DLQ_CLIENTES'));
+        // Ni ack ni nak: siguen sin confirmar y se reentregarán al vencer su `ack_wait`.
+        $info = $this->ops->api('$JS.API.CONSUMER.INFO.STATE_CLIENTES.' . self::DURABLE);
+        self::assertSame(3, $info['num_ack_pending'] ?? null);
+    }
 }

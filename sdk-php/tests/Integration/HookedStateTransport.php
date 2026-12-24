@@ -21,6 +21,8 @@ final class HookedStateTransport implements StateTransport
     public ?\Closure $beforePublish = null;
     /** La primera publicación SE APLICA pero quien la hizo ve «wrong last sequence», como tras un reenvío de la librería. */
     public bool $loseAckOnce = false;
+    /** El `+ACK` de un handler que terminó bien no llega a salir. */
+    public bool $loseConfirm = false;
     /** @var (\Closure():void)|null Justo después de crear/leer el consumidor de un `watch`, con su `num_pending` ya leído. */
     public ?\Closure $afterEnsureConsumer = null;
 
@@ -112,6 +114,9 @@ final class HookedStateTransport implements StateTransport
 
     public function respond(string $replyTo, string $payload): void
     {
+        if ($this->loseConfirm && $payload === '+ACK') {
+            throw new \Flux\Nats\ConnectionException('se cortó al confirmar (simulado)');
+        }
         $this->inner->respond($replyTo, $payload);
     }
 

@@ -978,24 +978,6 @@ final class FluxBus
                 EventContext::fromEvent($event),
                 fn () => ($subscription->handler)($event, $context),
             );
-            $this->acknowledge($message, Ack::ACK);
-
-            // El aviso de firma GANA sobre el `ok`: el evento se procesó, sí, pero la
-            // pregunta que hay que poder responder antes de pasar a `require` es cuántos
-            // eventos siguen sin firmar. Contarlo como `ok` la borraría, y contarlo dos
-            // veces rompería `sum by (outcome) == total consumido`.
-            $this->metrics->eventConsumed(
-                $subject,
-                $subscription->durable,
-                $signatureWarning ? ConsumeOutcome::InvalidSignature : ConsumeOutcome::Ok,
-            );
-            $this->metrics->handlerDuration(
-                $subject,
-                $subscription->durable,
-                microtime(true) - $started,
-            );
-
-            return;
         } catch (\Throwable $e) {
             $this->handleFailure(
                 $subscription,
@@ -1007,7 +989,28 @@ final class FluxBus
                 $started,
                 $signatureWarning,
             );
+
+            return;
         }
+
+        // Fuera del `try`: el handler ya hizo su trabajo, y ni un ACK que no sale ni una métrica que lanza son un fallo suyo.
+        // Tratarlos así mandaría a la DLQ un evento procesado. Sin ACK se reentrega, y la idempotencia lo absorbe.
+        $this->acknowledge($message, Ack::ACK);
+
+        // El aviso de firma GANA sobre el `ok`: el evento se procesó, sí, pero la
+        // pregunta que hay que poder responder antes de pasar a `require` es cuántos
+        // eventos siguen sin firmar. Contarlo como `ok` la borraría, y contarlo dos
+        // veces rompería `sum by (outcome) == total consumido`.
+        $this->metrics->eventConsumed(
+            $subject,
+            $subscription->durable,
+            $signatureWarning ? ConsumeOutcome::InvalidSignature : ConsumeOutcome::Ok,
+        );
+        $this->metrics->handlerDuration(
+            $subject,
+            $subscription->durable,
+            microtime(true) - $started,
+        );
     }
 
     private function handleFailure(

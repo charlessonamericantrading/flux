@@ -620,6 +620,51 @@ final class FluxBusTest extends TestCase
         );
     }
 
+    public function testUnaMetricaQueLanzaNoMandaALaDlqUnEventoProcesado(): void
+    {
+        $sink = $this->createStub(\Flux\Metrics\MetricsSink::class);
+        $sink->method('eventConsumed')->willThrowException(new \RuntimeException('el exportador se cayó'));
+        $bus = FluxBus::connect(
+            new ConnectOptions(service: 'facturacion-api', environment: 'dev', version: '1.0.0', metrics: $sink),
+            $this->transport,
+        );
+        $bus->subscribe(self::SUBJECT, static function (): void {});
+        $this->deliver(ProtocolFixture::event(), attempt: Protocol::MAX_DELIVER);
+        $bus->run(maxMessages: 1);
+
+        self::assertSame([], $this->transport->publishedTo(self::DLQ));
+        self::assertSame(['+ACK'], $this->transport->ackTokens());
+    }
+
+    public function testUnAckQueNoSaleNoConvierteUnExitoEnFallo(): void
+    {
+        // El handler ya hizo su trabajo: que se corte la conexión al confirmar no es un fallo suyo. Se reentrega y ya está.
+        $this->transport->failRespondTokens = ['+ACK'];
+        $dlq = 0;
+        $bus = FluxBus::connect(
+            new ConnectOptions(
+                service: 'facturacion-api',
+                environment: 'dev',
+                version: '1.0.0',
+                onDlq: static function () use (&$dlq): void {
+                    $dlq++;
+                },
+            ),
+            $this->transport,
+        );
+        $llamadas = 0;
+        $bus->subscribe(self::SUBJECT, function () use (&$llamadas): void {
+            $llamadas++;
+        });
+        $this->deliver(ProtocolFixture::event(), attempt: Protocol::MAX_DELIVER);
+        $bus->run(maxMessages: 1);
+
+        self::assertSame(1, $llamadas);
+        self::assertSame([], $this->transport->publishedTo(self::DLQ), 'un evento procesado acabó en la DLQ');
+        self::assertSame(0, $dlq);
+        self::assertSame([], $this->transport->ackTokens(), 'ni term ni nak: el evento está procesado');
+    }
+
     private function deliver(FluxEvent $event, int $attempt = 1): void
     {
         $this->transport->deliver(
