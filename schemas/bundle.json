@@ -1,11 +1,213 @@
 {
-  "$comment": "GENERADO por scripts/bundle-schemas.mjs — no editar a mano. Indexa los JSON Schema por la URI que aparece en el atributo dataschema del CloudEvent.",
+  "$comment": "GENERADO por scripts/bundle-schemas.mjs — no editar a mano. Indexa los JSON Schema por la URI que aparece en el atributo dataschema del CloudEvent. `subjects`, `state` y `rpc` resuelven el esquema de versión más alta de un contrato de evento, de estado y de una operación de petición/respuesta (esta, uno por lado: { request, reply }) respectivamente.",
   "generatedFrom": "schemas/",
-  "count": 1,
+  "count": 11,
   "subjects": {
+    "facturacion.factura.v2.emitida": "https://schemas.internal/facturacion/factura/emitida/2.0.0.json",
+    "inventario.stock.v1.ajustado": "https://schemas.internal/inventario/stock/ajustado/1.0.0.json",
+    "pedidos.pedido.v1.cancelado": "https://schemas.internal/pedidos/pedido/cancelado/1.0.0.json",
     "pedidos.pedido.v1.creado": "https://schemas.internal/pedidos/pedido/creado/1.0.0.json"
   },
+  "state": {
+    "clientes.cliente.v1": "https://schemas.internal/state/clientes/cliente/1.0.0.json"
+  },
+  "rpc": {
+    "clientes.cliente.v1.calcular-descuento": {
+      "request": "https://schemas.internal/rpc/clientes/cliente/calcular-descuento/request/1.0.0.json",
+      "reply": "https://schemas.internal/rpc/clientes/cliente/calcular-descuento/reply/1.0.0.json"
+    },
+    "clientes.cliente.v1.obtener": {
+      "request": "https://schemas.internal/rpc/clientes/cliente/obtener/request/1.0.0.json",
+      "reply": "https://schemas.internal/rpc/clientes/cliente/obtener/reply/1.0.0.json"
+    }
+  },
   "schemas": {
+    "https://schemas.internal/facturacion/factura/emitida/2.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/facturacion/factura/emitida/2.0.0.json",
+      "title": "facturacion.factura.v2.emitida",
+      "description": "Una factura ha sido emitida a partir de un pedido. Emitido por facturacion-api, dueño del agregado. Todos los importes son enteros en la unidad mínima de `moneda`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "facturaId",
+        "pedidoId",
+        "clienteId",
+        "aggregateVersion",
+        "numero",
+        "baseImponibleCents",
+        "impuestosCents",
+        "totalCents",
+        "moneda"
+      ],
+      "properties": {
+        "facturaId": {
+          "type": "string",
+          "pattern": "^fac-[0-9a-z]{3,32}$",
+          "description": "Identificador del agregado. Coincide con el atributo `subject` del CloudEvent."
+        },
+        "pedidoId": {
+          "type": "string",
+          "pattern": "^ped-[0-9a-z]{3,32}$",
+          "description": "Pedido que originó la factura. Referencia al agregado de pedidos.pedido.v1.creado."
+        },
+        "clienteId": {
+          "type": "string",
+          "pattern": "^cli-[0-9a-z]{3,32}$",
+          "description": "Referencia al cliente. Los datos fiscales (nombre, NIF, dirección) son PII y viven en el servicio de clientes, no en el bus — ver 06-security.md §5.1."
+        },
+        "aggregateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Contador monotónico del agregado. El consumidor descarta eventos con versión menor o igual a la ya aplicada."
+        },
+        "numero": {
+          "type": "string",
+          "pattern": "^[A-Z0-9][A-Z0-9-]{2,31}$",
+          "description": "Número legal de la factura, único y correlativo dentro de su serie."
+        },
+        "baseImponibleCents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Base imponible en la unidad mínima de `moneda`."
+        },
+        "impuestosCents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Impuestos en la unidad mínima de `moneda`."
+        },
+        "totalCents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total de la factura (base + impuestos) en la unidad mínima de `moneda`. Entero, nunca float."
+        },
+        "moneda": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$",
+          "description": "Código ISO 4217."
+        }
+      }
+    },
+    "https://schemas.internal/inventario/stock/ajustado/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/inventario/stock/ajustado/1.0.0.json",
+      "title": "inventario.stock.v1.ajustado",
+      "description": "La existencia de un SKU en un almacén ha cambiado por un ajuste (recuento, merma, recepción, devolución). Emitido por inventario-api, dueño del agregado. Lleva la cantidad antes y después para que el consumidor no tenga que llamar de vuelta a inventario-api para conocer el nuevo valor.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stockId",
+        "sku",
+        "aggregateVersion",
+        "cantidadAnterior",
+        "cantidadNueva",
+        "motivo"
+      ],
+      "properties": {
+        "stockId": {
+          "type": "string",
+          "pattern": "^stk-[0-9a-z]{3,32}$",
+          "description": "Identificador del agregado (un SKU en un almacén). Coincide con el atributo `subject` del CloudEvent."
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Artículo ajustado. Mismo `sku` que usan las líneas de pedidos.pedido.v1.creado."
+        },
+        "almacenId": {
+          "type": "string",
+          "pattern": "^alm-[0-9a-z]{2,32}$",
+          "description": "Referencia al almacén."
+        },
+        "aggregateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Contador monotónico del agregado. El consumidor descarta eventos con versión menor o igual a la ya aplicada."
+        },
+        "cantidadAnterior": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Unidades en existencia antes del ajuste."
+        },
+        "cantidadNueva": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Unidades en existencia tras el ajuste. Es el valor, no el delta: un consumidor que pierde un evento no acumula el error."
+        },
+        "motivo": {
+          "type": "string",
+          "enum": [
+            "recuento",
+            "merma",
+            "recepcion",
+            "devolucion"
+          ],
+          "x-extensible-enum": true,
+          "description": "Causa del ajuste. Enum EXTENSIBLE: pueden añadirse valores en un MINOR, así que el consumidor DEBE tener una rama por defecto no destructiva — ver 05-compatibility.md §2.3."
+        }
+      }
+    },
+    "https://schemas.internal/pedidos/pedido/cancelado/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/pedidos/pedido/cancelado/1.0.0.json",
+      "title": "pedidos.pedido.v1.cancelado",
+      "description": "Un pedido ha sido cancelado, por el cliente o por el sistema. Emitido por pedidos-api, dueño del agregado. Un consumidor que ya había reservado stock o emitido factura debe deshacerlo de forma idempotente: este evento puede llegar repetido.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pedidoId",
+        "clienteId",
+        "aggregateVersion",
+        "motivo",
+        "reembolsoCents",
+        "moneda"
+      ],
+      "properties": {
+        "pedidoId": {
+          "type": "string",
+          "pattern": "^ped-[0-9a-z]{3,32}$",
+          "description": "Identificador del agregado. Coincide con el atributo `subject` del CloudEvent."
+        },
+        "clienteId": {
+          "type": "string",
+          "pattern": "^cli-[0-9a-z]{3,32}$",
+          "description": "Referencia al cliente. NO se incluye PII del cliente aquí — ver 06-security.md §5.1."
+        },
+        "aggregateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Contador monotónico del agregado. El consumidor descarta eventos con versión menor o igual a la ya aplicada."
+        },
+        "motivo": {
+          "type": "string",
+          "enum": [
+            "cliente",
+            "sin-stock",
+            "fraude",
+            "pago-fallido"
+          ],
+          "x-extensible-enum": true,
+          "description": "Causa de la cancelación. Enum EXTENSIBLE: pueden añadirse valores en un MINOR, así que el consumidor DEBE tener una rama por defecto no destructiva — ver 05-compatibility.md §2.3."
+        },
+        "reembolsoCents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Importe a reembolsar en la unidad mínima de `moneda`. Entero, nunca float. Cero si el pedido no llegó a cobrarse."
+        },
+        "moneda": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$",
+          "description": "Código ISO 4217."
+        },
+        "comentarioCliente": {
+          "type": "string",
+          "maxLength": 500,
+          "x-pii": true,
+          "description": "Texto libre del cliente al cancelar. Marcado x-pii: el SDK lo redacta en logs y fuerza dataclassification >= confidential."
+        }
+      }
+    },
     "https://schemas.internal/pedidos/pedido/creado/1.0.0.json": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "$id": "https://schemas.internal/pedidos/pedido/creado/1.0.0.json",
@@ -98,6 +300,251 @@
           "maxLength": 500,
           "x-pii": true,
           "description": "Texto libre del cliente. Marcado x-pii: el SDK lo redacta en logs y fuerza dataclassification >= confidential."
+        }
+      }
+    },
+    "https://schemas.internal/rpc/clientes/cliente/calcular-descuento/reply/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/rpc/clientes/cliente/calcular-descuento/reply/1.0.0.json",
+      "title": "rpc clientes.cliente.v1.calcular-descuento — respuesta",
+      "description": "La RESPUESTA de `clientes.cliente.v1.calcular-descuento`, con `type: com.flux.rpc.clientes.cliente.calcular-descuento.reply.v1`. El descuento va en la unidad mínima de la moneda de la petición. Quien escribe esta respuesta es el dueño y quienes la leen son los llamantes: añadir un valor a un enum exigiría `x-extensible-enum` (11-request-reply.md §11).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "descuentoCents",
+        "moneda"
+      ],
+      "properties": {
+        "descuentoCents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Descuento en la unidad mínima de la moneda. Nunca un decimal."
+        },
+        "moneda": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$",
+          "description": "Moneda, ISO 4217: la de la petición."
+        },
+        "motivo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Por qué se aplica ese descuento, en texto legible. Opcional."
+        }
+      }
+    },
+    "https://schemas.internal/rpc/clientes/cliente/calcular-descuento/request/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/rpc/clientes/cliente/calcular-descuento/request/1.0.0.json",
+      "title": "rpc clientes.cliente.v1.calcular-descuento — petición",
+      "description": "La PETICIÓN de `clientes.cliente.v1.calcular-descuento`: un CÁLCULO, no un dato guardado —el caso para el que existe la petición/respuesta—. Va con `type: com.flux.rpc.clientes.cliente.calcular-descuento.request.v1`. Lleva la referencia `clienteId`, nunca el dato del cliente. Importes en enteros de la unidad mínima (`totalCents`) más moneda ISO 4217 (01-envelope.md §4). Ejemplos byte a byte en 11-request-reply.md §3.5.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clienteId",
+        "totalCents",
+        "moneda"
+      ],
+      "properties": {
+        "clienteId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+          "description": "Identificador del cliente: una referencia opaca, nunca PII. Es el mismo `clienteId` que llevan los eventos y la clave del estado de `clientes.cliente.v1`."
+        },
+        "totalCents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total del pedido en la unidad mínima de la moneda (céntimos). Nunca un decimal."
+        },
+        "moneda": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$",
+          "description": "Moneda, ISO 4217."
+        },
+        "campana": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Campaña comercial en curso, si hay una. Opcional."
+        }
+      }
+    },
+    "https://schemas.internal/rpc/clientes/cliente/obtener/reply/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/rpc/clientes/cliente/obtener/reply/1.0.0.json",
+      "title": "rpc clientes.cliente.v1.obtener — respuesta",
+      "description": "La RESPUESTA de `clientes.cliente.v1.obtener`, con `type: com.flux.rpc.clientes.cliente.obtener.reply.v1`. Lleva dato personal (`nombre`, `email`), así que los campos van con `x-pii` y el que responde la clasifica `confidential`: el broker no la persiste (core NATS, sin stream) mientras ningún stream capture `rpc.>` (`flux doctor`, 11-request-reply.md §8). Quien escribe esta respuesta es el dueño y quienes la leen son los llamantes: un valor nuevo en un enum EXIGE `x-extensible-enum`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clienteId",
+        "nombre",
+        "email"
+      ],
+      "properties": {
+        "clienteId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+          "description": "Identificador del cliente: una referencia opaca, nunca PII. Es el mismo `clienteId` que llevan los eventos y la clave del estado de `clientes.cliente.v1`."
+        },
+        "nombre": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "x-pii": true,
+          "description": "Nombre completo. Dato personal: el SDK lo redacta en logs."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "pattern": "^[^@\\s]+@[^@\\s]+$",
+          "x-pii": true,
+          "description": "Correo electrónico. Dato personal: el SDK lo redacta en logs."
+        },
+        "pais": {
+          "type": "string",
+          "pattern": "^[A-Z]{2}$",
+          "description": "País de residencia, ISO 3166-1 alfa-2. Opcional."
+        }
+      }
+    },
+    "https://schemas.internal/rpc/clientes/cliente/obtener/request/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/rpc/clientes/cliente/obtener/request/1.0.0.json",
+      "title": "rpc clientes.cliente.v1.obtener — petición",
+      "description": "La PETICIÓN de la operación `clientes.cliente.v1.obtener` (subject `rpc.clientes.cliente.v1.obtener`), con `type: com.flux.rpc.clientes.cliente.obtener.request.v1`. Ejemplo de FORMA: cómo se declara un esquema de petición y su respuesta con `x-pii`. Ojo: leer un dato que el dueño GUARDA es estado (`state.get` / `state.watch`, 10-state.md), no petición/respuesta (11-request-reply.md §1); una operación así solo se justifica si el dueño no replica el agregado como estado. Quien escribe este esquema es el DUEÑO, que es quien lo lee: ver la regla de compatibilidad de 11-request-reply.md §11.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clienteId"
+      ],
+      "properties": {
+        "clienteId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+          "description": "Identificador del cliente: una referencia opaca, nunca PII. Es el mismo `clienteId` que llevan los eventos y la clave del estado de `clientes.cliente.v1`."
+        }
+      }
+    },
+    "https://schemas.internal/state/clientes/cliente/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/state/clientes/cliente/1.0.0.json",
+      "title": "state clientes.cliente.v1",
+      "description": "El valor ACTUAL de un cliente, publicado por crm-api, dueño del agregado, en el subject `state.clientes.cliente.v1.<tenant>.<clienteId>`. A diferencia de los eventos del dominio —que llevan solo la referencia `clienteId`—, el estado SÍ lleva el dato personal: va clasificado `confidential`, los campos con PII llevan `x-pii`, y se puede borrar con `state.delete`, que lo sustituye por una lápida. Ver 10-state.md.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clienteId",
+        "nombre",
+        "email",
+        "aggregateVersion"
+      ],
+      "properties": {
+        "clienteId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+          "description": "Identificador del agregado. Coincide con la CLAVE del estado y con el atributo `subject` del CloudEvent: es un identificador opaco, nunca PII."
+        },
+        "aggregateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Contador monotónico del agregado, el mismo que llevan sus eventos. OBLIGATORIO en todo estado: `put` lo compara con el del valor actual y no escribe una versión que no avanza (resultado `stale`). Sobrevive a los borrados: una clave borrada y recreada continúa desde la versión de su lápida — 10-state.md §3.4, §4."
+        },
+        "nombre": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "x-pii": true,
+          "description": "Nombre completo del cliente. Dato personal: el SDK lo redacta en logs, y desaparece con la lápida."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "pattern": "^[^@\\s]+@[^@\\s]+$",
+          "x-pii": true,
+          "description": "Correo electrónico del cliente. Dato personal: el SDK lo redacta en logs, y desaparece con la lápida."
+        },
+        "pais": {
+          "type": "string",
+          "pattern": "^[A-Z]{2}$",
+          "description": "País de residencia, ISO 3166-1 alfa-2. Opcional."
+        }
+      }
+    },
+    "https://schemas.internal/system/rpc/error/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/system/rpc/error/1.0.0.json",
+      "title": "system.rpc.error",
+      "description": "El error de una petición/respuesta: lo que el que responde devuelve EN LUGAR de la respuesta. Es el `dataschema` FIJO de todo error, de cualquier operación, con `type: com.flux.rpc.error.v1` y `dataclassification: internal`. `class` es binaria —`retryable` o `permanent`—: quien llama lo convierte en `RetryableError` o `PermanentError`, y un handler de eventos que llama a una operación hereda la clasificación sin hacer nada. `code` es un identificador estable (`HTTP_503`, `PEDIDO_YA_CANCELADO`), nunca el mensaje. `message` NO DEBE contener valores de `data` —cita rutas (`/totalCents`), no contenidos—: acaba en logs. `retryAfterMs` solo tiene sentido con `retryable` — 11-request-reply.md §3.3.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "class": {
+          "type": "string",
+          "enum": [
+            "retryable",
+            "permanent"
+          ],
+          "description": "Qué hacer con el fallo: reintentar o no. `poison` no viaja: para quien llama, una petición que el otro lado no pudo interpretar es `permanent`."
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$",
+          "maxLength": 64,
+          "description": "Código estable y agrupable (04-errors.md §5): MAYÚSCULAS y guiones bajos. Nunca el texto del error."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Qué falló y cómo se arregla, para quien lee el log. Sin valores de `data` ni el texto de excepciones no clasificadas."
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Sugerencia para el PRIMER reintento, en milisegundos. Solo con `class: retryable`."
+        }
+      },
+      "if": {
+        "properties": {
+          "class": {
+            "const": "permanent"
+          }
+        },
+        "required": [
+          "class"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "retryAfterMs"
+          ]
+        }
+      }
+    },
+    "https://schemas.internal/system/state/eliminado/1.0.0.json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "https://schemas.internal/system/state/eliminado/1.0.0.json",
+      "title": "system.state.eliminado",
+      "description": "La lápida de una entrada de estado: lo que `state.delete` publica en el subject de la clave, sustituyendo al valor anterior, que sale del stream. Es el `dataschema` FIJO de toda lápida, de cualquier contrato. `data` lleva SOLO la versión: ningún dato que borrar. Va con `type: com.flux.state.<dominio>.<agregado>.deleted.v<major>` y `dataclassification: internal`. La versión existe porque `put` lee la lápida para decidir si una escritura nueva es `stale`; una clave borrada solo se recrea con una versión estrictamente mayor — 10-state.md §4.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aggregateVersion"
+      ],
+      "properties": {
+        "aggregateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "La versión de la lápida: DEBE superar la del valor que borra. Una lápida con versión menor o igual a la actual es `stale` y no se escribe."
         }
       }
     }

@@ -40,6 +40,8 @@ const (
 	// MaxMessageBytes es el techo del mensaje serializado. Por encima, claim-check:
 	// se publica {uri, sha256, bytes}, no el contenido — 01-envelope.md §6.
 	MaxMessageBytes = 1_048_576
+	// MaxEventBytes es lo más que Publish acepta: 1 MiB menos 8 KiB.
+	MaxEventBytes = MaxMessageBytes - 8_192
 )
 
 // Configuración canónica de consumidor — 03-delivery.md §2.
@@ -132,8 +134,47 @@ func TotalTimeToDLQ() time.Duration {
 
 // SubjectPattern valida `<dominio>.<agregado>.v<major>.<evento>` — 02-naming.md §1.
 var SubjectPattern = regexp.MustCompile(
-	`^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]*\.[a-z0-9]+(-[a-z0-9]+)*$`,
+	`^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]{0,3}\.[a-z0-9]+(-[a-z0-9]+)*$`,
 )
+
+// ServicePattern valida el nombre de un servicio: `[a-z0-9]` y guiones, sin puntos. Alimenta los nombres de
+// durable consumer y el prefijo del inbox (`_INBOX.<servicio>`), así que no puede contener un punto: el
+// prefijo de un servicio nunca es un prefijo de otro — 02-naming.md §4, 06-security.md §3.3.
+var ServicePattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// InvalidServiceNameError señala un nombre de servicio que no cumple ServicePattern. No lleva ninguno de los
+// códigos de `connect()` (04-errors.md §5.3): no es ninguna de esas situaciones.
+type InvalidServiceNameError struct{ Service string }
+
+func (e *InvalidServiceNameError) Error() string {
+	return fmt.Sprintf("nombre de servicio inválido %q: debe cumplir ^[a-z0-9]+(-[a-z0-9]+)*$ (minúsculas, dígitos y "+
+		"guiones, sin puntos). Alimenta los nombres de durable y el inbox privado `_INBOX.<servicio>`; un punto "+
+		"haría que el prefijo de un servicio fuera el de otro (02-naming.md §4)", e.Service)
+}
+
+// reservedDomains son los dominios que no son dominios — 02-naming.md §1.3, protocol.json
+// `naming.reservedDomains`. Cada uno es un espacio de nombres del protocolo (`dlq.`, `state.`, `rpc.`), y un
+// dominio con ese nombre colisionaría con él EN EL BROKER (`subjects overlap with an existing stream`, A-43).
+// Peor: un evento publicado en `state.` no pasaría por el chequeo de secuencia del estado, y uno de core
+// sobrescribe sin acuse (A-45).
+var reservedDomains = [...]string{"dlq", "state", "rpc", "system"}
+
+// ReservedDomains devuelve los dominios reservados del protocolo.
+func ReservedDomains() []string { return append([]string(nil), reservedDomains[:]...) }
+
+// assertNotReservedDomain devuelve RESERVED_DOMAIN si el primer token de un subject, un contrato o una
+// operación es un dominio reservado. Se comprueba ANTES que la forma: `dlq.pedidos.pedido.v1.creado` tiene
+// cinco tokens y «debe tener cuatro» no diría qué pasa de verdad. La coincidencia es EXACTA: `states` no es
+// `state`, y `State` es una operación mal formada, no un dominio reservado.
+func assertNotReservedDomain(subjectOrContract, what string) error {
+	domain, _, _ := strings.Cut(subjectOrContract, ".")
+	for _, r := range reservedDomains {
+		if domain == r {
+			return &ReservedDomainError{baseError{CodeReservedDomain, ClassPermanent, nil}, domain, what}
+		}
+	}
+	return nil
+}
 
 // ParsedSubject son los cuatro tokens de un subject ya validado.
 type ParsedSubject struct {
@@ -164,6 +205,11 @@ func (e *InvalidSubjectError) Error() string {
 // AGREGADO ("ped-123"). En este SDK ese atributo se llama AggregateID y solo se
 // mapea a `subject` al serializar — 01-envelope.md §2.1.
 func ParseSubject(subject string) (ParsedSubject, error) {
+	// Todo lo que recibe un subject —Publish, Subscribe, DurableName…— pasa por aquí: un dominio reservado se
+	// rechaza antes de tocar la red (10-state.md §2.7).
+	if err := assertNotReservedDomain(subject, "subject"); err != nil {
+		return ParsedSubject{}, err
+	}
 	// La comprobación de minúsculas va ANTES que el patrón para poder dar un mensaje
 	// útil: los subjects de NATS son case-sensitive, así que "Pedidos.pedido.v1.creado"
 	// crea un subject fantasma al que nadie está suscrito y no produce ningún error.
@@ -244,6 +290,29 @@ func DurableName(service, subject string) (string, error) {
 	}
 	flat := strings.NewReplacer(".", "_", "-", "_").Replace(subject)
 	return service + "__" + flat, nil
+}
+
+// tenantInNamePattern: ni puntos, ni comodines, ni mayúsculas — 02-naming.md §4.
+var tenantInNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
+const tenantMaxLength = 64
+
+// DurableNameForTenant devuelve el durable de una suscripción filtrada por tenant:
+// `facturacion-api__pedidos_pedido_v1_creado__acme`. Con tenantID vacío, DurableName.
+//
+// Un durable compartido REPARTE los mensajes: dos copias del servicio, una por tenant,
+// confirmaban y descartaban cada una los de la otra — 24 de 100 perdidos sin error (A-261).
+func DurableNameForTenant(service, subject, tenantID string) (string, error) {
+	base, err := DurableName(service, subject)
+	if err != nil || tenantID == "" {
+		return base, err
+	}
+	if len(tenantID) > tenantMaxLength || !tenantInNamePattern.MatchString(tenantID) {
+		return "", fmt.Errorf("flux: el tenant %q no puede ir en el nombre de un consumidor: "+
+			"minúsculas, dígitos y guiones, %d caracteres como máximo (02-naming.md §4). Si no "+
+			"puedes cambiarlo, usa WithDurable con un nombre distinto por tenant", tenantID, tenantMaxLength)
+	}
+	return base + "__" + strings.ReplaceAll(tenantID, "-", "_"), nil
 }
 
 // DLQSubject antepone `dlq.` al subject original.

@@ -9,6 +9,12 @@
 //! Deliberadamente delgado: **no rellena nada**. `id`, `time` y `dlqtime` vienen del
 //! vector; si los generase el SDK, los bytes no serían comparables entre lenguajes.
 //!
+//! Además de `build`, `dlq`, `sign`, `verify` y `parse`, implementa las cuatro operaciones de la
+//! capacidad `state` (`state-build`, `state-tombstone`, `state-subject` y `state-dlq`) y las cinco de
+//! la capacidad `rpc` (`rpc-request`, `rpc-reply`, `rpc-error`, `rpc-operation` y `rpc-timeout`:
+//! `conformance/cases/cross-sdk-rpc-envelope.json`): el runner las ejecuta solo en los SDKs que las
+//! declaran en `protocol.json`.
+//!
 //! ```text
 //! echo '{"op":"build","event":{…}}' | cargo run --quiet --bin conformance-harness --features signing
 //! ```
@@ -21,8 +27,12 @@ use std::io::Read;
 use chrono::{DateTime, Utc};
 use flux::signing::{Signer, SigningOptions, VerificationMode, Verifier};
 use flux::{
-    build_event, data_to_raw, parse_event, serialize, to_dlq_event, BuildEventInput,
-    DataClassification, DlqInfo, DlqReason, Event, FluxError,
+    build_event, build_rpc_error, build_rpc_reply, build_rpc_request, build_state_event,
+    build_state_tombstone, canonical_data, data_to_raw, parse_event, parse_rpc_time, parse_time,
+    resolve_timeout_ms, rpc_dataschema, rpc_subject, serialize, state_dataschema, state_subject,
+    to_dlq_event, to_state_dlq_event, BuildEventInput, DataClassification, DlqInfo, DlqReason,
+    ErrorClass, Event, FluxError, ReplyTo, RpcErrorBody, RpcErrorInput, RpcReplyInput,
+    RpcRequestInput, RpcRequestRef, RpcSide, StateEventInput, StateTombstoneInput,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -87,6 +97,174 @@ struct DlqEntrada {
     dlqtime: String,
 }
 
+// ─── Entrada de estado (capacidad `state`) ───────────────────────────────────
+//
+// PLANA, como el `input` de los fixtures de `cross-sdk-state-envelope.json` más el `op`. Se
+// parsea del mismo texto que `Entrada` (los campos que una no conoce, la otra los ignora) y
+// `data` sigue siendo `RawValue`: los bytes del payload son los del vector.
+
+/// `state-subject`: solo lo que forma el subject de NATS.
+#[derive(Deserialize)]
+struct SujetoEntrada {
+    contract: String,
+    #[serde(rename = "tenantId")]
+    tenant_id: String,
+    key: String,
+}
+
+/// `state-build`, y el `original` de `state-dlq`. `dataschema` NO viene: lo deriva el SDK.
+#[derive(Deserialize)]
+struct PutEntrada {
+    contract: String,
+    #[serde(rename = "tenantId")]
+    tenant_id: String,
+    key: String,
+    id: String,
+    source: String,
+    time: String,
+    correlationid: String,
+    producerversion: String,
+    classification: String,
+    #[serde(default)]
+    causationid: Option<String>,
+    #[serde(default)]
+    traceparent: Option<String>,
+    #[serde(default)]
+    tracestate: Option<String>,
+    data: Box<RawValue>,
+}
+
+/// `state-tombstone`. La lápida no lleva `classification` ni `data`: son fijos.
+#[derive(Deserialize)]
+struct LapidaEntrada {
+    contract: String,
+    #[serde(rename = "tenantId")]
+    tenant_id: String,
+    key: String,
+    id: String,
+    source: String,
+    time: String,
+    correlationid: String,
+    producerversion: String,
+    #[serde(rename = "aggregateVersion")]
+    aggregate_version: u64,
+    #[serde(default)]
+    causationid: Option<String>,
+    #[serde(default)]
+    traceparent: Option<String>,
+    #[serde(default)]
+    tracestate: Option<String>,
+}
+
+/// `state-dlq`: el original (una entrada de `state-build`) y la revisión del stream. Los `dlq*`
+/// se leen de `Entrada::dlq`, igual que en `dlq`.
+#[derive(Deserialize)]
+struct DlqEstadoEntrada {
+    original: PutEntrada,
+    revision: u64,
+}
+
+// ─── Entrada de petición/respuesta (capacidad `rpc`) ─────────────────────────
+//
+// PLANA, como el `input` de los fixtures de `cross-sdk-rpc-envelope.json` más el `op`. `data` sigue
+// siendo `RawValue`: los bytes del payload son los del vector. `dataschema` NO viene: lo deriva el SDK
+// de la operación, porque es parte de lo que se compara.
+
+/// `rpc-request`.
+#[derive(Deserialize)]
+struct RpcPeticionEntrada {
+    operation: String,
+    #[serde(rename = "tenantId")]
+    tenant_id: String,
+    #[serde(default, rename = "aggregateId")]
+    aggregate_id: Option<String>,
+    id: String,
+    source: String,
+    time: String,
+    correlationid: String,
+    producerversion: String,
+    classification: String,
+    #[serde(default)]
+    causationid: Option<String>,
+    #[serde(default)]
+    traceparent: Option<String>,
+    #[serde(default)]
+    tracestate: Option<String>,
+    data: Box<RawValue>,
+}
+
+/// La petición a la que contestan `rpc-reply` y `rpc-error`: lo que la respuesta **hereda**. El
+/// `correlationid` de primer nivel que traen los vectores es redundante y aquí no se usa.
+#[derive(Deserialize)]
+struct RpcReferenciaEntrada {
+    operation: String,
+    id: String,
+    correlationid: String,
+    tenantid: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    partitionkey: Option<String>,
+}
+
+impl From<RpcReferenciaEntrada> for RpcRequestRef {
+    fn from(r: RpcReferenciaEntrada) -> Self {
+        Self {
+            operation: r.operation,
+            id: r.id,
+            correlationid: r.correlationid,
+            tenantid: r.tenantid,
+            subject: r.subject,
+            partitionkey: r.partitionkey,
+        }
+    }
+}
+
+/// `rpc-reply`.
+#[derive(Deserialize)]
+struct RpcRespuestaEntrada {
+    request: RpcReferenciaEntrada,
+    id: String,
+    source: String,
+    time: String,
+    producerversion: String,
+    classification: String,
+    #[serde(default)]
+    traceparent: Option<String>,
+    data: Box<RawValue>,
+}
+
+/// Distingue `"clave": null` (presente, y con un valor que casi siempre es inválido) de la clave ausente, que
+/// serde confunde en un `Option`.
+fn presente<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+/// El `error` de `rpc-error`.
+#[derive(Deserialize)]
+struct RpcCuerpoErrorEntrada {
+    class: String,
+    code: String,
+    message: String,
+    /// Como `timeoutMs`: un entero escrito con `.0` o con exponente es un entero para JavaScript. `null` NO es
+    /// «ausente» (como en el arnés de Node): es inválido, y por eso se lee con `presente`.
+    #[serde(default, rename = "retryAfterMs", deserialize_with = "presente")]
+    retry_after_ms: Option<Value>,
+}
+
+/// `rpc-error`.
+#[derive(Deserialize)]
+struct RpcErrorEntrada {
+    request: RpcReferenciaEntrada,
+    id: String,
+    source: String,
+    time: String,
+    producerversion: String,
+    #[serde(default)]
+    traceparent: Option<String>,
+    error: RpcCuerpoErrorEntrada,
+}
+
 #[derive(Deserialize)]
 struct FirmaEntrada {
     #[serde(rename = "privateKeyPem")]
@@ -138,18 +316,19 @@ fn cuerpo(e: &Entrada) -> Result<Vec<u8>, Fallo> {
     b64_decode(b64).map_err(|m| Fallo::nuevo("HARNESS_INPUT", m))
 }
 
+/// Una clasificación fuera del enum es `INVALID_DATACLASSIFICATION`, como en el SDK.
+fn clasificacion(texto: &str) -> Result<DataClassification, Fallo> {
+    DataClassification::from_str_exact(texto).ok_or_else(|| {
+        Fallo::nuevo(
+            "INVALID_DATACLASSIFICATION",
+            format!("dataclassification fuera del enum: {texto}"),
+        )
+    })
+}
+
 /// El arnés **NO** rellena nada: todos los atributos salen del vector.
 fn construir(e: &EventoEntrada) -> Result<Event, Fallo> {
-    let dataclassification =
-        DataClassification::from_str_exact(&e.dataclassification).ok_or_else(|| {
-            Fallo::nuevo(
-                "INVALID_DATACLASSIFICATION",
-                format!(
-                    "dataclassification fuera del enum: {}",
-                    e.dataclassification
-                ),
-            )
-        })?;
+    let dataclassification = clasificacion(&e.dataclassification)?;
 
     Ok(build_event(BuildEventInput {
         subject: e.subject.clone(),
@@ -170,10 +349,54 @@ fn construir(e: &EventoEntrada) -> Result<Event, Fallo> {
     })?)
 }
 
+/// El `time` de un evento o de una entrada de estado: lo normaliza el SDK (`parse_time`), que rechaza lo que no
+/// es un instante con `WRONG_ATTRIBUTE_TYPE`.
 fn instante(s: &str) -> Result<DateTime<Utc>, Fallo> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|t| t.with_timezone(&Utc))
-        .map_err(|e| Fallo::nuevo("HARNESS_INPUT", format!("`{s}` no es RFC 3339: {e}")))
+    Ok(parse_time(s)?)
+}
+
+/// El `time` de una petición, una respuesta o un error: lo mismo, con `INVALID_RPC_CALL`.
+fn instante_rpc(s: &str) -> Result<DateTime<Utc>, Fallo> {
+    Ok(parse_rpc_time(s)?)
+}
+
+/// Un número JSON que se escribió con parte decimal pero es un entero (`5000.0`, `2e3`): para
+/// JavaScript, que no distingue, lo es. `None` si tiene parte fraccionaria o no cabe en un `i64`.
+#[allow(clippy::cast_possible_truncation)]
+fn entero_de_decimal(valor: Option<f64>) -> Option<i64> {
+    let v = valor?;
+    // 2^63 como f64 es exacto; `i64::MAX as f64` redondea hacia arriba, así que se compara con `<`.
+    (v.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&v))
+        .then_some(v as i64)
+}
+
+/// La base de los esquemas del repo: `schemas/state/<dom>/<agr>/<semver>.json` cuelga de aquí. Es
+/// la misma que el SDK de Node llama `STATE_SCHEMA_BASE`; el arnés la fija porque ningún vector
+/// trae `dataschema`: lo que se compara es lo que el SDK deriva del contrato.
+const BASE_ESQUEMAS: &str = "https://schemas.internal";
+
+/// El arnés **NO** rellena nada de estado: todo sale del vector, y `dataschema` del SDK.
+fn construir_estado(e: &PutEntrada) -> Result<Event, Fallo> {
+    Ok(build_state_event(StateEventInput {
+        contract: e.contract.clone(),
+        tenant_id: e.tenant_id.clone(),
+        key: e.key.clone(),
+        id: e.id.clone(),
+        source: e.source.clone(),
+        time: instante(&e.time)?,
+        correlationid: e.correlationid.clone(),
+        producerversion: e.producerversion.clone(),
+        classification: clasificacion(&e.classification)?,
+        dataschema: state_dataschema(BASE_ESQUEMAS, &e.contract)?,
+        causationid: e.causationid.clone(),
+        traceparent: e.traceparent.clone(),
+        tracestate: e.tracestate.clone(),
+        data: e.data.clone(),
+    })?)
+}
+
+fn entrada_de_estado<'a, T: Deserialize<'a>>(texto: &'a str) -> Result<T, Fallo> {
+    serde_json::from_str(texto).map_err(|e| Fallo::nuevo("HARNESS_INPUT", e.to_string()))
 }
 
 fn firmante(e: &Entrada) -> Result<Signer, Fallo> {
@@ -199,7 +422,7 @@ fn modo_verificacion(mode: Option<&str>) -> Result<VerificationMode, Fallo> {
     }
 }
 
-fn ejecutar(e: &Entrada) -> Result<Value, Fallo> {
+fn ejecutar(e: &Entrada, texto: &str) -> Result<Value, Fallo> {
     match e.op.as_str() {
         "build" => {
             let bytes = serialize(&construir(evento(e)?)?)?;
@@ -257,6 +480,195 @@ fn ejecutar(e: &Entrada) -> Result<Value, Fallo> {
         "parse" => {
             parse_event(&cuerpo(e)?)?;
             Ok(json!({ "ok": true }))
+        }
+
+        // ─── Estado replicado (capacidad `state`) ────────────────────────────────────────
+        "state-build" => {
+            let p: PutEntrada = entrada_de_estado(texto)?;
+            let bytes = serialize(&construir_estado(&p)?)?;
+            Ok(json!({ "ok": true, "bytes": b64_encode(&bytes) }))
+        }
+
+        "state-tombstone" => {
+            let l: LapidaEntrada = entrada_de_estado(texto)?;
+            let lapida = build_state_tombstone(StateTombstoneInput {
+                contract: l.contract,
+                tenant_id: l.tenant_id,
+                key: l.key,
+                id: l.id,
+                source: l.source,
+                time: instante(&l.time)?,
+                correlationid: l.correlationid,
+                producerversion: l.producerversion,
+                aggregate_version: l.aggregate_version,
+                causationid: l.causationid,
+                traceparent: l.traceparent,
+                tracestate: l.tracestate,
+            })?;
+            Ok(json!({ "ok": true, "bytes": b64_encode(&serialize(&lapida)?) }))
+        }
+
+        "state-subject" => {
+            let s: SujetoEntrada = entrada_de_estado(texto)?;
+            let subject = state_subject(&s.contract, &s.tenant_id, &s.key)?;
+            Ok(json!({ "ok": true, "subject": subject }))
+        }
+
+        "state-dlq" => {
+            let d: DlqEstadoEntrada = entrada_de_estado(texto)?;
+            let info = e
+                .dlq
+                .as_ref()
+                .ok_or_else(|| Fallo::nuevo("HARNESS_INPUT", "la operación requiere `dlq`"))?;
+            let con_dlq = to_state_dlq_event(
+                construir_estado(&d.original)?,
+                // La clave del SUBJECT de NATS, que aquí es la del original.
+                &d.original.key,
+                d.revision,
+                &DlqInfo {
+                    reason: info.reason,
+                    attempts: info.attempts,
+                    consumer: info.consumer.clone(),
+                    error: info.error.clone(),
+                },
+                // `dlqtime` viene del vector, no del reloj.
+                instante(&info.dlqtime)?,
+            );
+            Ok(json!({ "ok": true, "bytes": b64_encode(&serialize(&con_dlq)?) }))
+        }
+
+        // ─── Petición/respuesta (capacidad `rpc`) ────────────────────────────────────────
+        "rpc-request" => {
+            let p: RpcPeticionEntrada = entrada_de_estado(texto)?;
+            let dataschema = rpc_dataschema(BASE_ESQUEMAS, &p.operation, RpcSide::Request)?;
+            // §4.1, paso 0: operación → `data` objeto → clasificación. La clasificación llega como texto y el SDK la
+            // espera ya tipada, así que se comprueba aquí en su turno (con una inválida Y un `data` que no es un objeto
+            // gana INVALID_RPC_CALL, no INVALID_DATACLASSIFICATION).
+            canonical_data(&p.data).map_err(|m| Fallo::nuevo("INVALID_RPC_CALL", m))?;
+            let classification = clasificacion(&p.classification)?;
+            let evento = build_rpc_request(RpcRequestInput {
+                operation: p.operation,
+                tenant_id: p.tenant_id,
+                aggregate_id: p.aggregate_id,
+                id: p.id,
+                source: p.source,
+                time: instante_rpc(&p.time)?,
+                correlationid: p.correlationid,
+                causationid: p.causationid,
+                producerversion: p.producerversion,
+                classification,
+                dataschema,
+                traceparent: p.traceparent,
+                tracestate: p.tracestate,
+                data: p.data,
+            })?;
+            Ok(json!({ "ok": true, "bytes": b64_encode(&serialize(&evento)?) }))
+        }
+
+        "rpc-reply" => {
+            let r: RpcRespuestaEntrada = entrada_de_estado(texto)?;
+            let dataschema = rpc_dataschema(BASE_ESQUEMAS, &r.request.operation, RpcSide::Reply)?;
+            // Igual que en `rpc-request`: operación → `data` objeto → clasificación.
+            canonical_data(&r.data).map_err(|m| Fallo::nuevo("INVALID_RPC_CALL", m))?;
+            let classification = clasificacion(&r.classification)?;
+            let evento = build_rpc_reply(RpcReplyInput {
+                request: r.request.into(),
+                id: r.id,
+                source: r.source,
+                time: instante_rpc(&r.time)?,
+                producerversion: r.producerversion,
+                classification,
+                dataschema,
+                traceparent: r.traceparent,
+                data: r.data,
+            })?;
+            Ok(json!({ "ok": true, "bytes": b64_encode(&serialize(&evento)?) }))
+        }
+
+        "rpc-error" => {
+            let r: RpcErrorEntrada = entrada_de_estado(texto)?;
+            let clase = match r.error.class.as_str() {
+                "retryable" => ErrorClass::Retryable,
+                "permanent" => ErrorClass::Permanent,
+                // `poison` no viaja, y cualquier otra cosa tampoco: el SDK no construye ese error.
+                otra => {
+                    return Err(Fallo::nuevo(
+                        "INVALID_RPC_CALL",
+                        format!("`class` del error debe ser retryable o permanent: {otra}"),
+                    ))
+                }
+            };
+            let retry_after_ms = match &r.error.retry_after_ms {
+                None => None,
+                Some(Value::Number(n)) => Some(
+                    n.as_u64()
+                        .or_else(|| {
+                            entero_de_decimal(n.as_f64()).and_then(|v| u64::try_from(v).ok())
+                        })
+                        .ok_or_else(|| {
+                            Fallo::nuevo(
+                                "INVALID_RPC_CALL",
+                                "`retryAfterMs` debe ser un entero >= 0",
+                            )
+                        })?,
+                ),
+                Some(_) => {
+                    return Err(Fallo::nuevo(
+                        "INVALID_RPC_CALL",
+                        "`retryAfterMs` debe ser un entero >= 0",
+                    ))
+                }
+            };
+            let evento = build_rpc_error(RpcErrorInput {
+                reply_to: ReplyTo::Request(r.request.into()),
+                id: r.id,
+                source: r.source,
+                time: instante_rpc(&r.time)?,
+                producerversion: r.producerversion,
+                traceparent: r.traceparent,
+                error: RpcErrorBody {
+                    class: clase,
+                    code: r.error.code,
+                    message: r.error.message,
+                    retry_after_ms,
+                },
+            })?;
+            Ok(json!({ "ok": true, "bytes": b64_encode(&serialize(&evento)?) }))
+        }
+
+        // El subject de NATS, o el código estable del rechazo: INVALID_RPC_CALL o RESERVED_DOMAIN.
+        "rpc-operation" => {
+            let v: Value = entrada_de_estado(texto)?;
+            let Some(operacion) = v.get("operation").and_then(Value::as_str) else {
+                return Err(Fallo::nuevo(
+                    "INVALID_RPC_CALL",
+                    "`operation` debe ser una cadena",
+                ));
+            };
+            Ok(json!({ "ok": true, "subject": rpc_subject(operacion)? }))
+        }
+
+        // Los milisegundos efectivos, o INVALID_RPC_CALL. `timeoutMs` ausente es 5000; `null` NO es
+        // «ausente»: es inválido. Un número entero con `.0` (o `2e3`) es un entero, como en JavaScript.
+        "rpc-timeout" => {
+            let v: Value = entrada_de_estado(texto)?;
+            let pedido = match v.get("timeoutMs") {
+                None => None,
+                Some(Value::Number(n)) => Some(
+                    n.as_i64()
+                        .or_else(|| entero_de_decimal(n.as_f64()))
+                        .ok_or_else(|| {
+                            Fallo::nuevo("INVALID_RPC_CALL", "`timeoutMs` debe ser un entero")
+                        })?,
+                ),
+                Some(_) => {
+                    return Err(Fallo::nuevo(
+                        "INVALID_RPC_CALL",
+                        "`timeoutMs` debe ser un número entero",
+                    ))
+                }
+            };
+            Ok(json!({ "ok": true, "effectiveMs": resolve_timeout_ms(pedido)? }))
         }
 
         otro => Ok(json!({ "ok": false, "code": "UNSUPPORTED_OP", "detail": otro })),
@@ -332,7 +744,7 @@ fn main() {
             Err(e) => json!({ "ok": false, "code": "HARNESS_INPUT", "detail": e.to_string() }),
             // Un fallo de la operación se REPORTA, no se propaga: exit != 0 significaría
             // que el arnés está roto, no que el caso falló.
-            Ok(entrada) => ejecutar(&entrada)
+            Ok(entrada) => ejecutar(&entrada, &texto)
                 .unwrap_or_else(|f| json!({ "ok": false, "code": f.code, "detail": f.detail })),
         },
     };

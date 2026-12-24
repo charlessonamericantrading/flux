@@ -48,6 +48,20 @@ public final class Protocol {
      */
     public static final int MAX_MESSAGE_BYTES = 1_048_576;
 
+    /** Lo que admite {@code publish()}: 1 MiB menos el sitio de las extensiones {@code dlq*} (A-268). */
+    public static final int MAX_EVENT_BYTES = 1_040_384;
+
+    /** La cabecera con la que el broker borra un mensaje antes que el resto del stream — 06-security.md §5. */
+    public static final String TTL_HEADER = "Nats-TTL";
+
+    /** Segundos de {@code Nats-TTL} por clasificacion; {@code 0} = dura lo que el stream. */
+    public static long ttlSeconds(FluxEvent.DataClassification classification) {
+        if (classification == FluxEvent.DataClassification.CONFIDENTIAL) {
+            return 604_800;
+        }
+        return classification == FluxEvent.DataClassification.RESTRICTED ? 86_400 : 0;
+    }
+
     // ─── Configuracion canonica de consumidor — 03-delivery.md §2 ────────────
 
     /**
@@ -157,7 +171,7 @@ public final class Protocol {
 
     /** Valida {@code <dominio>.<agregado>.v<major>.<evento>} — 02-naming.md §1. */
     public static final Pattern SUBJECT_PATTERN = Pattern.compile(
-            "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]*\\.[a-z0-9]+(-[a-z0-9]+)*$");
+            "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$");
 
     /**
      * Nombre de servicio valido: kebab-case en minusculas.
@@ -220,6 +234,23 @@ public final class Protocol {
         if (subject == null) {
             throw new InvalidSubjectException("null", "el subject es obligatorio");
         }
+        // Todo lo que recibe un subject —publish, subscribe, durableName…— pasa por aqui: un dominio
+        // reservado se rechaza antes de tocar la red (10-state.md §2.7). Se comprueba ANTES que la
+        // forma: `dlq.pedidos.pedido.v1.creado` tiene cinco tokens y «debe tener cuatro» no diria que
+        // pasa de verdad.
+        ReservedDomainException.assertNotReserved(subject, "subject");
+        return parseSubjectUnchecked(subject);
+    }
+
+    /**
+     * Como {@link #parseSubject}, pero SIN rechazar un dominio reservado. Solo para el sobre
+     * sintetico {@code system.poison.v1.capturado} de la DLQ: lo escribe el propio SDK, no la
+     * aplicacion.
+     */
+    static ParsedSubject parseSubjectUnchecked(String subject) {
+        if (subject == null) {
+            throw new InvalidSubjectException("null", "el subject es obligatorio");
+        }
         // La comprobacion de minusculas va ANTES que el patron para poder dar un mensaje
         // util: los subjects de NATS son case-sensitive, asi que "Pedidos.pedido.v1.creado"
         // crea un subject fantasma al que nadie esta suscrito y no produce ningun error.
@@ -269,7 +300,15 @@ public final class Protocol {
      * al final. La transformacion es mecanica, asi que jamas se le pide al desarrollador.
      */
     public static String subjectToType(String subject) {
-        ParsedSubject p = parseSubject(subject);
+        return typeOf(parseSubject(subject));
+    }
+
+    /** Como {@link #subjectToType}, sin rechazar dominios reservados (ver {@link #parseSubjectUnchecked}). */
+    static String subjectToTypeUnchecked(String subject) {
+        return typeOf(parseSubjectUnchecked(subject));
+    }
+
+    private static String typeOf(ParsedSubject p) {
         return "com.flux." + p.domain() + "." + p.aggregate() + "." + p.event() + ".v" + p.major();
     }
 
@@ -323,6 +362,34 @@ public final class Protocol {
         validateService(service);
         parseSubject(subject);
         return service + "__" + subject.replace('.', '_').replace('-', '_');
+    }
+
+    private static final java.util.regex.Pattern TENANT_IN_NAME =
+            java.util.regex.Pattern.compile("[a-z0-9]+(-[a-z0-9]+)*");
+    private static final int TENANT_MAX_LENGTH = 64;
+
+    /**
+     * El durable de una suscripcion filtrada por tenant:
+     * {@code facturacion-api__pedidos_pedido_v1_creado__acme}. Con {@code tenantId} nulo, el de
+     * {@link #durableName(String, String)}.
+     *
+     * <p>Un durable compartido REPARTE los mensajes: dos copias del servicio, una por tenant,
+     * confirmaban y descartaban cada una los de la otra — 24 de 100 perdidos sin error (A-261).
+     *
+     * @throws IllegalArgumentException si el tenant no puede ir en un nombre de NATS.
+     */
+    public static String durableName(String service, String subject, String tenantId) {
+        String base = durableName(service, subject);
+        if (tenantId == null) {
+            return base;
+        }
+        if (tenantId.length() > TENANT_MAX_LENGTH || !TENANT_IN_NAME.matcher(tenantId).matches()) {
+            throw new IllegalArgumentException("el tenant \"" + tenantId + "\" no puede ir en el nombre de un "
+                    + "consumidor: minusculas, digitos y guiones, " + TENANT_MAX_LENGTH + " caracteres como "
+                    + "maximo (02-naming.md §4). Si no puedes cambiarlo, usa SubscribeOptions.durable(...) con "
+                    + "un nombre distinto por tenant");
+        }
+        return base + "__" + tenantId.replace('-', '_');
     }
 
     /** Valida el nombre de servicio contra {@link #SERVICE_PATTERN}. */

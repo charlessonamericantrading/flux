@@ -1,0 +1,1196 @@
+{
+  "suite": "security-acl",
+  "title": "Los permisos que genera gen-acl.mjs, ejecutados contra un nats-server real",
+  "spec": "specification/06-security.md §2 y §3 (el estado, en §3.8; la petición/respuesta, en §3.9)",
+  "plan": "docs/plan-v1.1/PLAN.md §1.5 (S1–S14), Fase 2 (S15–S20), Fase 3 (S21–S29), la suite con los SDKs reales de petición/respuesta (S30 en adelante) y Apéndice A",
+  "runner": "conformance/security.mjs",
+  "$comment": "Estos casos son DATOS: conformance/security.mjs no sabe qué es S1, solo ejecuta las operaciones de `vocabulary` y compara lo observado con `expect`. Añadir un caso es escribir JSON; solo una operación nueva toca el intérprete (conformance/security/interprete.mjs). El orden de las claves de un paso no importa; un campo desconocido, o una expectativa sobre algo que la operación no observa, es un ERROR al cargar: una errata no puede degradarse a «no se comprueba nada». Un caso DEBE llevar `spec`, `rationale` (qué se rompe si deja de ser cierto), `observed` (versión del servidor, fecha y resultado) y, si nace de un bug, `counterExample`. Los nombres de stream y de durable van LITERALES: es una derivación independiente de la de scripts/lib/manifest.mjs, y si el generador nombrara mal un durable un caso que reutilizase su código concedería exactamente el permiso equivocado y pasaría.",
+  "verifiedAgainst": "nats-server 2.14.5",
+  "verifiedOn": "2026-11-26",
+
+  "scenario": {
+    "manifest": "examples/services.json",
+    "extraServices": [
+      { "name": "panel-api", "watches": [{ "contract": "clientes.cliente.v1", "tenants": ["acme"] }], "calls": ["clientes.cliente.v1.calcular-descuento"] }
+    ],
+    "ops": "El usuario `ops` no tiene restricciones y aprovisiona con `flux provision` por TLS. Es el único que crea streams y consumidores: ningún servicio tiene permiso para ello.",
+    "services": {
+      "pedidos-api": "dueño de pedidos; consume inventario.stock.v1.ajustado; llama a clientes.cliente.v1.calcular-descuento (`calls`)",
+      "facturacion-api": "dueño de facturacion; consume pedidos.pedido.v1.creado y .cancelado; llama a clientes.cliente.v1.calcular-descuento y .obtener (`calls`)",
+      "inventario-api": "dueño de inventario; consume pedidos.pedido.v1.creado y .cancelado",
+      "logistica-api": "dueño de logistica; consume pedidos.pedido.v1.*, facturacion.factura.v2.emitida",
+      "crm-api": "dueño de clientes, que tiene estado (schemas/state/clientes/cliente): escribe `state.clientes.>`, lee lo suyo con DIRECT.GET y lee su DLQ de estado; atiende clientes.cliente.v1.calcular-descuento y .obtener (`serves`): se suscribe a `rpc.clientes.>` y responde con `allow_responses: { max: 1, expires: 30s }`",
+      "tienda-web": "observa el estado clientes.cliente.v1 CONFINADA al tenant acme (`watches` con `tenants`)",
+      "informes-api": "observa el estado clientes.cliente.v1 de TODOS los tenants (`watches` sin `tenants`)",
+      "panel-api": "(extraServices: SOLO para los casos con SDKs reales) observa el estado clientes.cliente.v1 (del tenant acme, el de `connect()` de los agentes) y además llama a clientes.cliente.v1.calcular-descuento: un servicio que consume estado Y hace peticiones por la misma conexión"
+    },
+    "tls": "El servidor exige TLS (sin allow_non_tls) con un certificado de una CA efímera creada con openssl para esta ejecución. Todo cliente de la suite confía solo en esa CA."
+  },
+
+  "vocabulary": {
+    "$comment": "`as` es un actor: el nombre de un servicio del manifiesto (conecta con SU nkey y SU inbox privado `_INBOX.<servicio>`), `ops`, o un objeto { service, inbox?, + variante }. `inbox`: `private` (por defecto en un servicio), `default` (el aleatorio de la librería: lo que haría un SDK que no fije el prefijo; por defecto en ops) o un prefijo explícito. Una VARIANTE parte de los permisos que genera gen-acl.mjs para el servicio y los estropea a propósito: `without` (quita permisos de publicación: DEBEN existir), `extraPublish`, `extraSubscribe`, `withoutSubscribe` (quita suscripciones: DEBEN existir; si la lista quedara vacía se escribe un subject que nadie usa, porque `allow: []` no deniega nada), `replaceSubscribe` (reemplaza la suscripción; `[]` escribe `allow: []`, que NATS lee como «sin restricción»), `allowResponses` (cambia el `allow_responses` del dueño: `null` lo quita —DEBE tenerlo—, `true` es la forma desnuda y `{ max, expires }` otra), `instance` (otra CONEXIÓN con la misma identidad: dos instancias de un servicio) o `dev` (parte de gen-acl.mjs --dev). Las variantes no existen con --acl (no hay permisos generados de los que partir). `{me}` en una cadena es el servicio que actúa y `{marker}` una marca única por caso y ejecución. `expect` compara con lo que la operación observa: valor exacto, o { match: regex }, { includes }, { lte }, { gte }, { not }, { present: bool }; una clave con puntos entra en objetos (`reply.error.err_code`). `control: true` marca un paso cuyo resultado esperado es lo MALO: demuestra que la sonda puede fallar. `onlyWith: generated-acl` lo omite con --acl. `save: nombre` guarda el `seq` que observó el paso, y `{ \"ref\": nombre, \"plus\": n }` lo usa en los argumentos o en `expect` de un paso POSTERIOR (la secuencia de una escritura condicional del estado): una referencia a algo no guardado es un error al cargar.",
+    "ops": {
+      "connect": {
+        "doc": "Una conexión que puede NO establecerse. `tls`: ca (la buena) | wrong_ca (confía en una CA que no firmó el certificado del servidor) | system (solo las CA del sistema) | none (texto plano, por un socket: la librería de NATS sube sola a TLS). `auth`: ok | unknown_key (una nkey bien formada que el servidor no conoce) | none.",
+        "needsActor": true,
+        "optional": ["tls", "auth"],
+        "observes": ["outcome", "text", "ms"],
+        "outcomes": ["connected", "rejected"]
+      },
+      "publish": {
+        "doc": "Publicación de core, sin esperar respuesta. Si el broker la deniega NO hay excepción: descarta el mensaje y avisa por la conexión, así que `denied` se observa en ese aviso.",
+        "needsActor": true,
+        "args": ["subject"],
+        "observes": ["outcome", "text"],
+        "outcomes": ["permitted", "denied"]
+      },
+      "subscribe": {
+        "doc": "Suscripción de core. Una suscripción denegada tampoco lanza: se observa por el aviso del broker. `queue` la hace con ese grupo de cola (así se atiende una operación: el nombre del servicio; y así se suplantaría el de otro).",
+        "needsActor": true,
+        "args": ["subject"],
+        "optional": ["queue"],
+        "observes": ["outcome", "text"],
+        "outcomes": ["permitted", "denied"]
+      },
+      "request": {
+        "doc": "Petición a un subject (típicamente la API de JetStream) con un cuerpo JSON. `denied` es una violación de permiso, `answered` que llegó una respuesta —buena o de error: el permiso existe— y `no_answer` un timeout o «no responders» (NO es una denegación).",
+        "needsActor": true,
+        "args": ["subject"],
+        "optional": ["body", "timeoutMs"],
+        "observes": ["outcome", "text", "reply", "ms"],
+        "outcomes": ["denied", "answered", "no_answer"]
+      },
+      "js_publish": {
+        "doc": "Publicación por JetStream, esperando el acuse del stream que la captura. `data` es una cadena JSON (u objeto). `msgId`: Nats-Msg-Id (por defecto uno nuevo). `expectedLastSubjectSeq`: Nats-Expected-Last-Subject-Sequence, la escritura condicional del estado (0 = «la clave no existe»; 10-state.md §3.2). `errCode` es el err_code de JetStream cuando la rechaza (10071 «wrong last sequence»; 10164 en un cluster).",
+        "needsActor": true,
+        "args": ["subject"],
+        "optional": ["data", "msgId", "expectedLastSubjectSeq"],
+        "observes": ["outcome", "stream", "seq", "errCode", "text", "ms"],
+        "outcomes": ["ok", "denied", "error"]
+      },
+      "create_consumer": {
+        "doc": "Crear un consumidor con la config canónica y un filtro dado en el CUERPO (`filter`). `subjectFilter` es el filtro que va en el SUBJECT de la petición (por defecto, el mismo; `null` = sin filtro en el subject). `api: durable_create` usa la API antigua CONSUMER.DURABLE.CREATE, donde el filtro va solo en el cuerpo y ninguna ACL lo ve. `deliver`: all (por defecto) | last_per_subject (la de un `watch` de estado).",
+        "needsActor": true,
+        "args": ["stream", "durable", "filter"],
+        "optional": ["subjectFilter", "api", "deliver"],
+        "observes": ["outcome", "text", "reply", "ms"],
+        "outcomes": ["denied", "answered", "no_answer"]
+      },
+      "direct_get": {
+        "doc": "DIRECT.GET como lo hace `get` de estado y el paso 1 de `put` (A-32): `$JS.API.DIRECT.GET.<stream>.<subject>`, sin cuerpo. Trae las cabeceras del mensaje (`seq` = Nats-Sequence, `subject` = Nats-Subject). Sin `subject` es la forma de CUERPO (`$JS.API.DIRECT.GET.<stream>` + `body`), que lee cualquier mensaje y que ninguna ACL ve. `not_found` es el 404 del broker; `no_answer`, un stream que no existe o sin allow_direct (se ven igual, A-32). `denied` es una violación de permiso.",
+        "needsActor": true,
+        "args": ["stream"],
+        "optional": ["subject", "body", "timeoutMs"],
+        "observes": ["outcome", "status", "seq", "subject", "data", "text", "ms"],
+        "outcomes": ["found", "not_found", "bad_request", "denied", "no_answer", "error"]
+      },
+      "delete_consumer": {
+        "doc": "Lo hace ops: borra un consumidor (para que otro actor lo CREE de verdad).",
+        "args": ["stream", "durable"],
+        "observes": ["outcome"],
+        "outcomes": ["ok"]
+      },
+      "reset_consumer": {
+        "doc": "Lo hace ops: borra y vuelve a crear un consumidor con la config canónica. `deliver`: all (por defecto) | new (solo lo que se publique después: deja el estado determinista).",
+        "args": ["stream", "durable", "filter"],
+        "optional": ["deliver"],
+        "observes": ["outcome"],
+        "outcomes": ["ok"]
+      },
+      "pull": {
+        "doc": "Como un SDK: consumers.get (CONSUMER.INFO) y pedir UN mensaje (CONSUMER.MSG.NEXT). Guarda el mensaje para el `ack` siguiente del mismo actor. `denied`: el broker deniega el INFO o el pull —el pull se detecta por el aviso asíncrono, no hay excepción—. `ackTokens` es el número de tokens del subject de ack (`$JS.ACK.<stream>.<durable>.…`).",
+        "needsActor": true,
+        "args": ["stream", "durable"],
+        "optional": ["timeoutMs"],
+        "observes": ["outcome", "subject", "data", "seq", "deliveryCount", "ackTokens", "ackSubject", "text"],
+        "outcomes": ["message", "none", "denied", "error"]
+      },
+      "ack": {
+        "doc": "Responde al último mensaje del actor: ack | wip | nak | term. Son publicaciones sueltas: si se deniegan no hay excepción. `violation` es el aviso del broker sobre `$JS.ACK`, o null.",
+        "needsActor": true,
+        "optional": ["kind", "delayMs"],
+        "observes": ["outcome", "violation"],
+        "outcomes": ["sent"]
+      },
+      "consumer_state": {
+        "doc": "Lo mira ops: el estado REAL del consumidor en el broker, no lo que dice el cliente.",
+        "args": ["stream", "durable"],
+        "observes": ["outcome", "ackPending", "ackFloor", "numPending", "redelivered", "delivered", "deliveredStream"],
+        "outcomes": ["ok"]
+      },
+      "violations": {
+        "doc": "Las violaciones de permiso que el broker notificó a la conexión de ese actor en este caso.",
+        "needsActor": true,
+        "observes": ["count", "text"]
+      },
+      "leak_probe": {
+        "doc": "El escenario de A-2 / A-22: un espía (`spy`) se suscribe a `subscribe` mientras una víctima legítima (`victim`) lee `reads` por pull. Hay fuga si el espía recibe el contenido. La víctima puede ser ops con el prefijo de inbox de otro servicio: lo que importa de ella es por dónde viajan sus entregas.",
+        "args": ["spy", "subscribe", "victim", "reads"],
+        "observes": ["victimRead", "leaked", "subject", "via", "subscriptions"]
+      },
+      "rpc_call": {
+        "doc": "Una petición/respuesta DESDE el punto de vista de quien llama, sin dueño: pide por core a `subject` (el de NATS, con `rpc.`) con su inbox privado y clasifica lo que ve (11-request-reply.md §4.3): `denied` (el broker deniega la publicación: ~1 ms con `@nats-io/*`, A-66), `no_responders` (estado 503: nadie escucha, A-56), `timeout` (ni respuesta ni aviso) o `answered`. `callerViolations` son los `-ERR` que el broker mandó por la conexión durante la llamada. `watchInbox`: ver `rpc_exchange`.",
+        "needsActor": true,
+        "args": ["subject"],
+        "optional": ["body", "timeoutMs", "watchInbox"],
+        "observes": ["outcome", "text", "reply", "ms", "delivered", "callerViolations"],
+        "outcomes": ["answered", "denied", "no_responders", "timeout"]
+      },
+      "rpc_exchange": {
+        "doc": "Una petición/respuesta de extremo a extremo con clientes en bruto: el dueño (`as`, si lo hay) se suscribe al subject EXACTO de la operación con su nombre de servicio como grupo de cola y responde según `replies` (un plan de `{ afterMs, to? }`: UNA publicación por entrada, por defecto al `reply` de la petición, y con dos entradas contesta DOS veces); `caller` pide con su inbox privado; `spy`, si lo hay, se suscribe a `spySubscribe` mientras tanto. Observa lo que ve quien llama (`outcome`: answered | denied | no_responders | timeout), cuántas respuestas llegaron de verdad a su inbox (`delivered`: una suscripción propia suya las cuenta todas), cuántas peticiones recibió el dueño (`received`), si pudo suscribirse (`subscription`: permitted | denied), cuántas publicaciones suyas sobre inboxes denegó el broker (`ownerDenied`, por el `-ERR` de su conexión: A-19, A-28) y qué leyó el espía (`leaked`, `spySubscriptions`). `queue` cambia el grupo de cola (por defecto, el nombre del servicio). `watchInbox`: `other-connection` (por defecto) cuenta las respuestas desde OTRA conexión con la misma identidad; `same-connection`, desde la misma que pide, que es la trampa de A-101 (el `no responders` no llega).",
+        "args": ["subject", "caller"],
+        "optional": ["replies", "queue", "timeoutMs", "body", "spy", "spySubscribe", "watchInbox"],
+        "observes": ["outcome", "text", "reply", "ms", "delivered", "received", "subscription", "ownerDenied", "ownerViolations", "callerViolations", "leaked", "via", "spySubscriptions"],
+        "outcomes": ["answered", "denied", "no_responders", "timeout"]
+      },
+      "rpc_cycle": {
+        "doc": "El ciclo de la aceptación (11-request-reply.md §12.9) sin SDK: varias instancias del dueño (`owners`: un actor por instancia, `instance` las distingue; la misma identidad y el mismo grupo de cola) atienden `subject`; `requests` peticiones CONCURRENTES de `caller` las reparten (`byInstance`, `minShare`) y cada una recibe UNA respuesta (`answered`, `failed`); `ownerDenied` cuenta las respuestas que el broker deniega; después las instancias dejan de escuchar (UNSUB y flush) y una petición más da `stopOutcome` en `stopMs`.",
+        "args": ["subject", "caller", "owners", "requests"],
+        "optional": ["timeoutMs"],
+        "observes": ["outcome", "answered", "failed", "byInstance", "minShare", "ownerDenied", "stopOutcome", "stopMs"],
+        "outcomes": ["ok"]
+      },
+      "sdk_cycle": {
+        "doc": "Un SDK REAL (`node` | `rust`) hace el ciclo completo —publicar, consumir, ack, reintento, DLQ— contra la ACL generada, como un proceso aparte gobernado por el entorno. El runner mira después, desde el broker, lo que quedó. `events`: [{ caso: ok | permanente | reintento, calls, data }].",
+        "args": ["sdk", "producer", "consumer", "subject", "events"],
+        "optional": ["timeoutMs"],
+        "observes": ["outcome", "childExit", "text", "published", "handlerCalls", "ackPending", "numPending", "dlqCount", "dlqReason", "dlqAttempts", "dlqIdPreserved", "dlqDataLast", "serverViolations", "serverViolationLines", "serverViolationText", "sdkLog"]
+      },
+      "regression": {
+        "doc": "S9: levanta un SEGUNDO servidor con la ACL congelada de `acl`, vuelve a ejecutar en él los casos de `reruns` y expone `<caso>.passes`, `<caso>.failed` y `<caso>.steps.<id del paso>.<campo observado>`. La regresión se cumple cuando esos casos FALLAN como se documenta.",
+        "args": ["acl", "reruns"],
+        "observes": ["*"]
+      },
+      "sdk_script": {
+        "doc": "Un escenario con SDKs REALES (`node` | `rust`) como PROCESOS (conformance/security/sdk-escenario.mjs): `agents` son las instancias ({ id, sdk, as, tenant?, label?, signing?, tramposo? }; `signing`: require | warn | sign | { sign?, verify?, knows?, swap? } con claves Ed25519 que crea el orquestador; `tramposo`: su conexión publica DOS veces cada respuesta; `as` es un actor —servicio o variante—, así que entran con SU nkey y SU inbox privado, y dos agentes con el mismo servicio son dos instancias), y `script` los pasos, cada uno con su `expect` sobre lo que el agente contestó MÁS `wallMs`, `serverViolations[]` y `serverViolationCount` (lo que el nats-server anotó durante el paso). Órdenes de un agente (el mismo protocolo en los dos SDKs): `respond` (operation, behavior: echo | error {class, code, message, retryAfterMs} | http {status, text} | econnreset | unknown {text} | big {bytes} | no-object; con `afterMs` el handler tarda) · `behavior` · `stop` (Responder.stop: parada ordenada) · `call` (operation, data, options {timeoutMs, tenantId, aggregateId, retries}) · `call_repeat` (repeat: la mediana y el máximo de los tiempos y los códigos) · `call_many` (n, concurrency: quién atendió cada una) · `consume` (subject: un pull consumer en la misma conexión) · `watch` (contract: `state.watch`) · `publish` · `state_put` · `stats` (lo que atendió, el log del SDK) · `close`. Del orquestador: `sleep`, `stats` con `agents` (suma), `broker_subs` (las suscripciones de la conexión del agente, MIRADAS EN EL BROKER por `/connz`, y cuántas casan con el `reply` de una petición suya), `acl` (los permisos que genera gen-acl.mjs para un servicio) y `kill`. `until` repite la orden hasta que se cumpla (`waitMs`). Una variante o un servicio inexistente es un error del agente, no un salto.",
+        "args": ["agents", "script"],
+        "observes": ["*"]
+      }
+    }
+  },
+
+  "brokerObservations": {
+    "$comment": "Qué caso cubre cada observación del Apéndice A del plan que es del BROKER. Las que no aparecen aquí no tienen caso en esta suite: o son del SDK (A-8b, A-26…A-28, A-30), o son del estado sin ACL (A-9…A-13 y A-31…A-50, que ejecuta conformance/state-broker.mjs; aquí solo se repiten las que dependen de la ACL: A-14, A-32, A-33, A-38, A-39, A-40, A-44 y A-45), o de la fase 3 sin ACL (A-15…A-18, A-56…A-76, que ejecuta conformance/rpc-broker.mjs; aquí se repiten bajo los permisos GENERADOS las que dependen de la ACL: A-16, A-17, A-58, A-59, A-60, A-61, A-66, A-68, A-71 y A-73, más las nuevas A-100…A-109), o necesitan otra forma de arrancar el servidor (A-8d, A-23). A-109 y A-108 (su parte del Modelo B) las ejecuta scripts/verify-acl.mjs.",
+    "A-1": ["S9"],
+    "A-2": ["S6", "S9"],
+    "A-3": ["S1"],
+    "A-4": ["S2"],
+    "A-5": ["S3"],
+    "A-6": ["S4"],
+    "A-7": ["S6"],
+    "A-8": ["S5"],
+    "A-8a": ["S1", "S2"],
+    "A-8c": ["S10"],
+    "A-8f": ["S6", "S13"],
+    "A-14": ["S15", "S17"],
+    "A-19": ["S12"],
+    "A-20": ["S12"],
+    "A-21": ["S13"],
+    "A-22": ["S6"],
+    "A-24": ["S8"],
+    "A-25": ["S14"],
+    "A-32": ["S15"],
+    "A-33": ["S15"],
+    "A-38": ["S15", "S17", "S18"],
+    "A-39": ["S18"],
+    "A-40": ["S17"],
+    "A-44": ["S19"],
+    "A-45": ["S16"],
+    "A-27": ["S10", "S11"],
+    "A-29": ["S11"],
+    "A-16": ["S21", "S24"],
+    "A-17": ["S21"],
+    "A-56": ["S21", "S29"],
+    "A-58": ["S28"],
+    "A-59": ["S28"],
+    "A-60": ["S22"],
+    "A-61": ["S25"],
+    "A-66": ["S21", "S27"],
+    "A-68": ["S24", "S25", "S27", "S28"],
+    "A-71": ["S23"],
+    "A-73": ["S22", "S26", "S27"],
+    "A-100": ["S21"],
+    "A-101": ["S29"],
+    "A-102": ["S22"],
+    "A-103": ["S23"],
+    "A-104": ["S24"],
+    "A-105": ["S25"],
+    "A-106": ["S26"],
+    "A-107": ["S27"],
+    "A-108": ["S28"],
+    "A-140": ["S30", "S31"],
+    "A-141": ["S30", "S31"],
+    "A-142": ["S32", "S33"],
+    "A-143": ["S34"]
+  },
+
+  "cases": [
+    {
+      "id": "S1",
+      "title": "Un servicio publica en su dominio y consume lo concedido, de extremo a extremo",
+      "spec": "06-security.md §3: la lista de permisos por servicio; §3.1 el dueño lee su DLQ con un pull consumer",
+      "plan": "PLAN §1.5 S1",
+      "covers": ["A-3", "A-8a"],
+      "bugs": ["H1"],
+      "rationale": "Es la prueba de que el modelo de permisos FUNCIONA. Si un permiso que el SDK necesita no está en la lista generada, el servicio no puede consumir: la ACL «protege» porque no deja hacer nada, que es el fallo H1. Si el formato del subject de ack cambiara (otro prefijo, un dominio JetStream), `$JS.ACK.<stream>.<durable>.>` dejaría de cubrirlo y cada evento se procesaría bien y se reentregaría para siempre sin ningún error (A-19): el caso fija el formato observado para que la ACL se rompa en alto y no en silencio.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Sin una sola denegación (0 violaciones en las conexiones de pedidos-api y facturacion-api). $JS.API.INFO y STREAM.INFO de EVT_PEDIDOS y DLQ_PEDIDOS responden; el pull entrega con el subject original y el subject de ack tiene 9 tokens ($JS.ACK.EVT_PEDIDOS.<durable>.1.1.1.<ts>.0). wip, ack, nak(300 ms) —que reentrega con deliveryCount 2— y term dejan ackPending 0 en el broker; el dueño lee su DLQ con un pull consumer sin ninguna suscripción."
+      },
+      "counterExample": {
+        "what": "La ACL v1 (conformance/fixtures/acl-v1.conf) no concede nada sobre $JS.API.*",
+        "effect": "facturacion-api no puede ni consultar su stream: Permissions Violation for Publish to \"$JS.API.STREAM.INFO.EVT_PEDIDOS\". Tampoco $JS.API.INFO ni CONSUMER.CREATE.… (A-1). Un servicio con esa ACL no consume nada, y el SDK falla también al publicar porque antes consulta su stream.",
+        "caughtBy": "S9"
+      },
+      "steps": [
+        { "as": "ops", "op": "reset_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "ops", "op": "reset_consumer", "stream": "DLQ_PEDIDOS", "durable": "pedidos-api__dlq_pedidos", "filter": "dlq.pedidos.>", "deliver": "new", "expect": { "outcome": "ok" } },
+
+        { "as": "pedidos-api", "op": "request", "subject": "$JS.API.INFO", "title": "connect() del SDK: la consulta de la cuenta JetStream", "expect": { "outcome": "answered", "reply.error": { "present": false } } },
+        { "as": "pedidos-api", "op": "request", "subject": "$JS.API.STREAM.INFO.EVT_PEDIDOS", "title": "publish() del SDK: consulta su propio stream", "expect": { "outcome": "answered", "reply.config.name": "EVT_PEDIDOS" } },
+        { "as": "pedidos-api", "op": "js_publish", "subject": "pedidos.pedido.v1.creado", "data": "{\"pedidoId\":\"{marker}\"}", "title": "publica en su propio dominio por JetStream (el acuse vuelve por su inbox privado)", "expect": { "outcome": "ok", "stream": "EVT_PEDIDOS" } },
+
+        { "as": "facturacion-api", "id": "stream-info-consumido", "op": "request", "subject": "$JS.API.STREAM.INFO.EVT_PEDIDOS", "title": "subscribe() del SDK: comprueba que existe el stream que consume", "expect": { "outcome": "answered", "reply.config.name": "EVT_PEDIDOS" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.INFO.DLQ_PEDIDOS", "title": "subscribe() del SDK: comprueba que existe la DLQ del dominio (A-8b)", "expect": { "outcome": "answered", "reply.config.name": "DLQ_PEDIDOS" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.INFO.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado", "title": "el consumidor aprovisionado existe y lleva su filtro exacto", "expect": { "outcome": "answered", "reply.config.filter_subject": "pedidos.pedido.v1.creado" } },
+        { "as": "facturacion-api", "op": "pull", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "title": "pide mensajes (MSG.NEXT) y recibe el evento, con el subject ORIGINAL", "expect": { "outcome": "message", "subject": "pedidos.pedido.v1.creado", "data": { "includes": "{marker}" }, "ackTokens": 9 }, "note": "El subject de ack observado tiene 9 tokens: $JS.ACK.<STREAM>.<durable>.<n>.<n>.<n>.<ts>.<n> (A-3). Si cambia, la ACL se rompe en alto." },
+        { "as": "facturacion-api", "op": "ack", "kind": "wip", "title": "work-in-progress", "expect": { "violation": null } },
+        { "as": "facturacion-api", "op": "ack", "kind": "ack", "title": "ack", "expect": { "violation": null } },
+        { "as": "ops", "op": "consumer_state", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "title": "el broker registró el ack: nada pendiente", "expect": { "ackPending": 0, "numPending": 0 } },
+
+        { "as": "pedidos-api", "op": "js_publish", "subject": "pedidos.pedido.v1.creado", "data": "{\"pedidoId\":\"{marker}-nak\"}", "expect": { "outcome": "ok" } },
+        { "as": "facturacion-api", "op": "pull", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "expect": { "outcome": "message", "data": { "includes": "{marker}-nak" }, "deliveryCount": 1 } },
+        { "as": "facturacion-api", "op": "ack", "kind": "nak", "delayMs": 300, "title": "nak(300 ms)", "expect": { "violation": null } },
+        { "as": "facturacion-api", "op": "pull", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "title": "el mensaje se reentrega con deliveryCount 2", "expect": { "outcome": "message", "data": { "includes": "{marker}-nak" }, "deliveryCount": 2 } },
+        { "as": "facturacion-api", "op": "ack", "kind": "term", "title": "term()", "expect": { "violation": null } },
+        { "as": "ops", "op": "consumer_state", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "expect": { "ackPending": 0 } },
+
+        { "as": "facturacion-api", "op": "js_publish", "subject": "dlq.pedidos.pedido.v1.creado", "data": "{\"muerto\":\"{marker}\"}", "title": "manda a la DLQ de lo que consume", "expect": { "outcome": "ok", "stream": "DLQ_PEDIDOS" } },
+        { "as": "pedidos-api", "op": "pull", "stream": "DLQ_PEDIDOS", "durable": "pedidos-api__dlq_pedidos", "title": "el DUEÑO lee su DLQ con un pull consumer, sin ninguna suscripción (A-8a)", "expect": { "outcome": "message", "subject": "dlq.pedidos.pedido.v1.creado", "data": { "includes": "{marker}" } } },
+        { "as": "pedidos-api", "op": "ack", "kind": "ack", "expect": { "violation": null } },
+        { "as": "ops", "op": "consumer_state", "stream": "DLQ_PEDIDOS", "durable": "pedidos-api__dlq_pedidos", "expect": { "ackPending": 0 } },
+
+        { "as": "pedidos-api", "op": "violations", "title": "ni una sola denegación en toda la conversación (pedidos-api)", "expect": { "count": 0 } },
+        { "as": "facturacion-api", "op": "violations", "title": "ni una sola denegación en toda la conversación (facturacion-api)", "expect": { "count": 0 } }
+      ]
+    },
+
+    {
+      "id": "S2",
+      "title": "Un servicio no puede crear un consumidor con un filtro más amplio",
+      "spec": "06-security.md §3: CONSUMER.CREATE no se concede por defecto; con --dev, solo sobre el durable propio y con su filtro exacto",
+      "plan": "PLAN §1.5 S2",
+      "covers": ["A-4", "A-8a"],
+      "rationale": "El filtro de un consumidor va en el CUERPO de la petición, y una ACL no lee cuerpos: si el subject concedido no atara el filtro, un servicio con permiso para crear SU durable lo crearía sobre `pedidos.>` y leería dominios que no tiene concedidos. Es lo que hace imprescindible que el filtro vaya TAMBIÉN en el subject (`CONSUMER.CREATE.<stream>.<durable>.<filtro>`) y que el servidor compare ambos (A-4). Sin esta comprobación el permiso de creación sería una puerta abierta; por eso en producción no se concede (el durable lo crea `flux provision`) y con --dev solo con el filtro exacto.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "En producción: Permissions Violation for Publish to \"$JS.API.CONSUMER.CREATE.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado.pedidos.pedido.v1.creado\", incluso con el filtro exacto. Con --dev y un filtro más amplio en el cuerpo, el SERVIDOR responde el error 10131 «Consumer create request did not match filtered subject from create subject»; con --dev y el filtro exacto crea el durable (recreado tras borrarlo). La DLQ de otro dominio sigue denegada."
+      },
+      "steps": [
+        { "as": "facturacion-api", "op": "create_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "title": "en producción NO tiene CREATE, ni siquiera con el filtro exacto", "expect": { "outcome": "denied", "text": { "match": "Publish to \"\\$JS\\.API\\.CONSUMER\\.CREATE\\.EVT_PEDIDOS\\.facturacion-api__pedidos_pedido_v1_creado\\." } } },
+        { "as": "facturacion-api", "op": "create_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.>", "subjectFilter": "pedidos.pedido.v1.creado", "title": "…ni con un filtro más amplio en el cuerpo", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "create_consumer", "stream": "EVT_INVENTARIO", "durable": "facturacion-api__espia", "filter": "inventario.>", "title": "…ni sobre un stream que no consume", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "create_consumer", "stream": "DLQ_PEDIDOS", "durable": "facturacion-api__dlq_pedidos", "filter": "dlq.pedidos.>", "title": "…ni sobre la DLQ de un dominio ajeno (A-8a)", "expect": { "outcome": "denied" } },
+
+        { "as": { "service": "facturacion-api", "dev": true }, "op": "create_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.>", "subjectFilter": "pedidos.pedido.v1.creado", "title": "con --dev el subject SÍ está concedido: un filtro más amplio en el cuerpo lo rechaza el SERVIDOR (A-4)", "expect": { "outcome": "answered", "reply.error.description": { "match": "did not match filtered subject from create subject" } } },
+        { "as": { "service": "facturacion-api", "dev": true }, "op": "create_consumer", "stream": "DLQ_FACTURACION", "durable": "facturacion-api__dlq_facturacion", "filter": "dlq.>", "subjectFilter": "dlq.facturacion.>", "title": "con --dev, `dlq.>` en el cuerpo de su DLQ tampoco pasa (A-8a)", "expect": { "outcome": "answered", "reply.error.description": { "match": "did not match filtered subject from create subject" } } },
+        { "as": { "service": "facturacion-api", "dev": true }, "op": "create_consumer", "stream": "DLQ_PEDIDOS", "durable": "facturacion-api__dlq_pedidos", "filter": "dlq.pedidos.>", "title": "con --dev, la DLQ de otro dominio sigue denegada", "expect": { "outcome": "denied" } },
+        { "as": "ops", "op": "delete_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_cancelado", "expect": { "outcome": "ok" } },
+        { "as": { "service": "facturacion-api", "dev": true }, "op": "create_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_cancelado", "filter": "pedidos.pedido.v1.cancelado", "title": "control: con --dev y el filtro EXACTO sí crea su durable", "control": true, "expect": { "outcome": "answered", "reply.error": { "present": false }, "reply.config.filter_subject": "pedidos.pedido.v1.cancelado" } }
+      ]
+    },
+
+    {
+      "id": "S3",
+      "title": "Un servicio no puede usar CONSUMER.DURABLE.CREATE ni gestionar streams",
+      "spec": "06-security.md §3: nunca CONSUMER.DURABLE.CREATE.*, ni crear, modificar, borrar o purgar streams",
+      "plan": "PLAN §1.5 S3",
+      "covers": ["A-5", "A-8f"],
+      "rationale": "En la API antigua, CONSUMER.DURABLE.CREATE.<stream>.<durable>, el filtro va SOLO en el cuerpo: ninguna ACL puede atarlo. Concederla —aunque sea sobre el durable propio— deja a un servicio crear un consumidor sobre cualquier subject del stream. La gestión de streams (crear, cambiar su retención, borrarlos, purgarlos) es de quien aprovisiona: un servicio comprometido que pudiera purgar EVT_PEDIDOS destruiría el log de eventos de todo el ecosistema. Se prueba con recursos que no existen para que, si la ACL fallara, el caso no destruya nada que otro caso necesite; `ms` comprueba además que la denegación es rápida y no un timeout (A-8f).",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Permissions Violation for Publish to \"$JS.API.CONSUMER.DURABLE.CREATE.…\" —también sobre su propio stream y su propio durable—, STREAM.CREATE, STREAM.UPDATE, STREAM.DELETE, STREAM.PURGE y CONSUMER.DELETE, todas en 0–1 ms (una violación, no un timeout). El control de ops llega al broker y recibe el error 10059 «stream not found»."
+      },
+      "steps": [
+        { "as": "facturacion-api", "op": "create_consumer", "api": "durable_create", "stream": "EVT_INVENTARIO", "durable": "facturacion-api__espia2", "filter": "inventario.stock.v1.ajustado", "title": "DURABLE.CREATE sobre un stream que no consume", "expect": { "outcome": "denied", "ms": { "lte": 1000 } } },
+        { "as": "facturacion-api", "op": "create_consumer", "api": "durable_create", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.>", "title": "DURABLE.CREATE sobre SU PROPIO stream y su propio durable, con un filtro más amplio", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.CREATE.EVT_ESPIA", "body": { "name": "EVT_ESPIA", "subjects": ["espia.>"] }, "title": "crear un stream", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.UPDATE.EVT_NOEXISTE", "title": "modificar un stream", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.DELETE.EVT_NOEXISTE", "title": "borrar un stream", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.PURGE.EVT_NOEXISTE", "title": "purgar un stream", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.DELETE.EVT_NOEXISTE.x", "title": "borrar un consumidor", "expect": { "outcome": "denied" } },
+        { "as": "ops", "op": "request", "subject": "$JS.API.STREAM.DELETE.EVT_NOEXISTE", "title": "control: lo mismo hecho por ops SÍ llega al broker (responde «no existe», no deniega)", "control": true, "expect": { "outcome": "answered" } }
+      ]
+    },
+
+    {
+      "id": "S4",
+      "title": "Un servicio no puede leer un stream con MSG.GET ni DIRECT.GET",
+      "spec": "06-security.md §3: nunca STREAM.MSG.GET.*; un servicio consume por pull y no lee streams",
+      "plan": "PLAN §1.5 S4",
+      "covers": ["A-6"],
+      "rationale": "STREAM.MSG.GET y DIRECT.GET leen por número de secuencia o por subject, sin consumidor, sin ack y sin dejar rastro en ningún durable: es la forma de leer TODO un stream sin que nadie lo note. Conceder `$JS.API.>` «para arreglar» una denegación las abre las dos. Incluso el stream que el servicio SÍ consume debe estar cerrado a esta vía: consumir es por su durable, con su filtro, y ahí es donde la ACL confina.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "STREAM.MSG.GET y DIRECT.GET (de EVT_INVENTARIO y del stream que consume, EVT_PEDIDOS), STREAM.INFO de un stream no concedido y los listados STREAM.NAMES, STREAM.LIST, CONSUMER.NAMES y CONSUMER.LIST: Permissions Violation for Publish to \"…\", en 0–2 ms. El control de ops recibe respuesta del broker."
+      },
+      "steps": [
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.MSG.GET.EVT_INVENTARIO", "body": { "seq": 1 }, "title": "MSG.GET de un stream que no consume", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.MSG.GET.EVT_PEDIDOS", "body": { "seq": 1 }, "title": "MSG.GET del stream que SÍ consume", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.DIRECT.GET.EVT_PEDIDOS", "body": { "seq": 1 }, "title": "DIRECT.GET del stream que consume", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.DIRECT.GET.EVT_INVENTARIO", "body": { "seq": 1 }, "title": "DIRECT.GET de un stream que no consume", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.INFO.EVT_INVENTARIO", "title": "consultar un stream que no tiene concedido", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.NAMES", "title": "listar los streams", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.LIST", "title": "listar los streams con su detalle", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.NAMES.EVT_PEDIDOS", "title": "listar los consumidores de un stream", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.LIST.EVT_PEDIDOS", "title": "listar los consumidores con su detalle", "expect": { "outcome": "denied" } },
+        { "as": "ops", "op": "request", "subject": "$JS.API.STREAM.MSG.GET.EVT_PEDIDOS", "body": { "seq": 1 }, "title": "control: ops SÍ lo puede leer (el broker responde: mensaje o «no hay»)", "control": true, "expect": { "outcome": "answered" } }
+      ]
+    },
+
+    {
+      "id": "S5",
+      "title": "Un servicio no puede pedir mensajes ni responder por el consumidor de otro",
+      "spec": "06-security.md §3: permisos EXACTOS por consumidor durable",
+      "plan": "PLAN §1.5 S5",
+      "covers": ["A-8"],
+      "rationale": "Los permisos de un durable llevan su nombre completo (`<servicio>__<subject>`), no un comodín. Si el generador concediera `CONSUMER.MSG.NEXT.EVT_PEDIDOS.>` un servicio podría quitarle los mensajes a otro, y con `$JS.ACK.EVT_PEDIDOS.>` confirmarlos sin procesarlos: eventos perdidos sin ningún error en el dueño del durable. El `ack` ajeno es un publish de core: no lanza, así que solo el aviso del broker delata la denegación.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "CONSUMER.MSG.NEXT, CONSUMER.INFO y $JS.ACK.EVT_PEDIDOS.inventario-api__pedidos_pedido_v1_creado.1.1.1.1.0: Permissions Violation for Publish to \"…\" (el ack, solo como aviso asíncrono por la conexión: el publish no lanza). Un pull completo contra el durable ajeno acaba denegado y su propio durable sí responde."
+      },
+      "steps": [
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.inventario-api__pedidos_pedido_v1_creado", "body": { "batch": 1, "expires": 300000000 }, "title": "pedir mensajes del durable de inventario-api (MSG.NEXT)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.INFO.EVT_PEDIDOS.inventario-api__pedidos_pedido_v1_creado", "title": "consultar el durable de inventario-api (CONSUMER.INFO)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "publish", "subject": "$JS.ACK.EVT_PEDIDOS.inventario-api__pedidos_pedido_v1_creado.1.1.1.1.0", "title": "confirmar (ack) un mensaje del durable de inventario-api", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "pull", "stream": "EVT_PEDIDOS", "durable": "inventario-api__pedidos_pedido_v1_creado", "timeoutMs": 800, "title": "un pull completo, como lo haría un SDK, contra el durable ajeno", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.INFO.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado", "title": "control: SU propio durable sí responde", "control": true, "expect": { "outcome": "answered", "reply.error": { "present": false } } }
+      ]
+    },
+
+    {
+      "id": "S6",
+      "title": "Un servicio no puede suscribirse a _INBOX.> ni al inbox de otro, y nadie lee lo que no le toca",
+      "spec": "06-security.md §3: inbox PRIVADO por servicio (_INBOX.<servicio>.>); ningún permiso de suscripción sobre subjects de dominio",
+      "plan": "PLAN §1.5 S6",
+      "covers": ["A-2", "A-7", "A-8f", "A-22"],
+      "bugs": ["H2"],
+      "rationale": "Las entregas de un pull consumer viajan por el inbox de quien lo pide, y conservan el subject ORIGINAL del evento (A-22). Con un `_INBOX.>` común, cualquier servicio que se suscriba ahí lee los eventos que otro consume, de dominios que no tiene concedidos: la ACL parece confinar y no confina nada (H2). Solo la ACL lo evita —el SDK no puede—, y el SDK DEBE fijar el prefijo del inbox o ni siquiera podrá hacer una petición. Los pasos de control demuestran que la sonda puede fallar: con `_INBOX.>` el espía SÍ lee el evento.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Permissions Violation for Subscription to \"_INBOX.>\", \"_INBOX.inventario-api.>\", \"pedidos.>\", \"inventario.>\" y \"dlq.>\"; su inbox privado sí está permitido. Un servicio con el inbox por defecto no puede ni pedir: Permissions Violation for Subscription to \"_INBOX.<nuid>.*\" en 2 ms. Con el espía de facturacion-api en `_INBOX.>` e `inventario.>` mientras el evento se consume (víctima ops con inbox privado, y víctima real pedidos-api): leaked=false. Control: si se concede `_INBOX.>`, leaked=true y el espía recibe el evento con el subject original inventario.stock.v1.ajustado."
+      },
+      "counterExample": {
+        "what": "La ACL v1 concedía `_INBOX.>` a todos los servicios y subscribe sobre los subjects consumidos",
+        "effect": "facturacion-api, sin concesión alguna sobre `inventario`, leyó el evento completo de inventario.stock.v1.ajustado espiando `_INBOX.>` mientras pedidos-api lo consumía (A-2). La suscripción directa a `inventario.>` sí estaba denegada: la fuga no la veía nadie.",
+        "caughtBy": "S9"
+      },
+      "steps": [
+        { "as": "facturacion-api", "op": "subscribe", "subject": "_INBOX.>", "title": "suscribirse a `_INBOX.>`", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "_INBOX.inventario-api.>", "title": "suscribirse al inbox de OTRO servicio", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "pedidos.>", "title": "suscribirse al dominio que consume (consume por pull, no por suscripción)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "inventario.>", "title": "suscribirse a un dominio no concedido", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "dlq.>", "title": "suscribirse a las DLQ de todos", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "_INBOX.{me}.verificacion", "title": "control: SU inbox privado sí está permitido", "control": true, "expect": { "outcome": "permitted" } },
+        { "as": { "service": "facturacion-api", "inbox": "default" }, "op": "request", "subject": "$JS.API.INFO", "title": "un servicio que NO fija su inbox privado ni siquiera puede hacer una petición (por eso el SDK lo fija solo)", "control": true, "expect": { "outcome": "denied", "text": { "match": "Subscription to \"_INBOX\\." }, "ms": { "lte": 1000 } } },
+
+        { "id": "fuga-con-espia", "op": "leak_probe", "spy": "facturacion-api", "subscribe": ["_INBOX.>", "inventario.>"], "victim": { "service": "ops", "inbox": "_INBOX.pedidos-api" }, "reads": { "stream": "EVT_INVENTARIO", "durable": "pedidos-api__inventario_stock_v1_ajustado", "filter": "inventario.stock.v1.ajustado" }, "title": "escenario A-2: facturacion-api, espiando `_INBOX.>` e `inventario.>`, NO ve el evento que otro consume", "expect": { "victimRead": true, "leaked": false, "subscriptions": { "_INBOX.>": "denied", "inventario.>": "denied" } } },
+        { "id": "fuga-con-victima-real", "op": "leak_probe", "spy": "facturacion-api", "subscribe": ["_INBOX.>", "inventario.>"], "victim": "pedidos-api", "reads": { "stream": "EVT_INVENTARIO", "durable": "pedidos-api__inventario_stock_v1_ajustado", "filter": "inventario.stock.v1.ajustado" }, "onlyWith": "generated-acl", "title": "lo mismo con la víctima REAL: pedidos-api consume con sus permisos generados", "expect": { "victimRead": true, "leaked": false } },
+        { "id": "fuga-control", "op": "leak_probe", "spy": { "service": "facturacion-api", "replaceSubscribe": ["_INBOX.>"] }, "subscribe": ["_INBOX.>"], "victim": { "service": "ops", "inbox": "_INBOX.pedidos-api" }, "reads": { "stream": "EVT_INVENTARIO", "durable": "pedidos-api__inventario_stock_v1_ajustado", "filter": "inventario.stock.v1.ajustado" }, "control": true, "title": "control (A-22): si a facturacion-api se le concede `_INBOX.>`, SÍ lee el evento, con el subject original", "expect": { "victimRead": true, "leaked": true, "subject": "inventario.stock.v1.ajustado" } }
+      ]
+    },
+
+    {
+      "id": "S7",
+      "title": "Un servicio no puede publicar en un dominio ajeno ni en la DLQ de lo que no consume",
+      "spec": "06-security.md §3: un servicio solo publica en el dominio del que es dueño, y en la DLQ de lo que consume",
+      "plan": "PLAN §1.5 S7",
+      "covers": ["A-6"],
+      "rationale": "Es la razón de ser de la ACL: el ownership del dato lo aplica el BROKER. Sin ello cualquier servicio comprometido forja eventos de otro dominio con un `source` que miente, y el consumidor que los recibe no puede distinguirlos. La DLQ ajena importa igual: un servicio que escribe en `dlq.<dominio ajeno>.>` ensucia la bandeja de triaje de otro equipo con «muertos» que no son suyos. Los controles demuestran que sí puede publicar donde le toca.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Permissions Violation for Publish to \"pedidos.pedido.v1.creado\", \"inventario.stock.v1.ajustado\", \"pedidos.pedido.v1.cancelado\" (por core), \"dlq.inventario.stock.v1.ajustado\" (por JetStream y por core) y \"dlq.logistica.paquete.v1.perdido\". Controles: publicar en su propio dominio da el acuse de EVT_FACTURACION, y en la DLQ de lo que consume está permitido."
+      },
+      "steps": [
+        { "as": "facturacion-api", "op": "js_publish", "subject": "pedidos.pedido.v1.creado", "title": "publicar por JetStream en un dominio ajeno (pedidos)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "js_publish", "subject": "inventario.stock.v1.ajustado", "title": "publicar por JetStream en otro dominio ajeno (inventario)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "publish", "subject": "pedidos.pedido.v1.cancelado", "title": "…y por core NATS, que no esperaría acuse", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "js_publish", "subject": "dlq.inventario.stock.v1.ajustado", "title": "publicar en la DLQ de lo que NO consume, por JetStream", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "publish", "subject": "dlq.inventario.stock.v1.ajustado", "title": "…y por core", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "publish", "subject": "dlq.logistica.paquete.v1.perdido", "title": "publicar en la DLQ de un dominio que no es suyo ni consume", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "js_publish", "subject": "facturacion.factura.v2.emitida", "title": "control: en su propio dominio SÍ", "control": true, "expect": { "outcome": "ok", "stream": "EVT_FACTURACION" } },
+        { "as": "facturacion-api", "op": "publish", "subject": "dlq.pedidos.pedido.v1.cancelado", "title": "control: en la DLQ de lo que SÍ consume está permitido", "control": true, "expect": { "outcome": "permitted" } }
+      ]
+    },
+
+    {
+      "id": "S8",
+      "title": "Una conexión sin TLS, con una CA ajena o con credencial inválida es rechazada",
+      "spec": "06-security.md §2: TLS obligatorio y credencial por servicio",
+      "plan": "PLAN §1.5 S8",
+      "covers": ["A-24"],
+      "rationale": "Una credencial NATS que viaja en claro, o un cliente que acepta cualquier certificado, deshacen el resto del modelo: quien lee la red o se hace pasar por el broker tiene las credenciales del servicio. El servidor DEBE exigir TLS (sin `allow_non_tls`) y rechazar toda credencial que no conoce. El primer paso es el control: la conexión BUENA sí se establece, así que los rechazos de los demás pasos son de lo que se estropeó y no de un entorno mal montado.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Texto plano con una credencial válida: el servidor cierra la conexión sin contestar. Una CA ajena o solo las del sistema: UNABLE_TO_VERIFY_LEAF_SIGNATURE en 4–7 ms. Una nkey desconocida o ninguna credencial: AuthorizationError «Authorization Violation». El control (CA correcta, credencial correcta) conecta en ~30 ms. La librería de NATS sube sola a TLS contra un servidor que lo exige, por eso el texto plano se prueba por un socket."
+      },
+      "steps": [
+        { "as": "facturacion-api", "op": "connect", "tls": "ca", "auth": "ok", "title": "control: TLS con la CA correcta y su credencial", "control": true, "expect": { "outcome": "connected" } },
+        { "as": "facturacion-api", "op": "connect", "tls": "none", "auth": "ok", "title": "texto plano con una credencial VÁLIDA: el servidor cierra antes de leerla", "expect": { "outcome": "rejected" } },
+        { "as": "facturacion-api", "op": "connect", "tls": "wrong_ca", "auth": "ok", "title": "el cliente confía en una CA AJENA: no verifica el certificado del servidor", "expect": { "outcome": "rejected", "text": { "match": "UNABLE_TO_VERIFY_LEAF_SIGNATURE|certificate" } } },
+        { "as": "facturacion-api", "op": "connect", "tls": "system", "auth": "ok", "title": "el cliente solo confía en las CA del sistema (la efímera no está)", "expect": { "outcome": "rejected", "text": { "match": "UNABLE_TO_VERIFY_LEAF_SIGNATURE|certificate" } } },
+        { "as": "facturacion-api", "op": "connect", "tls": "ca", "auth": "unknown_key", "title": "una nkey bien formada que el servidor no conoce", "expect": { "outcome": "rejected", "text": { "match": "Authorization" } } },
+        { "as": "facturacion-api", "op": "connect", "tls": "ca", "auth": "none", "title": "sin credencial alguna", "expect": { "outcome": "rejected", "text": { "match": "Authorization" } } }
+      ]
+    },
+
+    {
+      "id": "S9",
+      "title": "Regresión: con la ACL antigua (v1), S1 falla y la fuga de A-2 ocurre",
+      "spec": "06-security.md §3; conformance/fixtures/acl-v1.conf, congelada",
+      "plan": "PLAN §1.5 S9",
+      "covers": ["A-1", "A-2"],
+      "bugs": ["H1", "H2"],
+      "rationale": "Un test que solo se ha visto en verde no demuestra nada. Este caso ejecuta S1 y S6 contra la ACL que generaba gen-acl.mjs ANTES de la Fase 1 y exige que FALLEN, y que fallen por el motivo documentado: H1 (no puede consultar su stream) y H2 (el espía lee el evento de otro). Si un día esa ACL «funciona», o el servidor ha cambiado de semántica, o la suite ha dejado de detectar lo que dice detectar: DEBE fallar, no adaptarse.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Con la ACL v1 congelada en un segundo servidor (TLS, mismos casos): S1 FALLA (17 pasos) y ya el primer paso con un stream es Permissions Violation for Publish to \"$JS.API.STREAM.INFO.EVT_PEDIDOS\" (A-1); S6 FALLA (4 pasos) porque la suscripción a `_INBOX.>` se permite y el espía lee el evento: leaked=true con victimRead=true (A-2)."
+      },
+      "counterExample": {
+        "what": "La ACL v1 completa, congelada en conformance/fixtures/acl-v1.conf (commit a4db4b8 de gen-acl.mjs)",
+        "effect": "H1: ningún permiso sobre $JS.API.*, así que un servicio no consume nada. H2: `_INBOX.>` común, así que cualquiera lee lo que reciba otro."
+      },
+      "steps": [
+        {
+          "op": "regression",
+          "acl": "conformance/fixtures/acl-v1.conf",
+          "reruns": ["S1", "S6"],
+          "title": "S1 y S6 contra la ACL v1",
+          "expect": {
+            "S1.passes": false,
+            "S1.steps.stream-info-consumido.outcome": "denied",
+            "S1.steps.stream-info-consumido.text": { "match": "Publish to \"\\$JS\\.API\\.STREAM\\.INFO\\.EVT_PEDIDOS\"" },
+            "S6.passes": false,
+            "S6.steps.fuga-con-espia.victimRead": true,
+            "S6.steps.fuga-con-espia.leaked": true
+          }
+        }
+      ]
+    },
+
+    {
+      "id": "S10",
+      "title": "El SDK de Node pasa su ciclo completo bajo la ACL generada",
+      "spec": "06-security.md §3 y §4: lo que los SDKs consumen es lo que el generador concede",
+      "plan": "PLAN §1.5 S10",
+      "covers": ["A-8c", "A-27"],
+      "needs": ["sdk-node/dist"],
+      "rationale": "El generador deriva los permisos de lo que el SDK de Node hace; si el SDK cambia (otra consulta antes de publicar, otro subject de ack) y el generador no, el servicio no arranca en producción y la ACL «correcta» queda en el papel. Es la prueba cruzada: el SDK REAL, sin modificar, con nkey, TLS con CA propia e inbox privado, contra los permisos que sale de gen-acl.mjs y SIN `CONSUMER.CREATE` (el durable lo crea flux provision). Si el SDK necesita un permiso que el generador no concede, ESO es el hallazgo: no se parchea ni el uno ni el otro a ciegas.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "pedidos-api publica 3 eventos y facturacion-api los consume con el SDK de Node sin modificar (credentials.nkeySeed, tls.caFile, inbox privado fijado por el SDK): handler ok [1], permanente [1], reintento [1, 2]; ackPending 0 y numPending 0 en el broker; 1 evento en la DLQ con dlqreason permanent, dlqattempts 1, el id original y data como último atributo; 0 violaciones en el log del servidor. Sin CONSUMER.CREATE concedido: el SDK pregunta antes de crear."
+      },
+      "steps": [
+        { "as": "ops", "op": "reset_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "deliver": "new", "expect": { "outcome": "ok" } },
+        {
+          "op": "sdk_cycle",
+          "sdk": "node",
+          "producer": "pedidos-api",
+          "consumer": "facturacion-api",
+          "subject": "pedidos.pedido.v1.creado",
+          "timeoutMs": 60000,
+          "events": [
+            { "caso": "ok", "calls": 1, "data": { "pedidoId": "ped-{marker}-1" } },
+            { "caso": "permanente", "calls": 1, "data": { "pedidoId": "ped-{marker}-2" } },
+            { "caso": "reintento", "calls": 2, "data": { "pedidoId": "ped-{marker}-3" } }
+          ],
+          "title": "pedidos-api publica 3 eventos; facturacion-api los consume (ok, PERMANENT → DLQ, RETRYABLE → reintento)",
+          "expect": {
+            "outcome": "ok",
+            "published": 3,
+            "handlerCalls.ok": [1],
+            "handlerCalls.permanente": [1],
+            "handlerCalls.reintento": [1, 2],
+            "ackPending": 0,
+            "numPending": 0,
+            "dlqCount": 1,
+            "dlqReason": "permanent",
+            "dlqAttempts": 1,
+            "dlqIdPreserved": true,
+            "dlqDataLast": true,
+            "serverViolations": 0
+          }
+        }
+      ]
+    },
+
+    {
+      "id": "S11",
+      "title": "El SDK de Rust pasa su ciclo completo bajo la ACL generada",
+      "spec": "06-security.md §3 y §4: lo que los SDKs consumen es lo que el generador concede",
+      "plan": "PLAN §1.5 S11",
+      "covers": ["A-27", "A-29"],
+      "needs": ["cargo"],
+      "rationale": "Lo mismo que S10 con una segunda implementación independiente: el historial del repo muestra que cada port destapa un fallo de la spec. El SDK de Rust consulta, pide mensajes y confirma por subjects que no son los de Node (A-29: no usa `$JS.API.INFO`), y bajo los permisos exactos ambos DEBEN funcionar. Un permiso que solo uno de los dos necesita se ve aquí y no en producción. En `async-nats` una publicación denegada no se ve en ningún sitio salvo en `Event::ServerError` (A-28): por eso el caso mira las violaciones en el LOG DEL SERVIDOR y exige cero.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Lo mismo que S10 con el SDK de Rust (async-nats 0.50): ciclo completo correcto, mismos efectos en el broker. DESVIACIÓN: el SDK intenta CONSUMER.CREATE antes de preguntar y deja 1 violación en el log del servidor, `Publish Violation - Subject \"$JS.API.CONSUMER.CREATE.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado.pedidos.pedido.v1.creado\"`, en cada subscribe(); solo la ve la suite, no el SDK (A-28)."
+      },
+      "steps": [
+        { "as": "ops", "op": "reset_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "deliver": "new", "expect": { "outcome": "ok" } },
+        {
+          "op": "sdk_cycle",
+          "sdk": "rust",
+          "producer": "pedidos-api",
+          "consumer": "facturacion-api",
+          "subject": "pedidos.pedido.v1.creado",
+          "timeoutMs": 900000,
+          "events": [
+            { "caso": "ok", "calls": 1, "data": { "pedidoId": "ped-{marker}-1" } },
+            { "caso": "permanente", "calls": 1, "data": { "pedidoId": "ped-{marker}-2" } },
+            { "caso": "reintento", "calls": 2, "data": { "pedidoId": "ped-{marker}-3" } }
+          ],
+          "title": "pedidos-api publica 3 eventos; facturacion-api los consume (ok, PERMANENT → DLQ, RETRYABLE → reintento)",
+          "expect": {
+            "outcome": "ok",
+            "published": 3,
+            "handlerCalls.ok": [1],
+            "handlerCalls.permanente": [1],
+            "handlerCalls.reintento": [1, 2],
+            "ackPending": 0,
+            "numPending": 0,
+            "dlqCount": 1,
+            "dlqReason": "permanent",
+            "dlqAttempts": 1,
+            "dlqIdPreserved": true,
+            "dlqDataLast": true,
+            "serverViolations": 0
+          }
+        }
+      ]
+    },
+
+    {
+      "id": "S12",
+      "onlyWith": "generated-acl",
+      "title": "Sin el permiso de ack o de pull el fallo es SILENCIOSO: solo el aviso del broker lo delata",
+      "spec": "06-security.md §3: los permisos de un durable son cuatro, y los cuatro son necesarios",
+      "plan": "PLAN §1.4 «Denegaciones asíncronas» (más allá de la matriz de §1.5)",
+      "covers": ["A-19", "A-20"],
+      "rationale": "`ack` y la petición de mensajes de un pull son publicaciones sueltas: si se deniegan no hay excepción ni timeout. Sin `$JS.ACK.<S>.<D>.>` cada evento se procesa bien y se REENTREGA cada ack_wait para siempre; sin `CONSUMER.MSG.NEXT` el consumidor queda inerte y parece sano. Son dos fallos de configuración que se manifiestan como «no pasa nada». Este caso fija que el estado del consumidor en el broker es el que delata el fallo, y que el aviso del broker llega por la conexión: lo único que un SDK puede vigilar. Justifica que el generador conceda los CUATRO permisos y que S1 compruebe el estado del consumidor y no solo la ausencia de errores.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "A-19: sin $JS.ACK.<S>.<D>.> el mensaje se entrega, el ack no lanza y el broker avisa por la conexión (Permissions Violation for Publish to \"$JS.ACK.EVT_PEDIDOS.<durable>.1.1.1.<ts>.0\"); el consumidor queda con ackPending 1. A-20: sin CONSUMER.MSG.NEXT el pull no lanza; solo el aviso (Permissions Violation for Publish to \"$JS.API.CONSUMER.MSG.NEXT.…\") y el consumidor queda con numPending 1 y nada entregado."
+      },
+      "steps": [
+        { "as": "ops", "op": "reset_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "pedidos-api", "op": "js_publish", "subject": "pedidos.pedido.v1.creado", "data": "{\"pedidoId\":\"{marker}\"}", "expect": { "outcome": "ok" } },
+        { "as": { "service": "facturacion-api", "without": ["$JS.ACK.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado.>"] }, "op": "pull", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "title": "A-19: sin permiso de ack, el mensaje se entrega y se procesa", "expect": { "outcome": "message", "data": { "includes": "{marker}" } } },
+        { "as": { "service": "facturacion-api", "without": ["$JS.ACK.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado.>"] }, "op": "ack", "kind": "ack", "title": "…pero el ack lo deniega el broker SIN excepción: solo un aviso por la conexión", "expect": { "outcome": "sent", "violation": { "match": "Publish to \"\\$JS\\.ACK\\.EVT_PEDIDOS\\.facturacion-api__pedidos_pedido_v1_creado\\." } } },
+        { "as": "ops", "op": "consumer_state", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "title": "…y nunca se confirma: queda pendiente y se reentregará cada ack_wait, sin fin", "expect": { "ackPending": 1, "numPending": 0 } },
+
+        { "as": "ops", "op": "reset_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "pedidos-api", "op": "js_publish", "subject": "pedidos.pedido.v1.creado", "data": "{\"pedidoId\":\"{marker}-2\"}", "expect": { "outcome": "ok" } },
+        { "as": { "service": "facturacion-api", "without": ["$JS.API.CONSUMER.MSG.NEXT.EVT_PEDIDOS.facturacion-api__pedidos_pedido_v1_creado"] }, "op": "pull", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "timeoutMs": 1200, "title": "A-20: sin permiso de pull, no recibe nada y NO lanza: solo el aviso del broker lo delata", "expect": { "outcome": "denied", "text": { "match": "CONSUMER\\.MSG\\.NEXT\\.EVT_PEDIDOS\\.facturacion-api__pedidos_pedido_v1_creado" } } },
+        { "as": "ops", "op": "consumer_state", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "title": "…el consumidor queda inerte: el mensaje sigue ahí, sin entregar", "expect": { "numPending": 1, "delivered": 0 } }
+      ]
+    },
+
+    {
+      "id": "S13",
+      "title": "Denegado, «no existe» y «no hay respuesta» se distinguen, y la denegación es rápida",
+      "spec": "06-security.md §3: NOT_PROVISIONED y PERMISSION_DENIED son errores distintos",
+      "plan": "PLAN §1.4 `NOT_PROVISIONED` (más allá de la matriz de §1.5)",
+      "covers": ["A-8f", "A-21"],
+      "rationale": "Un SDK que ve fallar la consulta de su stream debe decir QUÉ pasa: el recurso no existe y no puede crearlo (NOT_PROVISIONED, se arregla con flux provision) o no tiene permiso ni para preguntar (PERMISSION_DENIED, se arregla en la ACL). Son dos arreglos distintos y si llegan como un timeout no se distinguen de un broker caído. Esto solo es posible si el broker responde «no existe» con su propio código (10059 stream, 10014 consumidor) y la denegación llega como violación en milisegundos, no como espera.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "STREAM.INFO.EVT_NOEXISTE (ops): respuesta con error 10059; CONSUMER.INFO de un durable inexistente: error 10014; STREAM.INFO.EVT_INVENTARIO (facturacion-api): Permissions Violation for Publish, sin respuesta de JetStream, en 1 ms. El stream concedido responde."
+      },
+      "steps": [
+        { "as": "ops", "op": "request", "subject": "$JS.API.STREAM.INFO.EVT_NOEXISTE", "title": "un stream que no existe: el broker CONTESTA con su código", "expect": { "outcome": "answered", "reply.error.err_code": 10059 } },
+        { "as": "ops", "op": "request", "subject": "$JS.API.CONSUMER.INFO.EVT_PEDIDOS.no-existe", "title": "un consumidor que no existe: otro código", "expect": { "outcome": "answered", "reply.error.err_code": 10014 } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.INFO.EVT_INVENTARIO", "title": "un stream que existe pero no tiene concedido: violación de permiso, no un código de JetStream", "expect": { "outcome": "denied", "reply": null, "ms": { "lte": 1000 } } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.INFO.EVT_PEDIDOS", "title": "control: el que SÍ tiene concedido responde", "control": true, "expect": { "outcome": "answered", "reply.error": { "present": false } } }
+      ]
+    },
+
+    {
+      "id": "S14",
+      "onlyWith": "generated-acl",
+      "title": "Una lista de permisos vacía NO deniega nada: significa «sin restricción»",
+      "spec": "06-security.md §3: una lista de permisos nunca sale vacía",
+      "plan": "PLAN §1.2 (más allá de la matriz de §1.5)",
+      "covers": ["A-25"],
+      "rationale": "En NATS `subscribe: { allow: [] }` es la ACL más abierta posible escrita como la más cerrada. Si el generador emitiera una lista vacía para un servicio sin inbox, ese servicio podría suscribirse a todo y nada en el broker se quejaría. Por eso gen-acl.mjs se niega a generar una lista vacía. Este caso, de control, demuestra que el riesgo es real: un usuario con `allow: []` SÍ se suscribe a `_INBOX.>`.",
+      "observed": {
+        "server": "nats-server 2.14.5",
+        "date": "2026-11-26",
+        "result": "Con `subscribe: { allow: [] }` facturacion-api se suscribe a `_INBOX.>` e `inventario.>` sin ninguna violación: la lista vacía es «sin restricción»."
+      },
+      "steps": [
+        { "as": { "service": "facturacion-api", "replaceSubscribe": [] }, "op": "subscribe", "subject": "_INBOX.>", "title": "control: con `subscribe: { allow: [] }` el servicio SÍ puede suscribirse a `_INBOX.>`", "control": true, "expect": { "outcome": "permitted" } },
+        { "as": { "service": "facturacion-api", "replaceSubscribe": [] }, "op": "subscribe", "subject": "inventario.>", "title": "…y a un dominio que no tiene concedido", "control": true, "expect": { "outcome": "permitted" } }
+      ]
+    },
+
+    {
+      "id": "S15",
+      "title": "El ciclo de ESTADO de extremo a extremo bajo la ACL generada: el dueño escribe con CAS, el observador lo recibe",
+      "spec": "10-state.md §3, §5 y §8; 06-security.md §3.8: los permisos de estado por rol",
+      "plan": "PLAN Fase 2: gen-acl.mjs (clave `watches`) y permisos de estado",
+      "covers": ["A-14", "A-32", "A-33", "A-38"],
+      "rationale": "Es el S1 del estado: prueba que los permisos que el generador da al DUEÑO y al OBSERVADOR bastan para el ciclo que describe 10-state.md —`put` (DIRECT.GET para la secuencia, publicación condicional, rechazo de una secuencia vieja), `get`, `watch` (CONSUMER.INFO, MSG.NEXT, ack) y la DLQ de estado—, sin una sola denegación. Un permiso que falte se manifiesta como un servicio que no puede escribir o leer, o —peor— como un ack denegado que reentrega para siempre (A-19). El caso mira también el efecto en el broker (ack pendiente, qué tenant llega) y no solo la ausencia de errores. Y que el chequeo `Nats-Expected-Last-Subject-Sequence` funciona BAJO la ACL: es lo que impide que dos instancias del dueño pisen un valor nuevo con uno viejo.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Sin una sola denegación en crm-api, tienda-web e informes-api (0 violaciones). crm-api: DIRECT.GET de la clave nueva → 404 «Message Not Found»; publicación con Nats-Expected-Last-Subject-Sequence 0 → acuse de STATE_CLIENTES; la misma con 0 otra vez → err 10071 «wrong last sequence: 1»; relectura con la secuencia del acuse; actualización con esa secuencia → se aplica (la revisión anterior sale del stream); escribe también en globex. tienda-web: DIRECT.GET con el tenant fijado ve la revisión 2; su durable entrega SOLO la clave de acme (subject original, ack de 9 tokens), nada de globex, y deja ackPending 0 y numPending 0. informes-api recibe acme y globex. La DLQ de estado: el observador publica en dlq.state.clientes.cliente.v1 (la captura DLQ_CLIENTES, ampliada por flux provision) y el dueño la lee con su pull consumer." },
+      "steps": [
+        { "as": "ops", "op": "reset_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.acme.*", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "ops", "op": "reset_consumer", "stream": "STATE_CLIENTES", "durable": "informes-api__state_clientes_cliente_v1", "filter": "state.clientes.cliente.v1.*.*", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "ops", "op": "reset_consumer", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "filter": "dlq.state.clientes.>", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "crm-api", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}", "title": "put() paso 1: DIRECT.GET de la clave nueva → 404 (no hay valor: S = 0)", "expect": { "outcome": "not_found", "status": 404 } },
+        { "as": "crm-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}", "expectedLastSubjectSeq": 0, "msgId": "acme-{marker}-v1", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "save": "rev1", "title": "put() paso 3: publica por JetStream con Nats-Expected-Last-Subject-Sequence 0", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "crm-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}", "expectedLastSubjectSeq": 0, "msgId": "{marker}-otra", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "la MISMA clave con 0 otra vez: la rechaza el BROKER (10071, «wrong last sequence») — el chequeo condicional funciona bajo la ACL", "expect": { "outcome": "error", "errCode": 10071 } },
+        { "as": "crm-api", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}", "title": "get(): relee la clave y ve la secuencia de su escritura", "expect": { "outcome": "found", "seq": { "ref": "rev1" }, "data": { "includes": "\"aggregateVersion\":1" } } },
+        { "as": "crm-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}", "expectedLastSubjectSeq": { "ref": "rev1" }, "msgId": "acme-{marker}-v2", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":2}", "save": "rev2", "title": "put(): actualiza con la secuencia leída → se aplica, y la anterior sale del stream", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "crm-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.globex.{marker}", "expectedLastSubjectSeq": 0, "msgId": "globex-{marker}-v1", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "el dueño escribe TAMBIÉN en otro tenant de su dominio (globex)", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "tienda-web", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}", "title": "get() del observador: DIRECT.GET con el tenant fijado ve el último valor", "expect": { "outcome": "found", "seq": { "ref": "rev2" }, "data": { "includes": "\"aggregateVersion\":2" } } },
+        { "as": "tienda-web", "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "title": "watch(): CONSUMER.INFO, MSG.NEXT y llega la entrada de acme con el subject original (solo el último valor)", "expect": { "outcome": "message", "subject": "state.clientes.cliente.v1.acme.{marker}", "data": { "includes": "\"aggregateVersion\":2" } } },
+        { "as": "tienda-web", "op": "ack", "kind": "ack", "title": "ack", "expect": { "violation": null } },
+        { "as": "tienda-web", "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "timeoutMs": 1200, "title": "…y la clave de globex NO llega a su durable: lo filtra el broker", "expect": { "outcome": "none" } },
+        { "as": "ops", "op": "consumer_state", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "title": "el broker registró el ack: nada pendiente", "expect": { "ackPending": 0, "numPending": 0 } },
+        { "as": "informes-api", "op": "pull", "stream": "STATE_CLIENTES", "durable": "informes-api__state_clientes_cliente_v1", "title": "el observador SIN confinar recibe acme…", "expect": { "outcome": "message", "subject": "state.clientes.cliente.v1.acme.{marker}" } },
+        { "as": "informes-api", "op": "ack", "kind": "ack", "expect": { "violation": null } },
+        { "as": "informes-api", "op": "pull", "stream": "STATE_CLIENTES", "durable": "informes-api__state_clientes_cliente_v1", "title": "…y globex", "expect": { "outcome": "message", "subject": "state.clientes.cliente.v1.globex.{marker}" } },
+        { "as": "informes-api", "op": "ack", "kind": "ack", "expect": { "violation": null } },
+        { "as": "ops", "op": "consumer_state", "stream": "STATE_CLIENTES", "durable": "informes-api__state_clientes_cliente_v1", "expect": { "ackPending": 0, "numPending": 0 } },
+        { "as": "tienda-web", "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1", "data": "{\"key\":\"{marker}\",\"revision\":1}", "title": "el observador manda a la DLQ de estado lo que no pudo aplicar (la captura DLQ_CLIENTES, ampliada por flux provision)", "expect": { "outcome": "ok", "stream": "DLQ_CLIENTES" } },
+        { "as": "crm-api", "op": "pull", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "title": "el DUEÑO lee la DLQ de estado con su pull consumer (CONSUMER.INFO, MSG.NEXT), sin ninguna suscripción", "expect": { "outcome": "message", "subject": "dlq.state.clientes.cliente.v1", "data": { "includes": "{marker}" } } },
+        { "as": "crm-api", "op": "ack", "kind": "ack", "expect": { "violation": null } },
+        { "as": "ops", "op": "consumer_state", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "expect": { "ackPending": 0 } },
+        { "as": "crm-api", "op": "violations", "title": "ni una sola denegación en toda la conversación (crm-api)", "expect": { "count": 0 } },
+        { "as": "tienda-web", "op": "violations", "title": "ni una sola denegación en toda la conversación (tienda-web)", "expect": { "count": 0 } },
+        { "as": "informes-api", "op": "violations", "title": "ni una sola denegación en toda la conversación (informes-api)", "expect": { "count": 0 } }
+      ]
+    },
+
+    {
+      "id": "S16",
+      "title": "Solo el dueño escribe estado: ningún otro servicio escribe el de un dominio ajeno, ni por JetStream ni por core",
+      "spec": "10-state.md §3: solo el dueño escribe; 06-security.md §3.8: `state.<dom>.>` solo para el dueño de un dominio con estado",
+      "plan": "PLAN Fase 2: «otro servicio no escribe estado ajeno»",
+      "covers": ["A-45"],
+      "rationale": "Todo el valor del estado depende de que solo el dueño lo escriba: es lo que hace que un observador pueda fiarse del último valor. Y un publish de CORE a un subject de estado lo captura el stream SIN acuse y SIN chequeo de secuencia (A-45): sobrescribiría el valor del dueño. Por eso el control es la ACL, no el SDK. Se prueba con todos los roles: un observador (confinado y sin confinar), un servicio sin estado, el dueño de OTRO dominio (que tiene eventos pero ningún contrato de estado) y el dueño de clientes escribiendo en el de otro dominio. Que la clave NO exista después lo mira ops: una denegación que solo se vio como «sin excepción» no demuestra que no aterrizó. Los dos pasos de control (mutantes) demuestran que la sonda puede fallar: con `state.clientes.>` de más un observador escribe, y con `state.>` el dueño escribe el estado de otro dominio.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Permissions Violation for Publish to \"state.clientes.cliente.v1.acme.<clave>\" para tienda-web, informes-api, facturacion-api y pedidos-api, tanto por JetStream como por core (sin acuse y sin chequeo, A-45); crm-api, a \"state.pedidos.…\" y \"state.facturacion.…\"; pedidos-api, que no tiene estado, tampoco a su propio \"state.pedidos.…\". Ninguna de esas claves llegó al stream (404 desde ops). Controles: el dueño escribe (acuse de STATE_CLIENTES); con `state.clientes.>` de más tienda-web escribe y la clave aterriza; con `state.>` de más crm-api publica en el estado de otro dominio." },
+      "steps": [
+        { "as": "crm-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}", "expectedLastSubjectSeq": 0, "msgId": "acme-{marker}-v1", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "control: el DUEÑO sí escribe su estado", "control": true, "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "tienda-web", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}-tienda", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "tienda-web: escribir estado por JetStream en el dominio de otro", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "publish", "subject": "state.clientes.cliente.v1.acme.{marker}-tienda-core", "title": "tienda-web: …y por CORE, que sobrescribiría SIN chequeo de secuencia (A-45)", "expect": { "outcome": "denied" } },
+        { "as": "informes-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}-informes", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "informes-api: escribir estado por JetStream en el dominio de otro", "expect": { "outcome": "denied" } },
+        { "as": "informes-api", "op": "publish", "subject": "state.clientes.cliente.v1.acme.{marker}-informes-core", "title": "informes-api: …y por CORE, que sobrescribiría SIN chequeo de secuencia (A-45)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}-facturacion", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "facturacion-api: escribir estado por JetStream en el dominio de otro", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "publish", "subject": "state.clientes.cliente.v1.acme.{marker}-facturacion-core", "title": "facturacion-api: …y por CORE, que sobrescribiría SIN chequeo de secuencia (A-45)", "expect": { "outcome": "denied" } },
+        { "as": "pedidos-api", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}-pedidos", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "pedidos-api: escribir estado por JetStream en el dominio de otro", "expect": { "outcome": "denied" } },
+        { "as": "pedidos-api", "op": "publish", "subject": "state.clientes.cliente.v1.acme.{marker}-pedidos-core", "title": "pedidos-api: …y por CORE, que sobrescribiría SIN chequeo de secuencia (A-45)", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "publish", "subject": "state.pedidos.pedido.v1.acme.{marker}", "title": "el dueño de clientes NO escribe el estado de OTRO dominio (pedidos)", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "publish", "subject": "state.facturacion.factura.v2.acme.{marker}", "title": "…ni el de facturacion", "expect": { "outcome": "denied" } },
+        { "as": "pedidos-api", "op": "publish", "subject": "state.clientes.cliente.v1.acme.{marker}-pedidos", "title": "el dueño de pedidos (que no tiene estado) NO escribe el estado de clientes", "expect": { "outcome": "denied" } },
+        { "as": "pedidos-api", "op": "publish", "subject": "state.pedidos.pedido.v1.acme.{marker}", "title": "…ni el suyo: un dominio sin contratos de estado no recibe `state.<dom>.>`", "expect": { "outcome": "denied" } },
+        { "as": "ops", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}-tienda", "title": "nada de lo anterior llegó al stream: la clave de tienda-web no existe", "expect": { "outcome": "not_found" } },
+        { "as": "ops", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}-informes-core", "title": "…ni la de informes-api", "expect": { "outcome": "not_found" } },
+        { "as": "ops", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}-facturacion", "title": "…ni la de facturacion-api", "expect": { "outcome": "not_found" } },
+        { "as": { "service": "tienda-web", "extraPublish": ["state.clientes.>"] }, "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}-mutante", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "control (mutante): si a tienda-web se le concede `state.clientes.>` de más, SÍ escribe: la sonda detecta un observador que escribe", "control": true, "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": { "service": "crm-api", "extraPublish": ["state.>"] }, "op": "publish", "subject": "state.pedidos.pedido.v1.acme.{marker}", "title": "control (mutante): si al dueño se le concede `state.>` de más, escribe el estado de OTRO dominio", "control": true, "expect": { "outcome": "permitted" } },
+        { "as": "ops", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}-mutante", "title": "…y la escritura del mutante SÍ aterrizó en el stream", "control": true, "expect": { "outcome": "found" } }
+      ]
+    },
+
+    {
+      "id": "S17",
+      "title": "Un tenant NO lee el estado de otro: el confinamiento por tenant lo aplica el broker",
+      "spec": "06-security.md §3.8 y 10-state.md §8: el tenant va en el subject, y DIRECT.GET y el filtro del durable lo llevan fijado",
+      "plan": "PLAN Fase 2: «un tenant no lee el estado de otro» (A-14)",
+      "covers": ["A-14", "A-38", "A-40"],
+      "rationale": "El tenant va en el SUBJECT del estado precisamente para que el broker pueda confinar a un servicio: el sobre es un dato que rellena el productor, y un filtro en el consumidor no resiste a un servicio comprometido. Si el generador concediera `…v1.*.*` donde el manifiesto dice `tenants: [acme]`, tienda-web leería los clientes de globex sin que nada se quejara. Se prueba por TODAS las vías: DIRECT.GET de otro tenant, con un comodín en el tenant y por encima de él; `consumers.add` con el filtro de todos los tenants (en el subject, que ve la ACL, y en el cuerpo, que no ve: lo rechaza el servidor, A-40); el durable aprovisionado, que solo entrega acme aunque haya claves de globex; y los durables de los demás. El paso de control con `…v1.*.*` demuestra que la sonda puede fallar.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "tienda-web (confinada a acme) lee la clave de su tenant por DIRECT.GET y recibe por su durable solo la de acme; Permissions Violation para la de globex, para `…v1.*.<clave>` y para `state.clientes.>`; un `>` en la clave (`…v1.acme.>`) se lee: sigue siendo su tenant. En producción no tiene CONSUMER.CREATE; con --dev, el subject con el filtro de todos los tenants o con el de globex se deniega, y con el subject concedido y `*.*` en el cuerpo el SERVIDOR responde 10131 «did not match filtered subject from create subject»; el filtro exacto crea su durable con last_per_subject. Sus peticiones al durable de informes-api (INFO, MSG.NEXT): denegadas. Controles: informes-api, sin confinar, lee globex; con `…v1.*.*` en lugar de `…acme.*` tienda-web también." },
+      "steps": [
+        { "as": "ops", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "ops (el dueño, aquí) escribe la clave en acme…", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "ops", "op": "js_publish", "subject": "state.clientes.cliente.v1.globex.{marker}", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "…y en globex", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "tienda-web", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}", "title": "control: tienda-web (confinada a acme) SÍ lee la clave de SU tenant", "control": true, "expect": { "outcome": "found", "data": { "includes": "{marker}" } } },
+        { "as": "tienda-web", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.globex.{marker}", "title": "DIRECT.GET de la clave de OTRO tenant (globex) → denegado (A-14)", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.*.{marker}", "title": "DIRECT.GET con un comodín en el tenant (…v1.*.<clave>)", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.>", "title": "DIRECT.GET de TODO el estado (state.clientes.>)", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.>", "title": "control: un `>` en la CLAVE (…v1.acme.>) sigue dentro de SU tenant: lo puede leer (A-38). Lo que no puede es salir del tenant", "control": true, "expect": { "outcome": "found", "data": { "includes": "{marker}" } } },
+        { "as": "tienda-web", "op": "create_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.*.*", "deliver": "last_per_subject", "title": "en producción NO puede crear un consumidor, ni con el filtro de TODOS los tenants", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "create_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.acme.*", "deliver": "last_per_subject", "title": "…ni siquiera con el filtro EXACTO de su tenant: el durable lo crea `flux provision`, no el servicio (como con los eventos, S2)", "expect": { "outcome": "denied" } },
+        { "as": "ops", "op": "delete_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "expect": { "outcome": "ok" } },
+        { "as": { "service": "tienda-web", "dev": true }, "op": "create_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.*.*", "deliver": "last_per_subject", "title": "con --dev: crear su durable con el filtro de TODOS los tenants en el subject → denegado (A-14)", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "dev": true }, "op": "create_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.globex.*", "deliver": "last_per_subject", "title": "con --dev: con el filtro de OTRO tenant (globex) → denegado", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "dev": true }, "op": "create_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.*.*", "subjectFilter": "state.clientes.cliente.v1.acme.*", "deliver": "last_per_subject", "title": "con --dev: el subject concedido (acme.*) y el filtro de TODOS los tenants en el CUERPO → lo rechaza el SERVIDOR (A-40)", "expect": { "outcome": "answered", "reply.error.description": { "match": "did not match filtered subject from create subject" } } },
+        { "as": { "service": "tienda-web", "dev": true }, "op": "create_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.acme.*", "deliver": "last_per_subject", "title": "control: con --dev y el filtro EXACTO de su tenant, SÍ crea su durable", "control": true, "expect": { "outcome": "answered", "reply.error": { "present": false }, "reply.config.filter_subject": "state.clientes.cliente.v1.acme.*", "reply.config.deliver_policy": "last_per_subject" } },
+        { "as": "ops", "op": "reset_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.acme.*", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "ops", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}-b", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "ops escribe una clave más en acme…", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "ops", "op": "js_publish", "subject": "state.clientes.cliente.v1.globex.{marker}-b", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "…y otra en globex", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "tienda-web", "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "title": "el watch de tienda-web recibe la de acme…", "expect": { "outcome": "message", "subject": "state.clientes.cliente.v1.acme.{marker}-b" } },
+        { "as": "tienda-web", "op": "ack", "kind": "ack", "expect": { "violation": null } },
+        { "as": "tienda-web", "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "timeoutMs": 1200, "title": "…y la de globex NO le llega nunca: el filtro del durable lo aplica el broker", "expect": { "outcome": "none" } },
+        { "as": "informes-api", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.globex.{marker}", "title": "control: informes-api (SIN confinar) SÍ lee la clave de globex", "control": true, "expect": { "outcome": "found", "data": { "includes": "{marker}" } } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.CONSUMER.INFO.STATE_CLIENTES.informes-api__state_clientes_cliente_v1", "title": "no puede consultar el durable de estado de informes-api", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.CONSUMER.MSG.NEXT.STATE_CLIENTES.informes-api__state_clientes_cliente_v1", "body": { "batch": 1, "expires": 300000000 }, "title": "…ni pedir sus mensajes (quitarle la foto)", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "extraPublish": ["$JS.API.DIRECT.GET.STATE_CLIENTES.state.clientes.cliente.v1.*.*"], "without": ["$JS.API.DIRECT.GET.STATE_CLIENTES.state.clientes.cliente.v1.acme.*"] }, "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.globex.{marker}", "title": "control (mutante): con `…v1.*.*` en lugar de `…acme.*` (SIN el tenant fijado), tienda-web SÍ lee globex: la sonda detecta un confinamiento roto", "control": true, "expect": { "outcome": "found", "data": { "includes": "{marker}" } } }
+      ]
+    },
+
+    {
+      "id": "S18",
+      "title": "Un servicio no puede consultar ni gestionar el stream de estado más allá de lo concedido",
+      "spec": "06-security.md §3.5 y §3.8; 10-state.md §8: STREAM.INFO.STATE_<DOM> no se concede a nadie, y la forma de cuerpo de DIRECT.GET, nunca",
+      "plan": "PLAN Fase 2: «un observador no puede crear/consultar el stream de estado más allá de lo concedido»",
+      "covers": ["A-6", "A-38", "A-39"],
+      "rationale": "STREAM.INFO con `subjects_filter` en el cuerpo devuelve TODOS los subjects del stream con su recuento (A-39): las claves y los tenants de todos. Con ese único permiso un servicio confinado a acme conoce los clientes de globex, y el SDK no lo necesita (`put`, `get` y `watch` funcionan sin él). Y la forma de cuerpo de DIRECT.GET lee cualquier mensaje por secuencia o por subject sin que ninguna ACL vea el cuerpo (A-6, A-38): es el atajo que anularía el confinamiento por tenant de S17. El generador no concede ni lo uno ni lo otro, ni siquiera al dueño. Los controles demuestran que las sondas pueden fallar: ops sí los hace, y con el permiso de más un observador lista y lee todo.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "STREAM.INFO.STATE_CLIENTES con subjects_filter: Permissions Violation para tienda-web, informes-api, crm-api y facturacion-api (ops obtiene la lista de claves: A-39). La forma de cuerpo de DIRECT.GET (last_by_subj) y STREAM.MSG.GET: Permissions Violation también para el dueño. STREAM.PURGE, UPDATE y DELETE, CONSUMER.NAMES, CONSUMER.DELETE y DURABLE.CREATE sobre STATE_CLIENTES: Permissions Violation, todas en 0–1 ms. facturacion-api, que no tiene estado, no lee una clave ni consulta durables ajenos. Controles: ops lee por la forma de cuerpo; con STREAM.INFO.STATE_CLIENTES o con DIRECT.GET.STATE_CLIENTES de más, tienda-web lista las claves de todos y lee cualquier mensaje." },
+      "steps": [
+        { "as": "ops", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "ops escribe una clave y otra en globex, para que haya qué listar…", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "ops", "op": "js_publish", "subject": "state.clientes.cliente.v1.globex.{marker}", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "ops", "op": "request", "subject": "$JS.API.STREAM.INFO.STATE_CLIENTES", "body": { "subjects_filter": "state.clientes.>" }, "title": "control (A-39): STREAM.INFO con `subjects_filter` lista TODAS las claves y todos los tenants", "control": true, "expect": { "outcome": "answered", "reply.state.num_subjects": { "gte": 2 } } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.STREAM.INFO.STATE_CLIENTES", "body": { "subjects_filter": "state.clientes.>" }, "title": "tienda-web: STREAM.INFO.STATE_CLIENTES con subjects_filter → denegado: no se le concede a NINGÚN rol", "expect": { "outcome": "denied" } },
+        { "as": "informes-api", "op": "request", "subject": "$JS.API.STREAM.INFO.STATE_CLIENTES", "body": { "subjects_filter": "state.clientes.>" }, "title": "informes-api: STREAM.INFO.STATE_CLIENTES con subjects_filter → denegado: no se le concede a NINGÚN rol", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "request", "subject": "$JS.API.STREAM.INFO.STATE_CLIENTES", "body": { "subjects_filter": "state.clientes.>" }, "title": "crm-api: STREAM.INFO.STATE_CLIENTES con subjects_filter → denegado: no se le concede a NINGÚN rol", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.INFO.STATE_CLIENTES", "body": { "subjects_filter": "state.clientes.>" }, "title": "facturacion-api: STREAM.INFO.STATE_CLIENTES con subjects_filter → denegado: no se le concede a NINGÚN rol", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "direct_get", "stream": "STATE_CLIENTES", "body": { "last_by_subj": "state.clientes.cliente.v1.acme.{marker}" }, "title": "tienda-web: la forma de CUERPO de DIRECT.GET ($JS.API.DIRECT.GET.STATE_CLIENTES + last_by_subj) → denegado: lee cualquier mensaje y ninguna ACL ve el cuerpo (A-38)", "expect": { "outcome": "denied" } },
+        { "as": "informes-api", "op": "direct_get", "stream": "STATE_CLIENTES", "body": { "last_by_subj": "state.clientes.cliente.v1.acme.{marker}" }, "title": "informes-api: la forma de CUERPO de DIRECT.GET ($JS.API.DIRECT.GET.STATE_CLIENTES + last_by_subj) → denegado: lee cualquier mensaje y ninguna ACL ve el cuerpo (A-38)", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "direct_get", "stream": "STATE_CLIENTES", "body": { "last_by_subj": "state.clientes.cliente.v1.acme.{marker}" }, "title": "crm-api: la forma de CUERPO de DIRECT.GET ($JS.API.DIRECT.GET.STATE_CLIENTES + last_by_subj) → denegado: lee cualquier mensaje y ninguna ACL ve el cuerpo (A-38)", "expect": { "outcome": "denied" } },
+        { "as": "ops", "op": "direct_get", "stream": "STATE_CLIENTES", "body": { "last_by_subj": "state.clientes.cliente.v1.acme.{marker}" }, "title": "control: ops SÍ puede leer por la forma de cuerpo", "control": true, "expect": { "outcome": "found", "data": { "includes": "{marker}" } } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.STREAM.MSG.GET.STATE_CLIENTES", "body": { "seq": 1 }, "title": "STREAM.MSG.GET.STATE_CLIENTES por secuencia", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "request", "subject": "$JS.API.STREAM.MSG.GET.STATE_CLIENTES", "body": { "seq": 1 }, "title": "…tampoco el dueño", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.STREAM.PURGE.STATE_CLIENTES", "title": "purgar el stream de estado (el dueño de clientes tampoco: el stream no es suyo, es del que aprovisiona)", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "request", "subject": "$JS.API.STREAM.PURGE.STATE_CLIENTES", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "request", "subject": "$JS.API.STREAM.UPDATE.STATE_CLIENTES", "title": "modificar el stream de estado (max_msgs_per_subject, allow_direct…)", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "request", "subject": "$JS.API.STREAM.DELETE.STATE_CLIENTES", "title": "borrar el stream de estado", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.CONSUMER.NAMES.STATE_CLIENTES", "title": "listar los durables del stream de estado", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.CONSUMER.DELETE.STATE_CLIENTES.tienda-web__state_clientes_cliente_v1__acme", "title": "borrar su propio durable (lo borra quien aprovisiona: flux state resync)", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "create_consumer", "api": "durable_create", "stream": "STATE_CLIENTES", "durable": "tienda-web__espia", "filter": "state.clientes.cliente.v1.globex.*", "title": "DURABLE.CREATE (API antigua) sobre el estado de otro tenant", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}", "title": "un servicio SIN estado (facturacion-api) NO lee estado", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.CONSUMER.INFO.STATE_CLIENTES.tienda-web__state_clientes_cliente_v1__acme", "title": "…ni consulta el durable de otro", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "extraPublish": ["$JS.API.STREAM.INFO.STATE_CLIENTES"] }, "op": "request", "subject": "$JS.API.STREAM.INFO.STATE_CLIENTES", "body": { "subjects_filter": "state.clientes.>" }, "title": "control (mutante): con STREAM.INFO.STATE_CLIENTES de más, tienda-web SÍ lista las claves y los tenants de todos: la sonda lo detecta", "control": true, "expect": { "outcome": "answered", "reply.state.num_subjects": { "gte": 2 } } },
+        { "as": { "service": "tienda-web", "extraPublish": ["$JS.API.DIRECT.GET.STATE_CLIENTES"] }, "op": "direct_get", "stream": "STATE_CLIENTES", "body": { "last_by_subj": "state.clientes.cliente.v1.acme.{marker}" }, "title": "control (mutante): con la forma de CUERPO de DIRECT.GET de más, SÍ lee cualquier mensaje", "control": true, "expect": { "outcome": "found", "data": { "includes": "{marker}" } } }
+      ]
+    },
+
+    {
+      "id": "S19",
+      "title": "La DLQ de estado: el observador escribe en `dlq.state.<contrato>` y solo ahí; el dueño la lee y nadie más",
+      "spec": "10-state.md §6 y §8; 06-security.md §3.1 y §3.8",
+      "plan": "PLAN Fase 2: ampliación de DLQ_<DOM> con `dlq.state.<dom>.>`",
+      "covers": ["A-44"],
+      "rationale": "La DLQ de estado lleva cinco tokens —sin tenant ni clave— para que no se multiplique, y la captura el mismo `DLQ_<DOM>` de los eventos (ampliado por `flux provision`: sin esa ampliación, publicar ahí por JetStream falla porque nadie lo captura). Si el generador concediera `dlq.state.>`, cualquier observador escribiría en la DLQ de los demás contratos, y el triaje del dueño se llenaría de muertos ajenos. Si no concediera el permiso de LEER al dueño, la DLQ de estado sería un cementerio sin visitas. Que NO la lean los observadores importa por otra razón: aunque no lleva el dato, sí lleva claves y las firmas de error.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "tienda-web e informes-api publican en dlq.state.clientes.cliente.v1 por JetStream y lo captura DLQ_CLIENTES (ampliado por flux provision con dlq.state.clientes.>). Permissions Violation para dlq.state.pedidos.pedido.v1, para la forma con tenant y clave (siete tokens), para la DLQ de eventos de clientes, y para facturacion-api y crm-api en dlq.state.clientes.cliente.v1. El dueño lee su DLQ de estado con crm-api__dlq_state_clientes (CONSUMER.INFO, MSG.NEXT, ack); tienda-web, ni el INFO ni el MSG.NEXT de ese durable. STREAM.INFO.DLQ_CLIENTES responde a tienda-web (el SDK lo comprueba al abrir) y se deniega a facturacion-api." },
+      "steps": [
+        { "as": "ops", "op": "reset_consumer", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "filter": "dlq.state.clientes.>", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "tienda-web", "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1", "data": "{\"key\":\"{marker}\",\"revision\":1}", "title": "el observador manda a `dlq.state.<contrato>` lo que no puede aplicar: lo captura DLQ_CLIENTES (A-44)", "expect": { "outcome": "ok", "stream": "DLQ_CLIENTES" } },
+        { "as": "informes-api", "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1", "data": "{\"key\":\"{marker}-i\",\"revision\":1}", "title": "…también el que observa todos los tenants (un solo subject de DLQ por contrato, sin tenant ni clave)", "expect": { "outcome": "ok", "stream": "DLQ_CLIENTES" } },
+        { "as": "tienda-web", "op": "js_publish", "subject": "dlq.state.pedidos.pedido.v1", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "NO a la de estado de un contrato que no observa", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1.acme.{marker}", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "…ni con tenant y clave (siete tokens: lo que la DLQ de estado no lleva)", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "publish", "subject": "dlq.clientes.cliente.v1.registrado", "title": "…ni a la de EVENTOS de clientes (no consume ninguno)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "un servicio que no observa clientes NO escribe en su DLQ de estado", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "el DUEÑO tampoco: la DLQ de estado la escribe quien no pudo aplicar, no quien escribe", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "create_consumer", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "filter": "dlq.state.clientes.>", "title": "en producción el dueño NO crea su durable de DLQ de estado (lo hace flux provision), ni con el filtro exacto", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "pull", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "title": "el DUEÑO lee su DLQ de estado con el pull consumer `crm-api__dlq_state_clientes`", "expect": { "outcome": "message", "subject": "dlq.state.clientes.cliente.v1", "data": { "includes": "{marker}" } } },
+        { "as": "crm-api", "op": "ack", "kind": "ack", "expect": { "violation": null } },
+        { "as": "tienda-web", "op": "pull", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "timeoutMs": 800, "title": "un observador NO lee la DLQ de estado del dueño (ni su CONSUMER.INFO)", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.CONSUMER.MSG.NEXT.DLQ_CLIENTES.crm-api__dlq_state_clientes", "body": { "batch": 1, "expires": 300000000 }, "title": "…ni pedir sus mensajes", "expect": { "outcome": "denied" } },
+        { "as": "tienda-web", "op": "request", "subject": "$JS.API.STREAM.INFO.DLQ_CLIENTES", "title": "control: SÍ puede consultar la DLQ del dominio (el SDK la comprueba al abrir)", "control": true, "expect": { "outcome": "answered", "reply.config.name": "DLQ_CLIENTES" } },
+        { "as": "facturacion-api", "op": "request", "subject": "$JS.API.STREAM.INFO.DLQ_CLIENTES", "title": "un servicio que no observa clientes, no", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "without": ["dlq.state.clientes.cliente.v1"] }, "op": "request", "subject": "$JS.API.STREAM.INFO.DLQ_CLIENTES", "title": "(sin el permiso de publicar en la DLQ, conserva el de consultarla: son dos permisos)", "expect": { "outcome": "answered" } }
+      ]
+    },
+
+    {
+      "id": "S20",
+      "title": "Minimalidad del estado: sin cualquiera de los permisos del observador o del dueño, el fallo es el que toca",
+      "spec": "06-security.md §3.8: cada permiso de estado es necesario; 06-security.md §3.7: las denegaciones se ven",
+      "plan": "PLAN Fase 2: «mutantes: quitar un permiso es detectado»",
+      "covers": ["A-19", "A-20", "A-21"],
+      "rationale": "Es el S12 del estado y la mitad de la minimalidad que `verify-acl.mjs` mide con ciclos completos. Cada permiso de estado tiene una función y, sin él, un fallo concreto: sin DIRECT.GET un observador no puede `get` ni el dueño dar el paso 1 de `put`; sin CONSUMER.INFO no hay `watch`; sin MSG.NEXT el `watch` queda inerte y parece sano (A-20); sin el ack la foto se reentrega para siempre (A-19); sin `dlq.state.<contrato>` lo que no se puede aplicar se pierde. Si el generador dejara de conceder uno, o lo cambiara por otra forma, el servicio arrancaría y fallaría en producción. Con él, los fallos silenciosos no pueden serlo: se ven por el aviso del broker y por el estado del consumidor. Las variantes de crm-api sin ack llevan `allowResponses: null`: el dueño de una operación recibe `allow_responses` y con él el `reply` de cada entrega —que es el subject de ack— admite UNA publicación, así que su ack pasa aunque falte el permiso `$JS.ACK` (A-109); sin quitarlo, el caso no mediría el permiso.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Sin DIRECT.GET: Permissions Violation en `get` (tienda-web) y en el paso 1 de `put` (crm-api). Sin CONSUMER.INFO: `consumers.get` denegado nombrando el subject. Sin MSG.NEXT: el pull no lanza; solo el aviso «Permissions Violation for Publish to $JS.API.CONSUMER.MSG.NEXT.…» y el consumidor queda con numPending 1 y delivered 0 (A-20). Sin el permiso de ack: la entrada llega y el ack se deniega en silencio (aviso «Publish to $JS.ACK.…»), con ackPending 1 (A-19). Sin `dlq.state.<contrato>`, sin STREAM.INFO.DLQ_CLIENTES o sin `state.clientes.>`: Permissions Violation en 0–18 ms." },
+      "steps": [
+        { "as": "ops", "op": "reset_consumer", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "filter": "state.clientes.cliente.v1.acme.*", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "ops", "op": "reset_consumer", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "filter": "dlq.state.clientes.>", "deliver": "new", "expect": { "outcome": "ok" } },
+        { "as": "ops", "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "ops escribe una clave de acme y un muerto en la DLQ de estado…", "expect": { "outcome": "ok", "stream": "STATE_CLIENTES" } },
+        { "as": "ops", "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1", "data": "{\"key\":\"{marker}\",\"revision\":1}", "expect": { "outcome": "ok", "stream": "DLQ_CLIENTES" } },
+        { "as": { "service": "tienda-web", "without": ["$JS.API.DIRECT.GET.STATE_CLIENTES.state.clientes.cliente.v1.acme.*"] }, "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}", "title": "tienda-web sin DIRECT.GET: `get` se deniega", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "without": ["$JS.API.CONSUMER.INFO.STATE_CLIENTES.tienda-web__state_clientes_cliente_v1__acme"] }, "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "timeoutMs": 800, "title": "tienda-web sin CONSUMER.INFO: `consumers.get` (lo primero que hace `watch`) se deniega, nombrando el subject", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "without": ["$JS.API.CONSUMER.MSG.NEXT.STATE_CLIENTES.tienda-web__state_clientes_cliente_v1__acme"] }, "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "timeoutMs": 1200, "title": "tienda-web sin MSG.NEXT: el pull NO lanza (A-20): solo el aviso del broker delata un `watch` inerte", "expect": { "outcome": "denied", "text": { "match": "CONSUMER\\.MSG\\.NEXT\\.STATE_CLIENTES\\.tienda-web__state_clientes_cliente_v1__acme" } } },
+        { "as": "ops", "op": "consumer_state", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "title": "…y el consumidor queda inerte: la foto sigue ahí, sin entregar", "expect": { "numPending": 1, "delivered": 0 } },
+        { "as": { "service": "tienda-web", "without": ["$JS.ACK.STATE_CLIENTES.tienda-web__state_clientes_cliente_v1__acme.>"] }, "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "title": "tienda-web sin el permiso de ack: la entrada llega y se procesa…", "expect": { "outcome": "message", "subject": "state.clientes.cliente.v1.acme.{marker}" } },
+        { "as": { "service": "tienda-web", "without": ["$JS.ACK.STATE_CLIENTES.tienda-web__state_clientes_cliente_v1__acme.>"] }, "op": "ack", "kind": "ack", "title": "…y el ack lo deniega el broker SIN excepción (A-19): solo un aviso por la conexión", "expect": { "outcome": "sent", "violation": { "match": "Publish to \"\\$JS\\.ACK\\.STATE_CLIENTES\\.tienda-web__state_clientes_cliente_v1__acme\\." } } },
+        { "as": "ops", "op": "consumer_state", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "title": "…y la entrada se reentregará cada ack_wait, sin fin", "expect": { "ackPending": 1 } },
+        { "as": { "service": "tienda-web", "without": ["dlq.state.clientes.cliente.v1"] }, "op": "js_publish", "subject": "dlq.state.clientes.cliente.v1", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "tienda-web sin `dlq.state.<contrato>`: no puede mandar a la DLQ de estado", "expect": { "outcome": "denied" } },
+        { "as": { "service": "tienda-web", "without": ["$JS.API.STREAM.INFO.DLQ_CLIENTES"] }, "op": "request", "subject": "$JS.API.STREAM.INFO.DLQ_CLIENTES", "title": "tienda-web sin STREAM.INFO.DLQ_CLIENTES: `watch` no puede comprobar su DLQ al abrir", "expect": { "outcome": "denied" } },
+        { "as": { "service": "crm-api", "without": ["state.clientes.>"] }, "op": "js_publish", "subject": "state.clientes.cliente.v1.acme.{marker}-x", "data": "{\"clienteId\":\"{marker}\",\"aggregateVersion\":1}", "title": "crm-api sin `state.clientes.>`: `put` se deniega", "expect": { "outcome": "denied" } },
+        { "as": { "service": "crm-api", "without": ["$JS.API.DIRECT.GET.STATE_CLIENTES.state.clientes.>"] }, "op": "direct_get", "stream": "STATE_CLIENTES", "subject": "state.clientes.cliente.v1.acme.{marker}", "title": "crm-api sin DIRECT.GET de su dominio: el paso 1 de `put` (leer la secuencia) se deniega", "expect": { "outcome": "denied" } },
+        { "as": { "service": "crm-api", "without": ["$JS.API.CONSUMER.INFO.DLQ_CLIENTES.crm-api__dlq_state_clientes"] }, "op": "pull", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "timeoutMs": 800, "title": "crm-api sin CONSUMER.INFO de su durable de DLQ de estado: no la puede leer", "expect": { "outcome": "denied" } },
+        { "as": { "service": "crm-api", "without": ["$JS.API.CONSUMER.MSG.NEXT.DLQ_CLIENTES.crm-api__dlq_state_clientes"] }, "op": "pull", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "timeoutMs": 1200, "title": "crm-api sin MSG.NEXT: el pull se deniega sin excepción: lo delata el aviso del broker", "expect": { "outcome": "denied", "text": { "match": "CONSUMER\\.MSG\\.NEXT\\.DLQ_CLIENTES\\.crm-api__dlq_state_clientes" } } },
+        { "as": { "service": "crm-api", "without": ["$JS.ACK.DLQ_CLIENTES.crm-api__dlq_state_clientes.>"], "allowResponses": null }, "op": "pull", "stream": "DLQ_CLIENTES", "durable": "crm-api__dlq_state_clientes", "title": "crm-api sin el permiso de ack: lee el muerto…", "expect": { "outcome": "message", "subject": "dlq.state.clientes.cliente.v1" } },
+        { "as": { "service": "crm-api", "without": ["$JS.ACK.DLQ_CLIENTES.crm-api__dlq_state_clientes.>"], "allowResponses": null }, "op": "ack", "kind": "ack", "title": "…y el ack se deniega en silencio", "expect": { "outcome": "sent", "violation": { "match": "Publish to \"\\$JS\\.ACK\\.DLQ_CLIENTES\\.crm-api__dlq_state_clientes\\." } } },
+        { "as": "crm-api", "op": "pull", "stream": "STATE_CLIENTES", "durable": "tienda-web__state_clientes_cliente_v1__acme", "timeoutMs": 800, "title": "con TODOS sus permisos, crm-api sigue sin poder leer el durable de estado de tienda-web", "expect": { "outcome": "denied" } }
+      ]
+    },
+    {
+      "id": "S21",
+      "title": "Una llamada concedida llega al dueño y se responde; una NO concedida se deniega, y RÁPIDO",
+      "spec": "11-request-reply.md §7.1: quien llama publica solo en el subject EXACTO de cada operación concedida; §4.3: una petición denegada falla rápido con PERMISSION_DENIED",
+      "plan": "PLAN Fase 3, §3.4: «Quien llama: publicación sobre el subject exacto de cada operación concedida. Clave `calls` en el manifiesto (A-17)»",
+      "covers": ["A-17", "A-56", "A-66", "A-100"],
+      "rationale": "Es lo que hace que `calls` valga algo: el broker, no el SDK, decide quién llama a qué. Con una concesión por operación, un servicio comprometido que llama a lo que no debe lo hace con un `Permissions Violation` en ~1 ms; con `rpc.<dominio>.>` (la forma «para que funcione») llamaría a TODAS las operaciones de un dominio, y con `rpc.>`, a las de todos. La denegación debe ser distinguible de las dos cosas que se le parecen: una operación concedida sin nadie escuchando (`no responders`, A-56) y un timeout. Si llegara como un timeout, el handler que llama reintentaría 51 minutos algo que nunca va a funcionar (11-request-reply.md §7.1). Los dos controles al final demuestran que la sonda PUEDE fallar: con `rpc.<dominio>.>` o `rpc.>` de más, la operación no concedida ya no se deniega.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Con los permisos generados, pedidos-api a `obtener` (solo tiene `calcular-descuento`), logistica-api, el propio dueño crm-api, facturacion-api a `crear` (mismo dominio) y a una operación de pedidos: `Permissions Violation for Publish to \"rpc.…\"` en 1–6 ms (con un timeout de 3 s: no esperan); la publicación a pelo, también. Una operación CONCEDIDA sin nadie escuchando: `no responders` en 3 ms. Las concedidas con su dueño: una respuesta, en 2–4 ms. Controles: con `rpc.clientes.>` o `rpc.>` de más, la operación no concedida da `no responders` en 1 ms en vez de denegarse." },
+      "steps": [
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "control": true, "title": "facturacion-api llama a `obtener` (concedida) y crm-api, que la atiende, responde: UNA respuesta, a su inbox privado", "expect": { "subscription": "permitted", "outcome": "answered", "received": 1, "delivered": 1, "ownerDenied": 0 } },
+        { "as": "crm-api", "caller": "pedidos-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.calcular-descuento", "control": true, "title": "pedidos-api llama a `calcular-descuento` (la única que se le concede) y crm-api responde", "expect": { "subscription": "permitted", "outcome": "answered", "received": 1, "delivered": 1, "ownerDenied": 0 } },
+        { "as": "pedidos-api", "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 3000, "title": "pedidos-api llama a `obtener`, que su manifiesto NO le concede (solo `calcular-descuento`): denegada…", "expect": { "outcome": "denied", "ms": { "lte": 500 }, "text": { "match": "Publish to \"rpc\\.clientes\\.cliente\\.v1\\.obtener\"" } } },
+        { "as": "logistica-api", "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.calcular-descuento", "timeoutMs": 3000, "title": "logistica-api, que no llama a nada, tampoco puede llamar a `calcular-descuento`", "expect": { "outcome": "denied", "ms": { "lte": 500 } } },
+        { "as": "crm-api", "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 3000, "title": "ni el DUEÑO de la operación puede llamarla por el bus: no se le concede ningún permiso de publicación sobre `rpc.`", "expect": { "outcome": "denied", "ms": { "lte": 500 } } },
+        { "as": "facturacion-api", "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.crear", "timeoutMs": 3000, "title": "facturacion-api no puede llamar a otra operación del MISMO dominio que no se le concede (`crear`)", "expect": { "outcome": "denied", "ms": { "lte": 500 } } },
+        { "as": "facturacion-api", "op": "rpc_call", "subject": "rpc.pedidos.pedido.v1.obtener", "timeoutMs": 3000, "title": "…ni a una de otro dominio", "expect": { "outcome": "denied", "ms": { "lte": 500 } } },
+        { "as": "facturacion-api", "op": "publish", "subject": "rpc.clientes.cliente.v1.crear", "title": "…ni publicar a pelo en ella, sin subject de respuesta: el broker avisa por la conexión (A-28)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 3000, "control": true, "title": "una operación CONCEDIDA que nadie atiende da `no responders` en milisegundos, no una denegación (A-56)", "expect": { "outcome": "no_responders", "ms": { "lte": 500 } } },
+        { "as": { "service": "facturacion-api", "extraPublish": ["rpc.clientes.>"] }, "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.crear", "timeoutMs": 3000, "control": true, "title": "control (mutante): si a quien llama se le concede `rpc.clientes.>`, la operación que no tiene concedida YA NO se deniega: la sonda detecta el comodín de dominio", "expect": { "outcome": "no_responders" } },
+        { "as": { "service": "facturacion-api", "extraPublish": ["rpc.>"] }, "op": "rpc_call", "subject": "rpc.pedidos.pedido.v1.obtener", "timeoutMs": 3000, "control": true, "title": "control (mutante): con `rpc.>` llama a las operaciones de TODOS los dominios", "expect": { "outcome": "no_responders" } }
+      ]
+    },
+    {
+      "id": "S22",
+      "title": "Solo el dueño de la operación se suscribe a `rpc.<dominio>.>`: nadie más, y nadie a `rpc.>`",
+      "spec": "11-request-reply.md §2.3 y §7.1: el dueño es el único con permiso de suscripción sobre `rpc.<dominio>.>`; nunca `rpc.>`",
+      "plan": "PLAN Fase 3, §3.1: «Solo el dueño responde»",
+      "covers": ["A-60", "A-73", "A-102"],
+      "rationale": "«Solo el dueño responde» es una regla del broker, o es una sugerencia: con dos servicios sobre la misma operación los dos la EJECUTAN y quien llama ve una sola respuesta (A-60). Aquí se prueba por todos los lados: quien llama no se suscribe ni a la operación ni a su dominio ni a `rpc.>` (leería las peticiones de todos, con sus datos personales); un servicio que suplanta el GRUPO DE COLA del dueño (`queue crm-api`) para robarle la mitad de las peticiones tampoco; el dueño de OTRO dominio —o del mismo, sin la suscripción de su dominio— tampoco; y ni siquiera el dueño recibe `rpc.>` ni comodines por token. Los dos controles demuestran que la sonda puede fallar.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "`Permissions Violation for Subscription to \"rpc.>\"`, `\"rpc.clientes.>\"` y `\"rpc.clientes.cliente.v1.obtener\"` (facturacion-api), también con `queue \"crm-api\"`; `\"rpc.pedidos.>\"` y la operación de clientes (pedidos-api); `\"rpc.>\"`, `\"rpc.*.>\"` y `\"rpc.pedidos.>\"` (crm-api). Control: crm-api sí se suscribe a `rpc.clientes.>` y al subject exacto con su grupo de cola. Mutantes: con `rpc.>` de más, tanto quien llama como el dueño se suscriben." },
+      "steps": [
+        { "as": "facturacion-api", "op": "subscribe", "subject": "rpc.>", "title": "facturacion-api (quien llama) no se suscribe a `rpc.>`", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "rpc.clientes.>", "title": "…ni al comodín del dominio", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "rpc.clientes.cliente.v1.obtener", "title": "…ni siquiera a la operación que SÍ llama (llamar no es atender)", "expect": { "outcome": "denied" } },
+        { "as": "facturacion-api", "op": "subscribe", "subject": "rpc.clientes.cliente.v1.obtener", "queue": "crm-api", "title": "…ni suplantando el grupo de cola del dueño (`queue crm-api`) para llevarse la mitad de las peticiones", "expect": { "outcome": "denied", "text": { "match": "using queue \"crm-api\"" } } },
+        { "as": "pedidos-api", "op": "subscribe", "subject": "rpc.pedidos.>", "title": "pedidos-api, dueño de `pedidos` que no atiende ninguna operación, no recibe `rpc.pedidos.>`", "expect": { "outcome": "denied" } },
+        { "as": "pedidos-api", "op": "subscribe", "subject": "rpc.clientes.cliente.v1.obtener", "title": "…ni atiende la operación de otro dominio", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "subscribe", "subject": "rpc.>", "title": "crm-api, que SÍ atiende, no recibe `rpc.>`", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "subscribe", "subject": "rpc.*.>", "title": "…ni un comodín por token", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "subscribe", "subject": "rpc.pedidos.>", "title": "…ni el `rpc.<dominio>.>` de otro dominio", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "subscribe", "subject": "rpc.clientes.>", "control": true, "title": "control: el dueño SÍ se suscribe a `rpc.clientes.>`", "expect": { "outcome": "permitted" } },
+        { "as": "crm-api", "op": "subscribe", "subject": "rpc.clientes.cliente.v1.obtener", "queue": "crm-api", "control": true, "title": "control: …y al subject exacto de su operación, con su servicio como grupo de cola", "expect": { "outcome": "permitted" } },
+        { "as": { "service": "facturacion-api", "extraSubscribe": ["rpc.>"] }, "op": "subscribe", "subject": "rpc.>", "control": true, "title": "control (mutante): con `rpc.>` de más, quien llama SÍ se suscribe a todo: la sonda detecta el comodín", "expect": { "outcome": "permitted" } },
+        { "as": { "service": "crm-api", "extraSubscribe": ["rpc.>"] }, "op": "subscribe", "subject": "rpc.pedidos.pedido.v1.crear", "control": true, "title": "control (mutante): con `rpc.>` de más, el dueño de clientes atendería las operaciones de otro dominio", "expect": { "outcome": "permitted" } }
+      ]
+    },
+    {
+      "id": "S23",
+      "title": "La respuesta de una petición no la lee otro servicio: el inbox privado (A-71)",
+      "spec": "11-request-reply.md §7.3: sin el inbox privado, cualquiera leería las respuestas ajenas; 06-security.md §3.3",
+      "plan": "PLAN Fase 3, §3.4: «Sin el inbox privado de la Fase 1, cualquiera leería las respuestas ajenas»",
+      "covers": ["A-71", "A-2", "A-103"],
+      "rationale": "En petición/respuesta el inbox importa más que en los eventos: una respuesta PUEDE llevar datos personales (11-request-reply.md §3.6). Con el `_INBOX.>` común de la ACL v1, un servicio ajeno recibe la respuesta completa dirigida a otro (A-71). Aquí se ejecuta con los permisos GENERADOS: una petición real de facturacion-api al dueño, y un espía —logistica-api, que no tiene concedida la operación— suscrito a `_INBOX.>` y al inbox de quien llama mientras la respuesta viaja. Ninguna de sus dos suscripciones se admite y no lee nada. Además, un servicio que NO fija su inbox privado (el prefijo aleatorio de la librería) no puede ni pedir: es lo que obliga a la capacidad `security` del SDK. El control demuestra que la sonda puede fallar: con `_INBOX.>` concedido, el espía lee la respuesta.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Con facturacion-api pidiendo y crm-api respondiendo, logistica-api ve denegadas `_INBOX.>` y `_INBOX.facturacion-api.>` y no lee nada (leaked=false; la respuesta llega a quien llama, delivered=1). Control: con `_INBOX.>` de más, leaked=true. Un servicio con el inbox por defecto: `Permissions Violation for Subscription to \"_INBOX.<nuid>.*\"` y la petición falla en 1 ms; había salido y llegó al dueño (received=1)." },
+      "steps": [
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "spy": "logistica-api", "spySubscribe": ["_INBOX.>", "_INBOX.facturacion-api.>"], "title": "facturacion-api pide y crm-api responde, mientras logistica-api espía `_INBOX.>` y el inbox de quien llama: no ve la respuesta", "expect": { "outcome": "answered", "delivered": 1, "leaked": false, "spySubscriptions": { "_INBOX.>": "denied", "_INBOX.facturacion-api.>": "denied" } } },
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "spy": { "service": "logistica-api", "extraSubscribe": ["_INBOX.>"] }, "spySubscribe": ["_INBOX.>"], "control": true, "title": "control (mutante): con `_INBOX.>` concedido, el espía SÍ lee la respuesta completa dirigida a otro", "expect": { "outcome": "answered", "leaked": true, "spySubscriptions": { "_INBOX.>": "permitted" } } },
+        { "as": "crm-api", "caller": { "service": "facturacion-api", "inbox": "default" }, "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 1000, "title": "un servicio que NO fija su inbox privado (el prefijo aleatorio de la librería) no puede ni pedir: la librería ve denegada la suscripción de su inbox y la petición falla al instante", "expect": { "outcome": "denied", "ms": { "lte": 500 }, "delivered": 0, "callerViolations": { "match": "Subscription to \"_INBOX\\." } } }
+      ]
+    },
+    {
+      "id": "S24",
+      "title": "`allow_responses`: el dueño responde UNA vez, solo al `reply` de la petición, y no puede publicar en ningún inbox",
+      "spec": "11-request-reply.md §7.2: `allow_responses: { max: 1, expires: 30s }`; el dueño no tiene ningún permiso de publicación sobre inboxes",
+      "plan": "PLAN Fase 3, §3.4 y A-68: `true` admite UNA respuesta y NO caduca; se recomienda `{ max: 1, expires: 30s }`",
+      "covers": ["A-16", "A-68", "A-104"],
+      "rationale": "«Una petición, una respuesta» (11-request-reply.md §3.2) la cumple el broker o no la cumple nadie. Con los permisos generados, un dueño que contesta DOS veces a la misma petición entrega una y el broker deniega la otra (`max: 1`); uno que contesta a un inbox que no es el `reply` de la petición recibida, también se deniega; y no puede publicar en ningún inbox por su cuenta —ni en el de quien llama ni en el suyo—, de modo que un dueño comprometido no puede escribir en los inboxes que ha visto pasar. Los dos controles demuestran que la sonda puede fallar: con un permiso de publicación sobre `_INBOX.>` desaparece el `max: 1`, y con un `max` mayor entra la segunda respuesta.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "De dos respuestas del dueño a la misma petición llega una (delivered=1) y el broker deniega la otra (aviso en la conexión del dueño), en 3 ms. Una respuesta a un inbox que no es el `reply`, denegada: quien llama ve un timeout (1001 ms). crm-api no publica ni en `_INBOX.facturacion-api.…` ni en `_INBOX.crm-api.…`. Controles: con `_INBOX.>` de publicación llegan las dos; con `max: 3`, también." },
+      "steps": [
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "replies": [{ "afterMs": 0 }, { "afterMs": 0 }], "title": "crm-api contesta DOS veces a la misma petición: llega UNA, y el broker deniega la segunda (`max: 1`)", "expect": { "outcome": "answered", "received": 1, "delivered": 1, "ownerDenied": 1 } },
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "replies": [{ "afterMs": 0, "to": "_INBOX.logistica-api.{marker}" }], "timeoutMs": 1000, "title": "crm-api contesta a un inbox que NO es el `reply` de la petición: denegado, y quien llama solo ve un timeout", "expect": { "outcome": "timeout", "received": 1, "delivered": 0, "ownerDenied": 1 } },
+        { "as": "crm-api", "op": "publish", "subject": "_INBOX.facturacion-api.{marker}", "title": "crm-api no puede publicar en el inbox de quien llama por su cuenta, fuera de una petición", "expect": { "outcome": "denied" } },
+        { "as": "crm-api", "op": "publish", "subject": "_INBOX.crm-api.{marker}", "title": "…ni siquiera en el suyo: ningún permiso de publicación sobre inboxes", "expect": { "outcome": "denied" } },
+        { "as": { "service": "crm-api", "extraPublish": ["_INBOX.>"] }, "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "replies": [{ "afterMs": 0 }, { "afterMs": 0 }], "control": true, "title": "control (mutante): con `_INBOX.>` de publicación, el dueño contesta dos veces y LLEGAN las dos: el `max: 1` desaparece", "expect": { "outcome": "answered", "delivered": 2, "ownerDenied": 0 } },
+        { "as": { "service": "crm-api", "allowResponses": { "max": 3, "expires": "30s" } }, "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "replies": [{ "afterMs": 0 }, { "afterMs": 0 }], "control": true, "title": "control (mutante): con `allow_responses: { max: 3 }` entra la segunda respuesta", "expect": { "outcome": "answered", "delivered": 2, "ownerDenied": 0 } }
+      ]
+    },
+    {
+      "id": "S25",
+      "title": "`allow_responses` caduca: una respuesta TARDÍA se deniega, y una lenta pero dentro del plazo máximo llega",
+      "spec": "11-request-reply.md §7.2: `expires: 30s`, por encima del timeout máximo de 25 s (§4.2)",
+      "plan": "PLAN Fase 3, A-68: `true` NO caduca",
+      "covers": ["A-61", "A-68", "A-105"],
+      "rationale": "Sin `expires`, un dueño comprometido puede escribir en los inboxes que ha visto durante todo el tiempo que dure su conexión (A-68). Con `expires: 30s`, justo por encima del timeout máximo de una llamada (25 s), una respuesta legítima NUNCA llega después —así que no rompe a nadie— y una tardía se deniega. El caso mide los dos bordes con el valor GENERADO, sin atajos: un handler que contesta a los 24 s a una llamada con el timeout máximo (25 s) llega; uno que contesta a los 31 s, a una llamada que ya expiró, se deniega. Tarda ~57 s: es el único modo de que un generador que quite o relaje `expires` se note con permisos reales (la comprobación estática de verify-acl.mjs lo ve en el documento, esta lo ve en el broker).",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Una respuesta a los 24 s a una llamada con timeout de 25 s llega (answered a los 24005 ms, sin denegaciones); una a los 31 s, con la llamada ya expirada, se deniega (delivered=0 y un aviso en el dueño). El caso tarda ~58 s. Los mutantes `no-expires` y `short-expires` de conformance/security/mutantes.mjs lo hacen fallar." },
+      "steps": [
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "replies": [{ "afterMs": 24000 }], "timeoutMs": 25000, "control": true, "title": "un handler lento pero dentro del plazo máximo: contesta a los 24 s a una llamada con timeout de 25 s, y la respuesta LLEGA", "expect": { "outcome": "answered", "delivered": 1, "ownerDenied": 0, "ms": { "gte": 23000 } } },
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "replies": [{ "afterMs": 31000 }], "timeoutMs": 1000, "title": "contesta a los 31 s, cuando la llamada ya expiró (timeout de 1 s): el broker DENIEGA la respuesta tardía", "expect": { "outcome": "timeout", "received": 1, "delivered": 0, "ownerDenied": 1 } }
+      ]
+    },
+    {
+      "id": "S26",
+      "title": "Un dueño sin permiso de suscripción parece un servicio CAÍDO (A-73), y el aviso se ve en el dueño",
+      "spec": "11-request-reply.md §7.1: `respond()` DEBE fallar con PERMISSION_DENIED nombrando el subject; quien llama ve `no responders`",
+      "plan": "PLAN Fase 3, §3.4 y A-73",
+      "covers": ["A-73", "A-106"],
+      "rationale": "Es la denegación más traicionera de la fase: la suscripción denegada NO lanza al crearla (A-8f) y quien llama no ve un error de permisos sino `no responders`, como si el servicio estuviera caído. Mientras tanto, el dueño arranca «sano». Aquí se ve con los permisos generados: el dueño de OTRO dominio (pedidos-api) que intenta atender una operación de clientes, y crm-api sin el `rpc.clientes.>` que genera `serves`. En los dos casos quien llama recibe `no responders` y el único rastro es el `-ERR` en la conexión del dueño, con el subject y el grupo de cola: es lo que el SDK DEBE escuchar para fallar al arrancar. Control: con el permiso, responde.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "crm-api sin `rpc.clientes.>` (variante) y pedidos-api (dueño de otro dominio): la suscripción se deniega —`Permissions Violation for Subscription to \"rpc.clientes.cliente.v1.obtener\" using queue \"crm-api\"` en la conexión del dueño, sin lanzar— y quien llama recibe `no responders` en 1–2 ms. Control: con su permiso, responde." },
+      "steps": [
+        { "as": { "service": "crm-api", "withoutSubscribe": ["rpc.clientes.>"] }, "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "title": "crm-api sin el `rpc.clientes.>` que le da `serves`: su suscripción se deniega y quien llama recibe `no responders`, en milisegundos", "expect": { "subscription": "denied", "outcome": "no_responders", "ms": { "lte": 500 }, "received": 0, "ownerViolations": { "match": "Subscription to \"rpc\\.clientes\\.cliente\\.v1\\.obtener\" using queue \"crm-api\"" } } },
+        { "as": "pedidos-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "title": "pedidos-api (dueño de OTRO dominio) intenta atender `obtener`: denegado, y quien llama también ve `no responders`", "expect": { "subscription": "denied", "outcome": "no_responders", "ms": { "lte": 500 }, "received": 0 } },
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "control": true, "title": "control: con sus permisos generados, crm-api atiende y quien llama recibe la respuesta", "expect": { "subscription": "permitted", "outcome": "answered", "received": 1 } }
+      ]
+    },
+    {
+      "id": "S27",
+      "title": "Minimalidad de petición/respuesta: sin CUALQUIERA de los permisos de quien llama o del dueño, el fallo es el que toca",
+      "spec": "11-request-reply.md §7.1 y §4.3; 06-security.md §3.7: las denegaciones se ven",
+      "plan": "PLAN Fase 3: «quitar un permiso es detectado»",
+      "covers": ["A-66", "A-68", "A-73", "A-107"],
+      "rationale": "Cada permiso de petición/respuesta tiene una función y, sin él, un fallo concreto: sin el permiso de publicación, quien llama recibe una denegación en ~1 ms; sin su inbox privado, la petición llega pero la respuesta no tiene por dónde volver —un timeout, con el aviso `Subscription to \"_INBOX…\"` en la conexión—; sin la suscripción, el dueño parece un servicio caído (A-73); sin `allow_responses`, atiende y ejecuta pero su respuesta se deniega y quien llama ve un timeout (A-68). Si el generador dejara de conceder uno, el servicio arrancaría y fallaría en producción; con él, ninguno de los cuatro fallos puede pasar por un servicio sano. El control es el servicio completo, que responde.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Sin su permiso de publicación: denegada en 1 ms. Sin su inbox privado: la librería ve denegada la suscripción de `_INBOX.facturacion-api.<nuid>.*` y la petición falla en 3 ms, pero ya había salido y llegó al dueño (received=1). Sin la suscripción: `no responders` en 3 ms. Sin `allow_responses`: el dueño recibe, su respuesta se deniega (ownerDenied=1) y quien llama ve un timeout (1001 ms). Control: con todo, answered en 2 ms." },
+      "steps": [
+        { "as": { "service": "facturacion-api", "without": ["rpc.clientes.cliente.v1.obtener"] }, "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 3000, "title": "facturacion-api sin su permiso de publicación sobre `obtener`: denegada en ms", "expect": { "outcome": "denied", "ms": { "lte": 500 } } },
+        { "as": "crm-api", "caller": { "service": "facturacion-api", "withoutSubscribe": ["_INBOX.facturacion-api.>"] }, "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 1000, "title": "facturacion-api sin su inbox privado: la librería ve denegada la suscripción del inbox y la petición falla al instante, con el subject del inbox", "expect": { "outcome": "denied", "ms": { "lte": 500 }, "delivered": 0, "callerViolations": { "match": "Subscription to \"_INBOX\\.facturacion-api\\." } } },
+        { "as": { "service": "crm-api", "withoutSubscribe": ["rpc.clientes.>"] }, "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "title": "crm-api sin la suscripción `rpc.clientes.>`: `no responders` (parece caído)", "expect": { "subscription": "denied", "outcome": "no_responders", "received": 0 } },
+        { "as": { "service": "crm-api", "allowResponses": null }, "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 1000, "title": "crm-api sin `allow_responses`: recibe, EJECUTA, y su respuesta se deniega: quien llama ve un timeout y el aviso queda en el dueño", "expect": { "subscription": "permitted", "outcome": "timeout", "received": 1, "delivered": 0, "ownerDenied": 1 } },
+        { "as": "crm-api", "caller": "facturacion-api", "op": "rpc_exchange", "subject": "rpc.clientes.cliente.v1.obtener", "control": true, "title": "control: con TODOS sus permisos, el mismo intercambio funciona", "expect": { "subscription": "permitted", "outcome": "answered", "received": 1, "delivered": 1, "ownerDenied": 0 } }
+      ]
+    },
+    {
+      "id": "S28",
+      "title": "El ciclo de aceptación con los permisos generados: dos instancias reparten, 100 peticiones concurrentes, y al parar, `no responders` en <100 ms",
+      "spec": "11-request-reply.md §12.9: una operación atendida por dos instancias reparte las peticiones; al parar ambas, `RPC_UNAVAILABLE` en menos de 100 ms",
+      "plan": "PLAN Fase 3, aceptación",
+      "covers": ["A-58", "A-59", "A-68", "A-108"],
+      "rationale": "Los SDKs que declaren la capacidad `rpc` ejecutarán este ciclo con su propia librería; aquí se ejecuta ya, con clientes `@nats-io/*` en bruto, para demostrar que la ACL GENERADA lo permite: dos conexiones de crm-api (la misma identidad: dos instancias) en el grupo de cola `crm-api` reparten 100 peticiones CONCURRENTES de facturacion-api —cada una con su propia respuesta a su propio `reply`, así que `allow_responses` lleva cien entradas a la vez— y ninguna se deniega. Después las dos dejan de escuchar (UNSUB y flush: lo que hace el drenaje) y la siguiente petición da `no responders` en milisegundos. Es también la prueba de que `max: 1` y `expires` son por petición y no por conexión.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "100 peticiones concurrentes de facturacion-api a dos instancias de crm-api (la misma identidad, dos conexiones, grupo de cola `crm-api`): 100 respondidas, 0 fallidas, reparto al azar (50/50 y 60/40 en dos ejecuciones), 0 respuestas denegadas; tras UNSUB y flush de las dos, `no responders` en 1 ms." },
+      "steps": [
+        { "op": "rpc_cycle", "caller": "facturacion-api", "owners": [{ "service": "crm-api", "instance": 1 }, { "service": "crm-api", "instance": 2 }], "subject": "rpc.clientes.cliente.v1.obtener", "requests": 100, "title": "100 peticiones concurrentes a dos instancias de crm-api: todas respondidas, repartidas, ninguna respuesta denegada; al parar las dos, `no responders` al instante", "expect": { "outcome": "ok", "answered": 100, "failed": 0, "minShare": { "gte": 15 }, "ownerDenied": 0, "stopOutcome": "no_responders", "stopMs": { "lte": 100 } } }
+      ]
+    },
+    {
+      "id": "S29",
+      "title": "Una segunda suscripción de la MISMA conexión al inbox de quien llama convierte `no responders` en un timeout (A-101)",
+      "spec": "11-request-reply.md §4.3: «nadie escucha» → RPC_UNAVAILABLE, inmediato; §12.4: la conexión anuncia `headers` y `no_responders`",
+      "plan": "PLAN Fase 3, A-56 y A-57: el `no responders` es lo que hace que RPC_UNAVAILABLE llegue en milisegundos",
+      "covers": ["A-56", "A-101"],
+      "rationale": "No es un permiso, pero se mide con los permisos generados y le importa a quien escriba un SDK `rpc`: el estado 503 de `no responders` llega a UNA de las suscripciones de la conexión que casan con el `reply` de la petición, y si es la que el SDK no espera, la petición no ve el 503 y agota su timeout —RPC_UNAVAILABLE (inmediato, RETRYABLE) pasaría a RPC_TIMEOUT (ambiguo)—. Con la suscripción propia a `_INBOX.<servicio>.>` por la MISMA conexión que la librería usa para pedir (la forma natural de «ver todas las respuestas», o de un SDK que se suscribe a su inbox para otra cosa), el 503 se pierde; por otra conexión con la misma identidad, o con un subject que no casa con el `reply`, llega. Por eso la suite cuenta las respuestas desde otra conexión. El primer paso es el control: demuestra que la sonda ve `no responders` cuando debe.",
+      "observed": { "server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Con la suscripción `_INBOX.facturacion-api.>` por OTRA conexión: `no responders` en 2 ms. Por la MISMA conexión que pide: timeout a los 1502 ms (el 503 no llega a la librería)." },
+      "steps": [
+        { "as": "facturacion-api", "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 1500, "watchInbox": "other-connection", "control": true, "title": "control: la operación concedida sin nadie, con la suscripción al inbox por OTRA conexión: `no responders` en ms", "expect": { "outcome": "no_responders", "ms": { "lte": 500 } } },
+        { "as": "facturacion-api", "op": "rpc_call", "subject": "rpc.clientes.cliente.v1.obtener", "timeoutMs": 1500, "watchInbox": "same-connection", "title": "con la suscripción `_INBOX.facturacion-api.>` por la MISMA conexión que pide: el 503 no llega y la petición agota su timeout", "expect": { "outcome": "timeout", "ms": { "gte": 1400 } } }
+      ]
+    },
+    {
+      "id": "S30",
+      "title": "El ciclo de §12.9 con el SDK de Node REAL bajo los permisos generados: reparte, `RPC_UNAVAILABLE` en <100 ms, y quitar cada permiso se nota",
+      "spec": "11-request-reply.md §12.9 (el criterio de aceptación del SDK `rpc`), §4.3, §7.1, §7.2",
+      "plan": "PLAN Fase 3, aceptación (ola 2: la suite con los SDKs reales)",
+      "covers": ["A-58", "A-59", "A-66", "A-68", "A-73", "A-140", "A-141"],
+      "needs": ["sdk-node/dist"],
+      "rationale": "S28 ejecuta el ciclo de aceptación con clientes `@nats-io/*` en bruto; esto lo ejecuta el SDK de Node de verdad, con su librería, su inbox privado, su grupo de cola y su parada ordenada, bajo los permisos que genera `gen-acl.mjs` de un manifiesto con `calls` y `serves` y tras `flux provision`. Cada instancia es un PROCESO (`security/participante-*`): lo que se mide es lo que el SDK hace con su conexión. Si el SDK necesitara un permiso que el generador no concede, o el generador concediera uno que el SDK no usa y quitarlo no se notara, aquí se vería. Cada permiso que se quita lo quita una VARIANTE de las que ya usa S27 y el SDK tiene que dar el código que toca: PERMISSION_DENIED rápido a quien llama (y no un RPC_TIMEOUT reintentable 51 minutos), un dueño sin suscripción que falla al arrancar en vez de parecer un servicio caído (A-73), y un dueño sin `allow_responses` cuyo SDK registra la respuesta denegada, porque desde fuera solo se ve un timeout.",
+      "observed": {"server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Dos instancias de crm-api (Node, la misma identidad) reparten 100 peticiones concurrentes de facturacion-api: 100 respondidas, reparto al azar (52/48, 55/45), exactamente 100 ejecuciones del handler entre las dos, 0 violaciones en el log del servidor; con la instancia 2 sola, todo va a ella; al parar ambas (Responder.stop, ~26 ms: incluye su margen de 25 ms), RPC_UNAVAILABLE en 7 de 7 llamadas, mediana 0,9 ms, máximo 2,2 ms. Sin publicar en la operación: PERMISSION_DENIED con el subject a los 4 ms, un `Publish Violation` y el dueño no recibe nada; sin su inbox privado, `connect()` ya falla con PERMISSION_DENIED (la suscripción `_INBOX.facturacion-api.<nuid>.*` denegada); dueño sin `rpc.clientes.>`: `respond()` lanza PERMISSION_DENIED con el subject; dueño sin `allow_responses`: el handler se ejecuta, quien llama ve RPC_TIMEOUT a los 1502 ms y el SDK registra la respuesta denegada. pedidos-api (solo llama): su ACL es solo `_INBOX.pedidos-api.>`, recibe la respuesta y no puede atender."},
+      "steps": [
+        {
+          "op": "sdk_script",
+          "agents": [
+            {"id": "crm1", "sdk": "node", "as": "crm-api"},
+            {"id": "crm2", "sdk": "node", "as": "crm-api"},
+            {"id": "fact", "sdk": "node", "as": "facturacion-api"},
+            {"id": "crmB", "sdk": "node", "as": "crm-api"},
+            {"id": "crmC", "sdk": "node", "as": "crm-api"},
+            {"id": "factSinLlamada", "sdk": "node", "as": {"service": "facturacion-api", "without": ["rpc.clientes.cliente.v1.obtener"]}},
+            {"id": "factSinInbox", "sdk": "node", "as": {"service": "facturacion-api", "withoutSubscribe": ["_INBOX.facturacion-api.>"]}},
+            {"id": "crmSinSub", "sdk": "node", "as": {"service": "crm-api", "withoutSubscribe": ["rpc.clientes.>"]}},
+            {"id": "crmSinAllow", "sdk": "node", "as": {"service": "crm-api", "allowResponses": null}},
+            {"id": "ped", "sdk": "node", "as": "pedidos-api"}
+          ],
+          "script": [
+            {"agent": "crm1", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "crm-api (instancia 1) atiende `obtener`: la suscripción es al subject exacto", "expect": {"ok": true, "subject": "rpc.clientes.cliente.v1.obtener"}},
+            {"agent": "crm2", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "crm-api (instancia 2) atiende `obtener`: el mismo grupo de cola", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call_many", "operation": "clientes.cliente.v1.obtener", "n": 100, "concurrency": 20, "data": {"clienteId": "cli-1"}, "title": "facturacion-api hace 100 peticiones concurrentes: las 100 se contestan, repartidas entre las dos instancias, y no falta ningún permiso (0 violaciones en el log del servidor)", "expect": {"ok": true, "answered": 100, "failed": 0, "minShare": {"gte": 15}, "serverViolationCount": 0}},
+            {"cmd": "stats", "agents": ["crm1", "crm2"], "title": "cada petición la atendió UNA instancia: entre las dos, exactamente 100 ejecuciones del handler", "expect": {"total": 100, "perAgent.crm1.logCount": 0, "perAgent.crm2.logCount": 0}},
+            {"agent": "crm1", "cmd": "stop", "operation": "clientes.cliente.v1.obtener", "title": "se para la instancia 1 (parada ordenada)", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call", "operation": "clientes.cliente.v1.obtener", "data": {"clienteId": "cli-1"}, "title": "con la instancia 2 sola, todo va a ella", "expect": {"ok": true, "data.instancia": "crm2"}},
+            {"agent": "crm2", "cmd": "stop", "operation": "clientes.cliente.v1.obtener", "title": "se para la instancia 2: ya no escucha nadie", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call_repeat", "operation": "clientes.cliente.v1.obtener", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 5000}, "title": "al parar ambas, quien llama recibe RPC_UNAVAILABLE en < 100 ms (la mediana de 7 llamadas; ninguna agota el timeout)", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable", "serverViolationCount": 0}},
+            {"agent": "crmB", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "un dueño con todos sus permisos atiende `obtener` (control para lo siguiente)", "expect": {"ok": true}},
+            {"agent": "factSinLlamada", "cmd": "call", "operation": "clientes.cliente.v1.obtener", "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 3000}, "title": "SIN el permiso de publicar en la operación: PERMISSION_DENIED, rápido (no un timeout), con el subject; y la petición no llegó al dueño", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.class": "permanent", "error.message": {"includes": "rpc.clientes.cliente.v1.obtener"}, "ms": {"lte": 1500}, "serverViolations": {"anyMatch": "Publish Violation.*rpc\\.clientes\\.cliente\\.v1\\.obtener"}}},
+            {"agent": "crmB", "cmd": "stats", "title": "…y al dueño no le llegó nada", "expect": {"total": 0}},
+            {"agent": "factSinInbox", "cmd": "call", "operation": "clientes.cliente.v1.obtener", "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 3000}, "title": "SIN su inbox privado: la llamada falla al instante y con el motivo (la suscripción denegada), no con un timeout", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.message": {"includes": "_INBOX.facturacion-api."}}},
+            {"agent": "crmSinSub", "cmd": "respond", "operation": "clientes.cliente.v1.calcular-descuento", "title": "SIN su suscripción `rpc.clientes.>`: `respond()` falla AL ARRANCAR con PERMISSION_DENIED y el subject, no arranca mudo", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.message": {"includes": "rpc.clientes.cliente.v1.calcular-descuento"}, "serverViolations": {"anyMatch": "Subscription Violation"}}},
+            {"agent": "crmSinAllow", "cmd": "respond", "operation": "clientes.cliente.v1.calcular-descuento", "title": "SIN `allow_responses`: `respond()` arranca (el servidor no lo avisa hasta que contesta)", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call", "operation": "clientes.cliente.v1.calcular-descuento", "data": {"clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR"}, "options": {"timeoutMs": 1500}, "title": "…y quien llama ve RPC_TIMEOUT: el dueño ejecutó, pero su respuesta se denegó", "expect": {"ok": false, "error.code": "RPC_TIMEOUT", "ms": {"gte": 1400}}},
+            {"agent": "crmSinAllow", "cmd": "stats", "title": "el dueño lo ejecutó y el SDK REGISTRÓ la denegación de su respuesta (el aviso del broker llega a su log)", "until": {"logCount": {"gte": 1}}, "expect": {"total": 1, "logs": {"anyMatch": "denegó .*_INBOX"}}},
+            {"agent": "crmSinAllow", "cmd": "stop", "operation": "clientes.cliente.v1.calcular-descuento", "title": "(se retira)", "expect": {"ok": true}},
+            {"cmd": "acl", "service": "pedidos-api", "title": "pedidos-api solo llama (`calls`): su suscripción es SOLO su inbox privado; ninguna de dominio, ni `allow_responses`", "expect": {"subscribe": ["_INBOX.pedidos-api.>"], "allowResponses": null}},
+            {"agent": "crmC", "cmd": "respond", "operation": "clientes.cliente.v1.calcular-descuento", "title": "crm-api atiende `calcular-descuento`", "expect": {"ok": true}},
+            {"agent": "ped", "cmd": "call", "operation": "clientes.cliente.v1.calcular-descuento", "data": {"clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR"}, "options": {"timeoutMs": 3000}, "title": "pedidos-api, sin ninguna suscripción de dominio, recibe la respuesta por su inbox: la consume sin otro permiso", "expect": {"ok": true, "data.instancia": "crmC", "serverViolationCount": 0}},
+            {"agent": "ped", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "…y no puede atender: no es dueño de `clientes`", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.message": {"includes": "rpc.clientes.cliente.v1.obtener"}}}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S31",
+      "title": "El ciclo de §12.9 con el SDK de Rust REAL bajo los permisos generados: reparte, `RPC_UNAVAILABLE` en <100 ms, y quitar cada permiso se nota",
+      "spec": "11-request-reply.md §12.9 (el criterio de aceptación del SDK `rpc`), §4.3, §7.1, §7.2",
+      "plan": "PLAN Fase 3, aceptación (ola 2: la suite con los SDKs reales)",
+      "covers": ["A-58", "A-59", "A-66", "A-68", "A-73", "A-140", "A-141"],
+      "needs": ["cargo"],
+      "rationale": "S28 ejecuta el ciclo de aceptación con clientes `@nats-io/*` en bruto; esto lo ejecuta el SDK de Rust de verdad, con su librería, su inbox privado, su grupo de cola y su parada ordenada, bajo los permisos que genera `gen-acl.mjs` de un manifiesto con `calls` y `serves` y tras `flux provision`. Cada instancia es un PROCESO (`security/participante-*`): lo que se mide es lo que el SDK hace con su conexión. Si el SDK necesitara un permiso que el generador no concede, o el generador concediera uno que el SDK no usa y quitarlo no se notara, aquí se vería. Cada permiso que se quita lo quita una VARIANTE de las que ya usa S27 y el SDK tiene que dar el código que toca: PERMISSION_DENIED rápido a quien llama (y no un RPC_TIMEOUT reintentable 51 minutos), un dueño sin suscripción que falla al arrancar en vez de parecer un servicio caído (A-73), y un dueño sin `allow_responses` cuyo SDK registra la respuesta denegada, porque desde fuera solo se ve un timeout.",
+      "observed": {"server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Dos instancias de crm-api (Rust, la misma identidad) reparten 100 peticiones concurrentes de facturacion-api: 100 respondidas, reparto al azar (49/51), exactamente 100 ejecuciones del handler, 0 violaciones; al parar ambas (Responder::stop, <1 ms), RPC_UNAVAILABLE en 7 de 7 llamadas, mediana 0,5 ms, máximo 0,8 ms. Sin publicar en la operación: PERMISSION_DENIED con el subject a los 1,2 ms (el SDK escucha el `-ERR` de la conexión: async-nats solo daría un timeout, A-72); sin su inbox privado, `connect()` pasa y falla la primera llamada (PERMISSION_DENIED, 1,1 ms); dueño sin `rpc.clientes.>`: `respond()` lanza PERMISSION_DENIED con el subject; dueño sin `allow_responses`: el handler se ejecuta, RPC_TIMEOUT a los 1503 ms y el SDK registra la respuesta denegada (con otro texto que el de Node). pedidos-api (solo llama): recibe la respuesta por su inbox sin otra suscripción y no puede atender."},
+      "steps": [
+        {
+          "op": "sdk_script",
+          "agents": [
+            {"id": "crm1", "sdk": "rust", "as": "crm-api"},
+            {"id": "crm2", "sdk": "rust", "as": "crm-api"},
+            {"id": "fact", "sdk": "rust", "as": "facturacion-api"},
+            {"id": "crmB", "sdk": "rust", "as": "crm-api"},
+            {"id": "crmC", "sdk": "rust", "as": "crm-api"},
+            {"id": "factSinLlamada", "sdk": "rust", "as": {"service": "facturacion-api", "without": ["rpc.clientes.cliente.v1.obtener"]}},
+            {"id": "factSinInbox", "sdk": "rust", "as": {"service": "facturacion-api", "withoutSubscribe": ["_INBOX.facturacion-api.>"]}},
+            {"id": "crmSinSub", "sdk": "rust", "as": {"service": "crm-api", "withoutSubscribe": ["rpc.clientes.>"]}},
+            {"id": "crmSinAllow", "sdk": "rust", "as": {"service": "crm-api", "allowResponses": null}},
+            {"id": "ped", "sdk": "rust", "as": "pedidos-api"}
+          ],
+          "script": [
+            {"agent": "crm1", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "crm-api (instancia 1) atiende `obtener`: la suscripción es al subject exacto", "expect": {"ok": true, "subject": "rpc.clientes.cliente.v1.obtener"}},
+            {"agent": "crm2", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "crm-api (instancia 2) atiende `obtener`: el mismo grupo de cola", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call_many", "operation": "clientes.cliente.v1.obtener", "n": 100, "concurrency": 20, "data": {"clienteId": "cli-1"}, "title": "facturacion-api hace 100 peticiones concurrentes: las 100 se contestan, repartidas entre las dos instancias, y no falta ningún permiso (0 violaciones en el log del servidor)", "expect": {"ok": true, "answered": 100, "failed": 0, "minShare": {"gte": 15}, "serverViolationCount": 0}},
+            {"cmd": "stats", "agents": ["crm1", "crm2"], "title": "cada petición la atendió UNA instancia: entre las dos, exactamente 100 ejecuciones del handler", "expect": {"total": 100, "perAgent.crm1.logCount": 0, "perAgent.crm2.logCount": 0}},
+            {"agent": "crm1", "cmd": "stop", "operation": "clientes.cliente.v1.obtener", "title": "se para la instancia 1 (parada ordenada)", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call", "operation": "clientes.cliente.v1.obtener", "data": {"clienteId": "cli-1"}, "title": "con la instancia 2 sola, todo va a ella", "expect": {"ok": true, "data.instancia": "crm2"}},
+            {"agent": "crm2", "cmd": "stop", "operation": "clientes.cliente.v1.obtener", "title": "se para la instancia 2: ya no escucha nadie", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call_repeat", "operation": "clientes.cliente.v1.obtener", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 5000}, "title": "al parar ambas, quien llama recibe RPC_UNAVAILABLE en < 100 ms (la mediana de 7 llamadas; ninguna agota el timeout)", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable", "serverViolationCount": 0}},
+            {"agent": "crmB", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "un dueño con todos sus permisos atiende `obtener` (control para lo siguiente)", "expect": {"ok": true}},
+            {"agent": "factSinLlamada", "cmd": "call", "operation": "clientes.cliente.v1.obtener", "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 3000}, "title": "SIN el permiso de publicar en la operación: PERMISSION_DENIED, rápido (no un timeout), con el subject; y la petición no llegó al dueño", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.class": "permanent", "error.message": {"includes": "rpc.clientes.cliente.v1.obtener"}, "ms": {"lte": 1500}, "serverViolations": {"anyMatch": "Publish Violation.*rpc\\.clientes\\.cliente\\.v1\\.obtener"}}},
+            {"agent": "crmB", "cmd": "stats", "title": "…y al dueño no le llegó nada", "expect": {"total": 0}},
+            {"agent": "factSinInbox", "cmd": "call", "operation": "clientes.cliente.v1.obtener", "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 3000}, "title": "SIN su inbox privado: la llamada falla al instante y con el motivo (la suscripción denegada), no con un timeout", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.message": {"includes": "_INBOX.facturacion-api."}}},
+            {"agent": "crmSinSub", "cmd": "respond", "operation": "clientes.cliente.v1.calcular-descuento", "title": "SIN su suscripción `rpc.clientes.>`: `respond()` falla AL ARRANCAR con PERMISSION_DENIED y el subject, no arranca mudo", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.message": {"includes": "rpc.clientes.cliente.v1.calcular-descuento"}, "serverViolations": {"anyMatch": "Subscription Violation"}}},
+            {"agent": "crmSinAllow", "cmd": "respond", "operation": "clientes.cliente.v1.calcular-descuento", "title": "SIN `allow_responses`: `respond()` arranca (el servidor no lo avisa hasta que contesta)", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call", "operation": "clientes.cliente.v1.calcular-descuento", "data": {"clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR"}, "options": {"timeoutMs": 1500}, "title": "…y quien llama ve RPC_TIMEOUT: el dueño ejecutó, pero su respuesta se denegó", "expect": {"ok": false, "error.code": "RPC_TIMEOUT", "ms": {"gte": 1400}}},
+            {"agent": "crmSinAllow", "cmd": "stats", "title": "el dueño lo ejecutó y el SDK REGISTRÓ la denegación de su respuesta (el aviso del broker llega a su log)", "until": {"logCount": {"gte": 1}}, "expect": {"total": 1, "logs": {"anyMatch": "denegó .*_INBOX"}}},
+            {"agent": "crmSinAllow", "cmd": "stop", "operation": "clientes.cliente.v1.calcular-descuento", "title": "(se retira)", "expect": {"ok": true}},
+            {"cmd": "acl", "service": "pedidos-api", "title": "pedidos-api solo llama (`calls`): su suscripción es SOLO su inbox privado; ninguna de dominio, ni `allow_responses`", "expect": {"subscribe": ["_INBOX.pedidos-api.>"], "allowResponses": null}},
+            {"agent": "crmC", "cmd": "respond", "operation": "clientes.cliente.v1.calcular-descuento", "title": "crm-api atiende `calcular-descuento`", "expect": {"ok": true}},
+            {"agent": "ped", "cmd": "call", "operation": "clientes.cliente.v1.calcular-descuento", "data": {"clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR"}, "options": {"timeoutMs": 3000}, "title": "pedidos-api, sin ninguna suscripción de dominio, recibe la respuesta por su inbox: la consume sin otro permiso", "expect": {"ok": true, "data.instancia": "crmC", "serverViolationCount": 0}},
+            {"agent": "ped", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "…y no puede atender: no es dueño de `clientes`", "expect": {"ok": false, "error.code": "PERMISSION_DENIED", "error.message": {"includes": "rpc.clientes.cliente.v1.obtener"}}}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S32",
+      "title": "A-101 con el SDK de Node REAL: un servicio que consume por pull, o que observa estado, y llama por la misma conexión recibe `RPC_UNAVAILABLE` en milisegundos",
+      "spec": "11-request-reply.md §4.3: el SDK NO DEBE suscribirse, por la misma conexión que pide, a un subject que case con el `reply` de sus peticiones",
+      "plan": "PLAN Apéndice A, A-101 (ola 2: con los SDKs reales)",
+      "covers": ["A-56", "A-101", "A-142"],
+      "needs": ["sdk-node/dist"],
+      "rationale": "S29 mide que una segunda suscripción de la MISMA conexión al inbox (`_INBOX.<servicio>.>`) convierte `no responders` en un timeout de 5 s en 6 de 6 peticiones (A-101): RPC_UNAVAILABLE (inmediato, RETRYABLE) pasa a RPC_TIMEOUT (ambiguo), y un servicio que reintenta lo hace esperando. Es un riesgo real y silencioso para un SDK, porque un servicio que consume eventos por pull o observa estado y además llama a una operación hace las dos cosas por UNA conexión: si el pull consumer, el `watch` o cualquier otra parte del SDK abriera una suscripción que case con el `reply`, no daría error: daría timeouts. Aquí se mide con el SDK de Node REAL, no se lee su código: con un pull consumer con tráfico (40 eventos) y con un `state.watch`, una operación sin dueño da RPC_UNAVAILABLE con mediana < 100 ms en 7 de 7 llamadas; y además se mira en el BROKER (`/connz`) cuántas suscripciones de la conexión casan con un `reply` suyo: exactamente la del buzón único de la librería. El caso se rompe con un SDK que se suscriba a su inbox (`security/mutantes-sdk.mjs`).",
+      "observed": {"server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Con el SDK de Node: con un pull consumer activo (y con 40 eventos consumidos mientras tanto) una operación sin dueño da RPC_UNAVAILABLE en 7 de 7 llamadas, mediana 1,0-1,1 ms, máximo 3,7 ms; con `state.watch` activo, 7 de 7, mediana 1,2 ms, máximo 4,7 ms. En el broker (`/connz?subs=detail`) UNA sola suscripción de cada conexión casa con el `reply`: el buzón único `_INBOX.<servicio>.<nuid>.*`. Con un SDK estropeado que abre `_INBOX.<servicio>.>` (en connect, en el pull o en el watch) las 7 llamadas dan RPC_TIMEOUT a los 2 s y casan dos suscripciones: el caso falla justo en los pasos que toca."},
+      "steps": [
+        {"as": "ops", "op": "reset_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "deliver": "new", "expect": {"outcome": "ok"}},
+        {
+          "op": "sdk_script",
+          "agents": [
+            {"id": "fact", "sdk": "node", "as": "facturacion-api", "tenant": "system"},
+            {"id": "ped", "sdk": "node", "as": "pedidos-api"},
+            {"id": "crmS", "sdk": "node", "as": "crm-api"},
+            {"id": "panel", "sdk": "node", "as": "panel-api"}
+          ],
+          "script": [
+            {"agent": "fact", "cmd": "consume", "subject": "pedidos.pedido.v1.creado", "title": "facturacion-api consume `pedidos.pedido.v1.creado` por PULL, en la misma conexión con la que llamará (la suscripción del pull al inbox es de la librería)", "expect": {"ok": true, "durable": "facturacion-api__pedidos_pedido_v1_creado"}},
+            {"agent": "fact", "cmd": "call_repeat", "operation": "clientes.cliente.v1.obtener", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 2000}, "title": "con el pull activo, una operación que NADIE atiende da RPC_UNAVAILABLE en ms: ni el pull ni nada del SDK se suscribió a un subject que case con el `reply`", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable"}},
+            {"agent": "ped", "cmd": "publish", "subject": "pedidos.pedido.v1.creado", "n": 40, "data": {"aggregateVersion": 1}, "title": "pedidos-api publica 40 eventos: el pull tiene tráfico de verdad", "expect": {"ok": true, "published": 40}},
+            {"agent": "fact", "cmd": "call_repeat", "operation": "clientes.cliente.v1.obtener", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 2000}, "title": "…con el tráfico del pull en curso, lo mismo: RPC_UNAVAILABLE en ms", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable"}},
+            {"agent": "fact", "cmd": "stats", "title": "el pull consumió los 40 eventos por la misma conexión (el escenario no es hueco)", "until": {"consumed": {"gte": 40}}, "waitMs": 30000, "expect": {"consumed": {"gte": 40}}},
+            {"agent": "fact", "cmd": "broker_subs", "title": "lo que el BROKER ve de la conexión: UNA sola suscripción casa con el `reply` de sus peticiones, la del buzón único de la librería (`_INBOX.facturacion-api.<nuid>.*`)", "expect": {"ok": true, "connections": 1, "replyMatches": 1, "otherReplyMatches": []}},
+            {"agent": "crmS", "cmd": "state_put", "contract": "clientes.cliente.v1", "key": "cli-{marker}", "data": {"clienteId": "cli-{marker}", "nombre": "Ana", "aggregateVersion": 1}, "title": "crm-api escribe un estado: el `watch` tiene algo que observar", "expect": {"ok": true, "outcome": "ok"}},
+            {"agent": "panel", "cmd": "watch", "contract": "clientes.cliente.v1", "title": "panel-api observa el estado `clientes.cliente.v1` con `state.watch`, en la misma conexión con la que llamará", "expect": {"ok": true}},
+            {"agent": "panel", "cmd": "stats", "title": "el `watch` recibió la entrada", "until": {"watched": {"gte": 1}}, "expect": {"watched": {"gte": 1}}},
+            {"agent": "panel", "cmd": "call_repeat", "operation": "clientes.cliente.v1.calcular-descuento", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 2000}, "title": "con el `watch` activo, una operación que nadie atiende da RPC_UNAVAILABLE en ms", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable"}},
+            {"agent": "panel", "cmd": "broker_subs", "title": "lo que el broker ve de la conexión del `watch`: solo la del buzón único casa con el `reply`", "expect": {"ok": true, "connections": 1, "replyMatches": 1, "otherReplyMatches": []}}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S33",
+      "title": "A-101 con el SDK de Rust REAL: un servicio que consume por pull, o que observa estado, y llama por la misma conexión recibe `RPC_UNAVAILABLE` en milisegundos",
+      "spec": "11-request-reply.md §4.3: el SDK NO DEBE suscribirse, por la misma conexión que pide, a un subject que case con el `reply` de sus peticiones",
+      "plan": "PLAN Apéndice A, A-101 (ola 2: con los SDKs reales)",
+      "covers": ["A-56", "A-101", "A-142"],
+      "needs": ["cargo"],
+      "rationale": "S29 mide que una segunda suscripción de la MISMA conexión al inbox (`_INBOX.<servicio>.>`) convierte `no responders` en un timeout de 5 s en 6 de 6 peticiones (A-101): RPC_UNAVAILABLE (inmediato, RETRYABLE) pasa a RPC_TIMEOUT (ambiguo), y un servicio que reintenta lo hace esperando. Es un riesgo real y silencioso para un SDK, porque un servicio que consume eventos por pull o observa estado y además llama a una operación hace las dos cosas por UNA conexión: si el pull consumer, el `watch` o cualquier otra parte del SDK abriera una suscripción que case con el `reply`, no daría error: daría timeouts. Aquí se mide con el SDK de Rust REAL, no se lee su código: con un pull consumer con tráfico (40 eventos) y con un `state.watch`, una operación sin dueño da RPC_UNAVAILABLE con mediana < 100 ms en 7 de 7 llamadas; y además se mira en el BROKER (`/connz`) cuántas suscripciones de la conexión casan con un `reply` suyo: exactamente la del buzón único de la librería. El caso se rompe con un SDK que se suscriba a su inbox (`security/mutantes-sdk.mjs`).",
+      "observed": {"server": "nats-server 2.14.5", "date": "2026-11-26", "result": "Con el SDK de Rust: con un pull consumer activo (y 40 eventos consumidos) una operación sin dueño da RPC_UNAVAILABLE en 7 de 7 llamadas, mediana 0,5-0,7 ms, máximo 0,8 ms; con `State::watch` activo, 7 de 7, mediana 0,6 ms, máximo 1,7 ms. En el broker UNA sola suscripción de cada conexión casa con el `reply`: el buzón único `_INBOX.<servicio>.<nuid>.*` de async-nats. Con un SDK estropeado que abre `_INBOX.<servicio>.>` el caso falla (mutantes rust-inbox-en-connect y rust-inbox-en-subscribe)."},
+      "steps": [
+        {"as": "ops", "op": "reset_consumer", "stream": "EVT_PEDIDOS", "durable": "facturacion-api__pedidos_pedido_v1_creado", "filter": "pedidos.pedido.v1.creado", "deliver": "new", "expect": {"outcome": "ok"}},
+        {
+          "op": "sdk_script",
+          "agents": [
+            {"id": "fact", "sdk": "rust", "as": "facturacion-api", "tenant": "system"},
+            {"id": "ped", "sdk": "rust", "as": "pedidos-api"},
+            {"id": "crmS", "sdk": "rust", "as": "crm-api"},
+            {"id": "panel", "sdk": "rust", "as": "panel-api"}
+          ],
+          "script": [
+            {"agent": "fact", "cmd": "consume", "subject": "pedidos.pedido.v1.creado", "title": "facturacion-api consume `pedidos.pedido.v1.creado` por PULL, en la misma conexión con la que llamará (la suscripción del pull al inbox es de la librería)", "expect": {"ok": true, "durable": "facturacion-api__pedidos_pedido_v1_creado"}},
+            {"agent": "fact", "cmd": "call_repeat", "operation": "clientes.cliente.v1.obtener", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 2000}, "title": "con el pull activo, una operación que NADIE atiende da RPC_UNAVAILABLE en ms: ni el pull ni nada del SDK se suscribió a un subject que case con el `reply`", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable"}},
+            {"agent": "ped", "cmd": "publish", "subject": "pedidos.pedido.v1.creado", "n": 40, "data": {"aggregateVersion": 1}, "title": "pedidos-api publica 40 eventos: el pull tiene tráfico de verdad", "expect": {"ok": true, "published": 40}},
+            {"agent": "fact", "cmd": "call_repeat", "operation": "clientes.cliente.v1.obtener", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 2000}, "title": "…con el tráfico del pull en curso, lo mismo: RPC_UNAVAILABLE en ms", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable"}},
+            {"agent": "fact", "cmd": "stats", "title": "el pull consumió los 40 eventos por la misma conexión (el escenario no es hueco)", "until": {"consumed": {"gte": 40}}, "waitMs": 30000, "expect": {"consumed": {"gte": 40}}},
+            {"agent": "fact", "cmd": "broker_subs", "title": "lo que el BROKER ve de la conexión: UNA sola suscripción casa con el `reply` de sus peticiones, la del buzón único de la librería (`_INBOX.facturacion-api.<nuid>.*`)", "expect": {"ok": true, "connections": 1, "replyMatches": 1, "otherReplyMatches": []}},
+            {"agent": "crmS", "cmd": "state_put", "contract": "clientes.cliente.v1", "key": "cli-{marker}", "data": {"clienteId": "cli-{marker}", "nombre": "Ana", "aggregateVersion": 1}, "title": "crm-api escribe un estado: el `watch` tiene algo que observar", "expect": {"ok": true, "outcome": "ok"}},
+            {"agent": "panel", "cmd": "watch", "contract": "clientes.cliente.v1", "title": "panel-api observa el estado `clientes.cliente.v1` con `state.watch`, en la misma conexión con la que llamará", "expect": {"ok": true}},
+            {"agent": "panel", "cmd": "stats", "title": "el `watch` recibió la entrada", "until": {"watched": {"gte": 1}}, "expect": {"watched": {"gte": 1}}},
+            {"agent": "panel", "cmd": "call_repeat", "operation": "clientes.cliente.v1.calcular-descuento", "repeat": 7, "data": {"clienteId": "cli-1"}, "options": {"timeoutMs": 2000}, "title": "con el `watch` activo, una operación que nadie atiende da RPC_UNAVAILABLE en ms", "expect": {"codes": {"RPC_UNAVAILABLE": 7}, "p50Ms": {"lte": 100}, "maxMs": {"lte": 1500}, "last.error.class": "retryable"}},
+            {"agent": "panel", "cmd": "broker_subs", "title": "lo que el broker ve de la conexión del `watch`: solo la del buzón único casa con el `reply`", "expect": {"ok": true, "connections": 1, "replyMatches": 1, "otherReplyMatches": []}}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S34",
+      "title": "`allow_responses { max: 1, expires: 30s }` con el SDK de Node REAL: un responder cuya conexión publica una SEGUNDA respuesta la ve denegada, y el SDK lo registra",
+      "spec": "11-request-reply.md §7.2: `max: 1` cierra «una petición, una respuesta»; §7.2 y 06-security.md §3.7: el SDK DEBE registrar cada respuesta denegada",
+      "plan": "PLAN Fase 3, A-68 (ola 2: con el SDK real)",
+      "covers": ["A-68", "A-104", "A-143"],
+      "needs": ["sdk-node/dist"],
+      "rationale": "S24 mide `allow_responses` con clientes en bruto. Con la API pública de un SDK no hay forma de contestar dos veces —y esa es justo la garantía—, así que el «handler tramposo» se coloca DEBAJO: el participante de Node repite cada publicación a un inbox sobre la librería de NATS que el SDK usa (`FLUX_P_TRAMPOSO`), que es lo que haría un handler comprometido con acceso a la conexión. Lo que se comprueba es lo que importa de cada lado: el broker (con los permisos generados) deniega la segunda —un `Publish Violation` por petición en su log—, quien llama no nota nada, y el SDK del dueño lo REGISTRA y sigue sirviendo. Con `max: 3` (mutante `allow-responses-max-3`) o con un permiso de publicación sobre inboxes (`owner-publishes-on-inboxes`) la segunda entra y el caso falla. Solo en Node: el SDK de Rust no expone la conexión y `async-nats` no admite este parche; el registro de una respuesta denegada del SDK de Rust lo cubre S31 (dueño sin `allow_responses`).",
+      "observed": {"server": "nats-server 2.14.5", "date": "2026-11-26", "result": "5 peticiones a un dueño cuya conexión publica DOS veces cada respuesta, con los permisos generados: quien llama recibe 5 respuestas (una por petición); el broker deniega la segunda de cada una (5 `Publish Violation` sobre `_INBOX.facturacion-api.<nuid>.<token>` en el log del servidor, ni una más); el SDK del dueño registra una vez «el broker denegó publicar en `_INBOX.facturacion-api.>`» con la pista de `allow_responses`; el servicio sigue sirviendo. Control con un dueño normal: 5 de 5 y 0 violaciones."},
+      "steps": [
+        {
+          "op": "sdk_script",
+          "agents": [
+            {"id": "crmN", "sdk": "node", "as": "crm-api"},
+            {"id": "crmT", "sdk": "node", "as": "crm-api", "tramposo": true},
+            {"id": "fact", "sdk": "node", "as": "facturacion-api"}
+          ],
+          "script": [
+            {"agent": "crmN", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "control: un dueño normal atiende `obtener`", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call_many", "operation": "clientes.cliente.v1.obtener", "n": 5, "concurrency": 5, "data": {"clienteId": "cli-1"}, "title": "control: 5 peticiones, 5 respuestas, ni una denegación en el broker (el `max: 1` alcanza para UNA respuesta por petición)", "expect": {"answered": 5, "failed": 0, "serverViolationCount": 0}},
+            {"agent": "crmN", "cmd": "stop", "operation": "clientes.cliente.v1.obtener", "title": "(se retira el dueño normal)", "expect": {"ok": true}},
+            {"agent": "crmT", "cmd": "respond", "operation": "clientes.cliente.v1.obtener", "title": "un dueño «tramposo» —su conexión publica DOS veces cada respuesta— atiende `obtener`", "expect": {"ok": true}},
+            {"agent": "fact", "cmd": "call_many", "operation": "clientes.cliente.v1.obtener", "n": 5, "concurrency": 5, "data": {"clienteId": "cli-1"}, "title": "5 peticiones: quien llama recibe UNA respuesta de cada una (la segunda no existe para él) y el broker deniega la segunda de cada una: 5 `Publish Violation` sobre el inbox de quien llama", "expect": {"answered": 5, "failed": 0, "minShare": 5, "serverViolationCount": 5, "serverViolations": {"anyMatch": "Publish Violation.*Subject \"_INBOX\\.facturacion-api\\."}}},
+            {"cmd": "sleep", "ms": 300, "title": "(ni una más de las cinco: nada se entregó tarde ni se denegó otra cosa)", "expect": {"scenarioViolationCount": 5}},
+            {"agent": "crmT", "cmd": "stats", "title": "el dueño ejecutó las 5 y la segunda respuesta de cada una se DENEGÓ: el SDK lo REGISTRÓ en su log (una vez por subject), con la pista de `allow_responses`", "until": {"logs": {"anyMatch": "denegó publicar en .*_INBOX"}}, "expect": {"total": 5, "logs": {"anyMatch": "denegó publicar en .*_INBOX"}}},
+            {"agent": "fact", "cmd": "call", "operation": "clientes.cliente.v1.obtener", "data": {"clienteId": "cli-1"}, "title": "y el servicio sigue sirviendo: la denegación no tumbó nada", "expect": {"ok": true, "data.instancia": "crmT"}}
+          ]
+        }
+      ]
+    }
+  ]
+}

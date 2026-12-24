@@ -26,16 +26,33 @@ fn nats_url() -> Option<String> {
         .map(|_| url)
 }
 
+/// Sin broker: salta con aviso, o FALLA si `FLUX_REQUIRE_BROKER=1`. En CI eso evita que un
+/// NATS que no arrancó deje todos estos tests «en verde» sin haberse ejecutado: un fixture
+/// que nadie ejecuta aparenta cobertura.
+fn sin_broker() {
+    let exigido = std::env::var("FLUX_REQUIRE_BROKER").is_ok_and(|v| !v.is_empty() && v != "0");
+    assert!(
+        !exigido,
+        "FLUX_REQUIRE_BROKER=1 y no hay NATS en FLUX_NATS_URL (default nats://127.0.0.1:4222)"
+    );
+    eprintln!("saltado: no hay NATS en FLUX_NATS_URL");
+}
+
 macro_rules! broker {
     () => {
         match nats_url() {
             Some(u) => u,
             None => {
-                eprintln!("saltado: no hay NATS en FLUX_NATS_URL");
+                sin_broker();
                 return;
             }
         }
     };
+}
+
+/// La etiqueta `consumer` de las métricas: el durable sin el sufijo de tenant.
+fn etiqueta(durable: &str) -> &str {
+    durable.trim_end_matches("__acme")
 }
 
 /// Un dominio distinto por test, para que no se pisen los streams entre ejecuciones.
@@ -78,7 +95,8 @@ async fn publicar_y_consumir_con_ack_explicito() {
     // El durable se deriva solo del servicio y el subject — 02-naming.md §4.
     assert_eq!(
         sub.durable,
-        format!("pedidos-api__{}", subject.replace('.', "_"))
+        // La conexión filtra por el tenant `acme`: el durable lo lleva (02-naming.md §4).
+        format!("pedidos-api__{}__acme", subject.replace('.', "_"))
     );
 
     let publicado = bus
@@ -677,7 +695,7 @@ async fn las_metricas_del_protocolo_se_emiten_al_publicar_y_consumir() {
     assert!(
         salida.contains(&format!(
             "flux_events_consumed_total{{subject=\"{subject}\",consumer=\"{}\",outcome=\"ok\"}} 1",
-            sub.durable
+            etiqueta(&sub.durable)
         )),
         "{salida}"
     );
@@ -873,7 +891,7 @@ async fn warn_acepta_el_evento_pero_lo_cuenta_como_invalid_signature() {
     assert!(
         salida.contains(&format!(
             "flux_events_consumed_total{{subject=\"{subject}\",consumer=\"{}\",outcome=\"invalid_signature\"}} 1",
-            sub.durable
+            etiqueta(&sub.durable)
         )),
         "§7.1 exige la métrica, no solo el log:\n{salida}"
     );
@@ -882,7 +900,7 @@ async fn warn_acepta_el_evento_pero_lo_cuenta_como_invalid_signature() {
     assert!(
         !salida.contains(&format!(
             "flux_events_consumed_total{{subject=\"{subject}\",consumer=\"{}\",outcome=\"ok\"}}",
-            sub.durable
+            etiqueta(&sub.durable)
         )),
         "{salida}"
     );
@@ -1026,7 +1044,7 @@ async fn el_sondeo_emite_pending_aunque_no_llegue_ningun_mensaje() {
 
     let clave = format!(
         "flux_consumer_pending{{subject=\"{subject}\",consumer=\"{}\"}}",
-        sub.durable
+        etiqueta(&sub.durable)
     );
     assert_eq!(
         metrics.gauge(&clave),
@@ -1039,10 +1057,10 @@ async fn el_sondeo_emite_pending_aunque_no_llegue_ningun_mensaje() {
     bus.close().await.expect("close");
 }
 
-/// `0` desactiva el sondeo. Sin entregas y sin sondeo, la serie no existe — que es
-/// justamente el agujero que §2.3 obliga a tapar por defecto.
+/// `0` es «el de siempre» (15 s), no «nunca» — 08-observability.md §2.3: sin sondeo, un consumidor
+/// que no recibe nada no emite la serie.
 #[tokio::test]
-async fn un_sondeo_a_cero_no_pregunta_nada() {
+async fn un_sondeo_a_cero_es_el_de_quince_segundos() {
     let url = broker!();
     let subject = subject("itrust15");
     let metrics = Arc::new(flux::InMemoryMetrics::new());
@@ -1062,17 +1080,15 @@ async fn un_sondeo_a_cero_no_pregunta_nada() {
         .await
         .expect("suscripción");
 
-    tokio::time::sleep(Duration::from_millis(600)).await;
-
-    assert_eq!(
-        metrics.gauge(&format!(
-            "flux_consumer_pending{{subject=\"{subject}\",consumer=\"{}\"}}",
-            sub.durable
-        )),
-        None,
-        "{}",
-        metrics.render()
+    let clave = format!(
+        "flux_consumer_pending{{subject=\"{subject}\",consumer=\"{}\"}}",
+        etiqueta(&sub.durable)
     );
+    let limite = tokio::time::Instant::now() + Duration::from_secs(25);
+    while metrics.gauge(&clave).is_none() {
+        assert!(tokio::time::Instant::now() < limite, "{}", metrics.render());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     sub.unsubscribe();
     bus.close().await.expect("close");

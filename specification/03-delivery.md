@@ -122,6 +122,48 @@ de la primera vez.
 > `num_ack_pending`; si se acerca al límite de forma sostenida, el problema no es la
 > ventana sino la tasa de fallo.
 
+### 2.3 Pedir solo lo que se va a procesar ya
+
+`ack_wait` empieza a contar **cuando el mensaje sale del broker**, no cuando el handler lo empieza. Un SDK que pide cien mensajes y los
+procesa de uno en uno tiene noventa y nueve esperando con el reloj en marcha: a los 30 s el broker los reentrega, aunque nada haya
+fallado. Medido (A-264): 60 eventos con un handler de 0,8 s produjeron **83** ejecuciones en Node, y 200 con uno de 0,4 s, **314** en Rust.
+Y la copia llega con `attempt = 2`, así que un error desconocido ocurrido **una** vez agota su presupuesto de 2 y va a la DLQ.
+
+Un SDK **DEBE**:
+
+- **Pedir por lotes que quepan en ~1 s de trabajo**, con la duración que viene midiendo del handler: `1` mientras no la conozca,
+  `100` como máximo. Pedir de uno en uno cuesta poco (~6 000 mensajes/s) y pedir de cien en cien, nada (A-265).
+- **Enviar `WIP` cada `ack_wait / 2` por TODO mensaje que tenga en la mano**, no solo por el que ejecuta el handler. Cubre al handler
+  que de repente se vuelve lento con un lote ya pedido.
+- **Reabrir el consumo si el durable desaparece** (`409 Consumer Deleted`, `404`, `503`), con espera creciente y **avisando en el log**. Un
+  consumidor que deja de recibir sin decirlo es indistinguible de uno sano.
+- **Notar en 15 s o menos que una petición se ha perdido** y volver a pedir, con `idle_heartbeat` o con un `expires` corto. Una que llega
+  mientras se borra el durable no recibe **ninguna** respuesta: con `expires` de 30 s, son 30 s sin consumir y sin saberlo (A-285).
+
+### 2.4 Desde dónde empieza un consumidor nuevo
+
+`deliver_policy: all` entrega a un durable **nuevo** todo lo que guarda el stream: hasta 30 días. Es lo que quiere quien construye una
+proyección, y un desastre para quien **actúa**: un `avisos-api` recién desplegado enviaría un correo por cada pedido del último mes.
+El SDK no puede saber cuál de los dos es, así que lo dice el manifiesto:
+
+```json
+{ "subject": "pedidos.pedido.v1.creado", "from": "new" }
+```
+
+- `"all"` (el default) o `"new"`: solo lo que se publique a partir de crearlo.
+- `flux provision` **DEBE** decir, al crear un durable con `all` sobre un stream con mensajes, cuántos recibirá.
+- **Al pasar de `v1` a `v2`** ([05-compatibility.md §3.1](05-compatibility.md)), los dos eventos de la doble publicación llevan **`id` distintos** y
+  la deduplicación por `id` no los une: el durable de `v2` se crea con `"new"` y el de `v1` se retira después.
+
+### 2.5 Parar
+
+Al cerrar, el SDK **DEBE**, en este orden: dejar de pedir; **esperar al handler en curso** y a su `ack`, con un tope de 25 s; devolver con `nak`
+lo que tenía pedido y sin empezar, para que otra copia lo tome ya y no dentro de 30 s; y solo entonces cerrar la conexión.
+
+«Lo que tenía pedido» incluye **lo que aún viaja**: el broker lo da por entregado al enviarlo, y si el SDK deja de escuchar en el acto nadie lo
+devuelve. **DEBE** darse de baja, seguir escuchando un viaje de ida y vuelta, y mandar los `nak` después de la baja: antes, el broker se los
+devuelve a quien los suelta (A-274). `close()` **DEBE** terminar también con el broker caído, y dejar de reconectar (A-275).
+
 ## 3. Deduplicación de productor
 
 Un SDK L1 **DEBE** establecer la cabecera NATS:
@@ -245,10 +287,77 @@ Un SDK L2 **DEBE**:
 - Reconectar indefinidamente con backoff exponencial **con jitter** — sin jitter,
   mil servicios reconectan en el mismo milisegundo y tiran el cluster que acaba de
   levantarse.
-- Encolar los `publish()` en memoria durante la desconexión, con un límite explícito,
-  y **fallar en alto** al alcanzarlo. Encolar sin límite convierte un corte de red en
-  un OOM.
+- Hacer que un `publish()` durante la desconexión **espere** a que vuelva la conexión con un
+  límite explícito —`publish.connectWaitMs`, 5 s— y **falle en alto** al alcanzarlo. Una cola
+  sin límite convierte un corte de red en un OOM, y una que se vacía al volver publica lo que
+  ya se dio por fallido.
 - **NO DEBE** perder acks pendientes en silencio: un mensaje sin ack antes de la caída
   se reentregará, y eso es correcto — es exactamente el caso que la idempotencia
   cubre.
 - Exponer el estado de conexión como un healthcheck consultable.
+
+**«Conectado» significa conectado ahora.** Mientras la librería reintenta, el SDK **DEBE** decir que **no** lo está —en su propiedad de
+estado y en `flux_connection_state` ([08-observability.md §2.1](08-observability.md))— y registrar en el log la caída y la vuelta. Preguntar a la librería
+si la conexión «está cerrada» no sirve: con reconexión indefinida no se cierra nunca, y con el broker muerto el SDK de Node y el
+`/healthz` del gateway seguían en verde (A-266).
+
+**Un `publish()` que falla no ha publicado.** Es lo que la aplicación entiende, y lo que hace después es publicar otra vez: con otro
+`id`, que es un segundo hecho que nadie puede deduplicar. Un SDK **DEBE** cumplirlo así (`protocol.json` → `publish`):
+
+| Situación | Qué hace el SDK |
+|---|---|
+| Sin conexión | Espera hasta 5 s y falla con `NOT_CONNECTED`. **NO DEBE** entregar el mensaje a una librería que lo guarde para después: el error sería falso (A-267, medido en Rust) |
+| El broker contesta que no (permiso, límites del stream, ningún stream captura el subject) | Falla: no está guardado. ⚠️ Un stream lleno (`discard: new`) contesta con **503** y `err_code` 10077: es un «no», y no el 503 de «ahora no puedo», que se repite (A-295) |
+| Se envió y el acuse no llega | **DEBE** repetirlo él mismo, con los **mismos bytes** y el **mismo `Nats-Msg-Id`**, hasta que el broker conteste. Un «duplicado» en el reintento es que el primero llegó |
+| Sigue sin contestar a los 60 s, o el servicio se cierra | Falla con `PUBLISH_UNKNOWN`, que dice que **puede** haberse publicado |
+
+El tope es la mitad de `duplicate_window` (2 min): más allá, repetir puede guardar dos copias. Son copias con el mismo `id` y el
+consumidor las descarta, pero no hay motivo para crearlas. Quien necesite repetir después de un `PUBLISH_UNKNOWN` publica con
+`externalKey` y `time` ([01-envelope.md §2.6.1](01-envelope.md)): el `id` será el mismo.
+
+### 6.1 La primera conexión: esperar al broker, no a lo que no cambia
+
+Reconectar «indefinidamente» es lo correcto **una vez conectado**. La primera conexión es otro
+caso, porque ahí hay dos clases de fallo que el cliente NATS no distingue y que piden
+respuestas opuestas:
+
+| El `connect()` inicial falla porque… | ¿Lo arregla reintentar? | El SDK | Código ([04-errors.md §5.3](04-errors.md)) |
+|---|---|---|---|
+| El broker aún no ha arrancado (conexión rechazada o sin respuesta) | **Sí** | **DEBE** esperar, con la misma espera con jitter que la reconexión | ninguno: no es un error |
+| El broker rechaza las credenciales | No | **DEBE** fallar de inmediato | `CONNECTION_REJECTED`, motivo `auth` |
+| El certificado del servidor no verifica: CA ausente o equivocada, host fuera de los SAN, caducado | No | **DEBE** fallar de inmediato | `CONNECTION_REJECTED`, motivo `tls` |
+| Se exige TLS y el servidor no lo ofrece | No | **DEBE** fallar de inmediato, y **NO DEBE** bajar a texto plano | `CONNECTION_REJECTED`, motivo `tls` |
+| Una opción local está mal formada: un `.creds` ilegible, una semilla que no es de usuario, una CA que no es PEM | No | **DEBE** fallar **antes** de abrir ningún socket | `INVALID_CREDENTIALS` o `INVALID_TLS_OPTIONS`, según la opción |
+| Se exige mTLS y el cliente no presenta certificado | No | **DEBERÍA** fallar de inmediato: no todos los clientes NATS lo distinguen de un timeout | `CONNECTION_REJECTED`, motivo `tls` |
+
+Un servicio que arranca antes que NATS es lo normal en un compose, y por eso la primera fila
+existe: morir en el primer intento convertiría cada despliegue en una carrera. Pero esperar es
+la respuesta equivocada a todas las demás.
+
+**El motivo está medido, no es teórico** (evidencias A-24 y A-30 del
+[Apéndice A del plan v1.1](../docs/plan-v1.1/PLAN.md#apéndice-a--evidencia), contra
+nats-server 2.14.5). `waitOnFirstConnect` (Node, A-24) y `retry_on_initial_connect`
+(`async-nats`, Rust, A-30) reintentan **cualquier** error y sin límite. Con un certificado de
+servidor que no verifica, el primero no falla: **`connect()` se cuelga**; el segundo devuelve
+el control al instante y el servicio queda arrancado, con el healthcheck de proceso en verde,
+y **mudo**: la primera publicación espera su *timeout* y nada dice que el problema es el
+certificado. Es lo peor que le puede pasar a quien acaba de
+configurar TLS: no ve un error, ve un servicio que no hace nada. Con `waitOnFirstConnect:
+false` el mismo fallo es un error en ~5 ms (A-24).
+
+Por eso el bucle de espera lo escribe el SDK, no la librería: la librería reintenta todo y
+solo el SDK sabe qué errores son de «aún no está» y cuáles de «esto no cambia por esperar».
+
+- Cómo reconocerlos depende de la librería, y no siempre es por el tipo: en `async-nats` los
+  tres fallos de TLS llegan como `ConnectErrorKind::Io` con un `io::Error` `InvalidData`
+  dentro, no como `Tls` (A-30); en `@nats-io/*`, un servidor sin TLS ante un `tls` pedido llega
+  como un `ConnectionError` más (A-24). Cada SDK **DEBERÍA** tener, contra un broker real, un
+  caso por cada fila de la tabla: es la única forma de saber que sigue reconociéndose cuando
+  la librería cambia.
+- El error **DEBE** llevar el código de la tabla, decir la causa y qué revisar
+  ([04-errors.md §5.3](04-errors.md)). El código importa tanto como el comportamiento: una
+  fila que fallara «rápido» pero con el código de otra mandaría a quien opera a buscar donde
+  no es. Por eso el caso de cada fila comprueba **qué** código sale, no solo que sale.
+- Esta regla es de la **primera** conexión. Qué debe hacer un SDK si el broker rechaza las
+  credenciales durante una *re*conexión (una credencial que caduca o se rota) **no está
+  medido**, y este documento no lo fija.

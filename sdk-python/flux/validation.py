@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
@@ -26,6 +27,8 @@ from .errors import PermanentError
 
 __all__ = [
     "ValidationMode",
+    "ValidationUse",
+    "reader_schema",
     "SchemaBundle",
     "ValidationOptions",
     "SchemaValidationError",
@@ -39,8 +42,12 @@ ValidationMode = Literal["off", "warn", "strict"]
 
 _LOGGER = logging.getLogger("flux")
 
-#: Validador de eventos: `(evento, subject) -> None`. Lanza en modo `strict`.
-Validator = Callable[[FluxEvent[Any], str], None]
+#: `write`: el esquema exacto. `read`: si el bundle no tiene ese `dataschema` pero sí otro del mismo
+#: contrato y mayor, el MINOR más alto en **modo lector** — 05-compatibility.md §2.
+ValidationUse = Literal["write", "read"]
+
+#: Validador de eventos: `(evento, subject, uso="write") -> None`. Lanza en modo `strict`.
+Validator = Callable[..., None]
 
 
 @dataclass(frozen=True)
@@ -115,7 +122,7 @@ class SchemaValidationError(PermanentError):
         detalle = "\n".join(f"  · {e}" for e in errors)
         super().__init__(
             f'el payload de "{subject}" no cumple su esquema ({dataschema}):\n{detalle}',
-            code="SCHEMA_INVALID",
+            code="INVALID_SCHEMA",
         )
         self.subject = subject
         self.dataschema = dataschema
@@ -213,6 +220,54 @@ def _compilar(bundle: SchemaBundle) -> tuple[dict[str, Any], type[Exception]]:
     return compilados, Unresolvable
 
 
+#: `…/pedidos/pedido/creado/1.2.0.json` → contrato con su mayor, MINOR y PATCH.
+_FAMILIA = re.compile(r"^(.+/[0-9]+)\.([0-9]+)\.([0-9]+)\.json$")
+
+_MAPAS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_LISTAS = ("allOf", "anyOf", "oneOf", "prefixItems")
+_VALORES = (
+    "items", "contains", "not", "if", "then", "else", "propertyNames",
+    "additionalProperties", "unevaluatedProperties", "unevaluatedItems",
+)
+
+
+def reader_schema(schema: Any) -> Any:
+    """
+    El mismo esquema, como lo lee quien puede recibir un MINOR posterior al suyo: acepta las
+    propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo. Todo
+    lo demás se exige igual. Recorre por palabras clave: un campo de `data` puede llamarse `enum`.
+    """
+    if not isinstance(schema, Mapping):
+        return schema
+    s = dict(schema)
+    for cerrado in ("additionalProperties", "unevaluatedProperties"):
+        if s.get(cerrado) is False:
+            del s[cerrado]
+    if s.get("x-extensible-enum") is True:
+        s.pop("enum", None)
+    for k in _MAPAS:
+        if isinstance(s.get(k), Mapping):
+            s[k] = {nombre: reader_schema(sub) for nombre, sub in s[k].items()}
+    for k in _LISTAS:
+        if isinstance(s.get(k), list):
+            s[k] = [reader_schema(sub) for sub in s[k]]
+    for k in _VALORES:
+        if k in s:
+            s[k] = reader_schema(s[k])
+    return s
+
+
+def _familias(uris: Any) -> dict[str, str]:
+    """Contrato y mayor → su versión más alta del bundle."""
+    altas: dict[str, tuple[int, int, str]] = {}
+    for uri in uris:
+        m = _FAMILIA.match(uri)
+        if m:
+            version = (int(m[2]), int(m[3]), uri)
+            altas[m[1]] = max(version, altas.get(m[1], version))
+    return {familia: version[2] for familia, version in altas.items()}
+
+
 def _errores(validador: Any, data: Any) -> list[str]:
     """
     TODOS los errores del payload, ordenados y estables.
@@ -262,9 +317,23 @@ def create_validator(
 
     compilados, no_resoluble = _compilar(options.bundle)
     log = logger or _LOGGER
+    familias = _familias(options.bundle.schemas)
+    lectores: dict[str, Any] = {}
 
-    def validar(event: FluxEvent[Any], subject: str) -> None:
+    def lector(dataschema: str) -> Any:
+        m = _FAMILIA.match(dataschema)
+        alta = familias.get(m[1]) if m else None
+        if alta is None:
+            return None
+        if alta not in lectores:
+            estricto = compilados[alta]
+            lectores[alta] = estricto.evolve(schema=reader_schema(options.bundle.schemas[alta]))
+        return lectores[alta]
+
+    def validar(event: FluxEvent[Any], subject: str, use: ValidationUse = "write") -> None:
         validador = compilados.get(event.dataschema)
+        if validador is None and use == "read":
+            validador = lector(event.dataschema)
         if validador is None:
             if mode == "strict":
                 raise SchemaNotFoundError(subject, event.dataschema)

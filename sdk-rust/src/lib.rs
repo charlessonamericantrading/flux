@@ -69,6 +69,18 @@
 //! # Ok(()) }
 //! ```
 //!
+//! # Estado replicado
+//!
+//! El **valor actual** de un agregado, que su dueño publica y los demás observan —sustituye a
+//! `GET /clientes/123` y a la carga inicial—: [`Bus::state`], `put`, `delete`, `get` y `watch`.
+//! Extensión opcional de v1.1; ver [`state`] y `specification/10-state.md`.
+//!
+//! # Petición/respuesta
+//!
+//! Una **orden** o un **cálculo** con respuesta inmediata entre dos servicios, por core NATS y sin
+//! HTTP: [`Bus::request`] y [`Bus::respond`]. Un dato que guarda otro sistema **no** es esto: es
+//! estado. Extensión opcional de v1.1; ver [`rpc`] y `specification/11-request-reply.md`.
+//!
 //! # Las cuatro reglas que no se negocian
 //!
 //! 1. **Nunca inventes un subject.** `<dominio>.<agregado>.v<major>.<evento>`, 4 tokens,
@@ -92,6 +104,7 @@
 // donde corresponde —en CI, con `cargo clippy -- -D warnings`—, que es el único sitio
 // donde el toolchain está fijado.
 
+mod canonical;
 pub mod classify;
 pub mod client;
 pub mod context;
@@ -99,6 +112,23 @@ pub mod envelope;
 pub mod errors;
 pub mod metrics;
 pub mod protocol;
+mod pull;
+pub mod security;
+mod user_code;
+
+/// Estado replicado — **extensión OPCIONAL** de v1.1 (capacidad `state`): `put`, `delete`,
+/// `get` y `watch` sobre el valor **actual** de un agregado — `specification/10-state.md`.
+///
+/// No va detrás de una feature: no arrastra ninguna dependencia nueva y un servicio que no lo
+/// use no paga nada por él.
+pub mod state;
+
+/// Petición/respuesta — **extensión OPCIONAL** de v1.1 (capacidad `rpc`): `request` y `respond`, una
+/// orden o un cálculo con respuesta inmediata por core NATS — `specification/11-request-reply.md`.
+///
+/// No va detrás de una feature: no arrastra ninguna dependencia nueva y un servicio que no lo use no
+/// paga nada por él.
+pub mod rpc;
 
 /// Firma Ed25519 de eventos — **extensión OPCIONAL**, detrás de la feature `signing`.
 ///
@@ -132,27 +162,52 @@ pub use client::{
 };
 pub use context::EventContext;
 pub use envelope::{
-    build_event, data_to_raw, format_time, parse_event, serialize, strip_dlq_extensions,
-    to_dlq_event, BuildEventInput, DataClassification, DlqInfo, DlqReason, Event,
-    ALLOWED_ROOT_ATTRIBUTES,
+    build_event, canonical_data, data_to_raw, format_time, parse_event, parse_instant, parse_time,
+    serialize, strip_dlq_extensions, to_dlq_event, BuildEventInput, DataClassification, DlqInfo,
+    DlqReason, Event, ALLOWED_ROOT_ATTRIBUTES,
 };
 pub use errors::{
     as_classified, describe, Classification, ConfigDifference, ErrorClass, Failure, FluxError,
-    HandlerError, HandlerResult, SchemaNotFoundError, SchemaValidationError, INVALID_SCHEMA_CODE,
-    SCHEMA_NOT_FOUND_CODE,
+    HandlerError, HandlerResult, RejectionReason, ResourceKind, SchemaNotFoundError,
+    SchemaValidationError, CONNECTION_REJECTED_CODE, INVALID_CREDENTIALS_CODE,
+    INVALID_RPC_CALL_CODE, INVALID_SCHEMA_CODE, INVALID_STATE_CONTRACT_CODE,
+    INVALID_STATE_KEY_CODE, INVALID_TENANT_FOR_STATE_CODE, INVALID_TLS_OPTIONS_CODE,
+    MISSING_AGGREGATE_VERSION_CODE, NOT_CONNECTED_CODE, NOT_PROVISIONED_CODE,
+    PERMISSION_DENIED_CODE, PUBLISH_UNKNOWN_CODE, RESERVED_DOMAIN_CODE, RPC_INVALID_REPLY_CODE,
+    RPC_MESSAGE_TOO_LARGE_CODE, RPC_TIMEOUT_CODE, RPC_UNAVAILABLE_CODE, SCHEMA_NOT_FOUND_CODE,
+    STALE_REQUEST_CODE, STATE_CONFLICT_CODE, STATE_SUBJECT_MISMATCH_CODE,
 };
 pub use metrics::{
     ConnectionState, ConsumeOutcome, DlqReasonLabel, InMemoryMetrics, MetricsSink, NoMetrics,
-    PublishOutcome, DURATION_BUCKETS,
+    PublishOutcome, RpcClientOutcome, RpcRole, RpcServerOutcome, StateWriteOutcome,
+    DURATION_BUCKETS,
 };
 pub use protocol::{
-    dlq_stream_name, dlq_subject, durable_name, is_dlq_subject, is_valid_subject, parse_subject,
-    source_uri, stream_name, subject_to_type, total_time_to_dlq, validate_service_name,
-    ParsedSubject, CANONICAL_BACKOFF, CONFORMANCE_LEVEL, DATA_CONTENT_TYPE, DEFAULT_ACK_WAIT,
-    DEFAULT_MAX_ACK_PENDING, DEFAULT_MAX_DELIVER, DLQ_STREAM_MAX_AGE, DUPLICATE_WINDOW,
-    MAX_MESSAGE_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, SPEC_VERSION, STREAM_MAX_AGE,
+    dlq_stream_name, dlq_subject, durable_name, inbox_prefix, is_dlq_subject, is_reserved_domain,
+    is_valid_subject, parse_subject, source_uri, state_stream_name, stream_name, subject_to_type,
+    total_time_to_dlq, validate_service_name, ParsedSubject, CANONICAL_BACKOFF, CONFORMANCE_LEVEL,
+    DATA_CONTENT_TYPE, DEFAULT_ACK_WAIT, DEFAULT_MAX_ACK_PENDING, DEFAULT_MAX_DELIVER,
+    DLQ_STREAM_MAX_AGE, DUPLICATE_WINDOW, MAX_MESSAGE_BYTES, MAX_PUBLISH_BYTES, PROTOCOL_NAME,
+    PROTOCOL_VERSION, RESERVED_DOMAINS, SPEC_VERSION, STREAM_MAX_AGE,
 };
+pub use rpc::{
+    build_rpc_error, build_rpc_reply, build_rpc_request, parse_rpc_time, resolve_timeout_ms,
+    rpc_dataschema, rpc_subject, ReplyTo, RequestOptions, RespondOptions, Responder, RpcContext,
+    RpcErrorBody, RpcErrorInput, RpcHandler, RpcOperation, RpcReplyInput, RpcRequest,
+    RpcRequestInput, RpcRequestRef, RpcSide, DEFAULT_TIMEOUT_MS, MAX_CONCURRENT_HANDLERS,
+    MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, RPC_ERROR_DATASCHEMA, RPC_ERROR_TYPE,
+    STALE_REQUEST_WINDOW_SECS,
+};
+pub use security::TlsOptions;
 #[cfg(feature = "signing")]
 pub use signing::{generate_key_pair, Signer, SigningOptions, VerificationMode, Verifier};
+pub use state::{
+    aggregate_version_of, build_state_event, build_state_tombstone, state_dataschema,
+    state_durable_name, state_subject, to_state_dlq_event, validate_state_key,
+    validate_state_tenant, DeleteOptions, GetOptions, PutOptions, State, StateContract, StateEntry,
+    StateEventInput, StateHandler, StateTombstoneInput, StateWatch, StateWrite, WatchOptions,
+    WriteOutcome, MAX_AGGREGATE_VERSION, SEQUENCE_CONFLICT_CODES, STATE_KEY_MAX_LEN,
+    STATE_MAX_ATTEMPTS, STATE_TENANT_MAX_LEN, TOMBSTONE_DATASCHEMA,
+};
 #[cfg(feature = "validation")]
-pub use validation::{SchemaBundle, ValidationMode, ValidationOptions, Validator};
+pub use validation::{RpcSchemas, SchemaBundle, ValidationMode, ValidationOptions, Validator};

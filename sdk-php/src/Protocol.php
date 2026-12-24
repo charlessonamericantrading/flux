@@ -20,6 +20,31 @@ final class Protocol
     /** 1 MiB. Ver 01-envelope.md §7. */
     public const MAX_MESSAGE_BYTES = 1_048_576;
 
+    /** Lo más que mide un evento al publicar: 1 MiB menos 8 KiB, el sitio de las extensiones `dlq*` — 04-errors.md §3.1. */
+    public const MAX_EVENT_BYTES = self::MAX_MESSAGE_BYTES - 8_192;
+
+    /** Lo que `publish()` espera a que vuelva la conexión antes de fallar con `NOT_CONNECTED` — 03-delivery.md §6. */
+    public const PUBLISH_CONNECT_WAIT_MS = 5_000;
+
+    /** Hasta cuándo se repite una publicación sin acuse antes de `PUBLISH_UNKNOWN`: la mitad de `duplicate_window`. */
+    public const PUBLISH_REPEAT_MAX_MS = 60_000;
+
+    public const TTL_HEADER = 'Nats-TTL';
+
+    /** Retención que aplica el broker por mensaje, en segundos — 06-security.md §5. Lo que no está dura lo que el stream. */
+    public const RETENTION_SECONDS = ['confidential' => 604_800, 'restricted' => 86_400];
+
+    /** Código de JetStream: el stream no tiene `allow_msg_ttl`. */
+    public const ERR_TTL_DISABLED = 10166;
+
+    /** @return array<string,string> la cabecera `Nats-TTL` de la clasificación, o nada */
+    public static function ttlHeaders(string $classification): array
+    {
+        $s = self::RETENTION_SECONDS[$classification] ?? null;
+
+        return $s === null ? [] : [self::TTL_HEADER => (string) $s];
+    }
+
     // ─── Configuración canónica de consumidor — 03-delivery.md §2 ─────────────
 
     public const ACK_POLICY = 'explicit';
@@ -78,7 +103,7 @@ final class Protocol
      * `<dominio>.<agregado>.v<major>.<evento>`, sin delimitadores de PCRE para poder
      * compararlo carácter a carácter con `protocol.json` en los tests.
      */
-    public const SUBJECT_PATTERN = '^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]*\.[a-z0-9]+(-[a-z0-9]+)*$';
+    public const SUBJECT_PATTERN = '^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]{0,3}\.[a-z0-9]+(-[a-z0-9]+)*$';
 
     /**
      * Nombre de servicio. NATS aceptaría un durable `FacturacionAPI__pedidos_…` sin
@@ -96,6 +121,17 @@ final class Protocol
     /** Cabecera obligatoria al publicar — 03-delivery.md §3. */
     public const MSG_ID_HEADER = 'Nats-Msg-Id';
 
+    /**
+     * Dominios que NO son dominios — 02-naming.md §1.3, protocol.json `naming.reservedDomains`.
+     *
+     * Cada uno es un espacio de nombres del protocolo (`dlq.`, `state.`, `rpc.`), y un dominio con ese
+     * nombre colisionaría con él **en el broker**: con `STATE_CLIENTES` (`state.clientes.>`) creado, un
+     * `EVT_STATE` (`state.>`) falla con `subjects overlap with an existing stream` (err 10065, A-43).
+     * Peor: un evento publicado en `state.` no pasaría por el chequeo de secuencia del estado, y uno de
+     * core sobrescribe sin acuse (A-45).
+     */
+    public const RESERVED_DOMAINS = ['dlq', 'state', 'rpc', 'system'];
+
     private function __construct()
     {
     }
@@ -109,6 +145,10 @@ final class Protocol
      */
     public static function parseSubject(string $subject): ParsedSubject
     {
+        // Todo lo que recibe un subject —publish, subscribe, durableName…— pasa por aquí: un dominio
+        // reservado se rechaza antes de tocar la red y ANTES que la forma (10-state.md §2.7).
+        self::assertNotReservedDomain($subject);
+
         if ($subject !== strtolower($subject)) {
             // Se comprueba ANTES que el patrón para poder dar este mensaje concreto: los
             // subjects de NATS son case-sensitive y `Pedidos.` ≠ `pedidos.`. Un publish
@@ -136,13 +176,30 @@ final class Protocol
         return new ParsedSubject($domain, $aggregate, (int) substr($version, 1), $event);
     }
 
+    /**
+     * Lanza `RESERVED_DOMAIN` si el primer token de un subject, un contrato o una operación es un
+     * dominio reservado. Se comprueba ANTES que la forma: `dlq.pedidos.pedido.v1.creado` tiene cinco
+     * tokens y «debe tener cuatro» no diría qué pasa de verdad.
+     *
+     * @param 'subject'|'contrato'|'operación' $what
+     *
+     * @throws ReservedDomainException
+     */
+    public static function assertNotReservedDomain(string $subjectOrContract, string $what = 'subject'): void
+    {
+        $domain = explode('.', $subjectOrContract, 2)[0];
+        if (in_array($domain, self::RESERVED_DOMAINS, true)) {
+            throw new ReservedDomainException($domain, self::RESERVED_DOMAINS, $what);
+        }
+    }
+
     public static function isValidSubject(string $subject): bool
     {
         try {
             self::parseSubject($subject);
 
             return true;
-        } catch (InvalidSubjectException) {
+        } catch (InvalidSubjectException|ReservedDomainException) {
             return false;
         }
     }
@@ -185,6 +242,36 @@ final class Protocol
         self::parseSubject($subject);
 
         return $service . '__' . str_replace(['.', '-'], '_', $subject);
+    }
+
+    /** 02-naming.md §4: el tenant que va en un nombre de NATS. */
+    private const TENANT_MAX_LENGTH = 64;
+
+    /**
+     * El durable de una suscripción filtrada por tenant:
+     * `facturacion-api__pedidos_pedido_v1_creado__acme`. Con `null`, el de `durableName()`.
+     *
+     * Un durable compartido REPARTE los mensajes: dos copias del servicio, una por tenant,
+     * confirmaban y descartaban cada una los de la otra — 24 de 100 perdidos sin error (A-261).
+     *
+     * @throws InvalidSubjectException
+     * @throws \InvalidArgumentException si el servicio o el tenant no pueden ir en un nombre de NATS
+     */
+    public static function durableNameForTenant(string $service, string $subject, ?string $tenantId): string
+    {
+        $base = self::durableName($service, $subject);
+        if ($tenantId === null) {
+            return $base;
+        }
+        if (strlen($tenantId) > self::TENANT_MAX_LENGTH || preg_match('/\A[a-z0-9]+(-[a-z0-9]+)*\z/', $tenantId) !== 1) {
+            throw new \InvalidArgumentException(
+                "el tenant \"{$tenantId}\" no puede ir en el nombre de un consumidor: minúsculas, dígitos y "
+                . 'guiones, ' . self::TENANT_MAX_LENGTH . ' caracteres como máximo (02-naming.md §4). Si no '
+                . 'puedes cambiarlo, pasa un `durable` explícito y distinto por tenant.'
+            );
+        }
+
+        return $base . '__' . str_replace('-', '_', $tenantId);
     }
 
     /** @throws \InvalidArgumentException */

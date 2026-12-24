@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from flux import (
     STREAM_DEFAULTS,
     ClassifierOptions,
     EnvelopeError,
+    InvalidEnvelopeInputError,
     ErrorClass,
     EventContext,
     FluxEvent,
@@ -105,6 +107,11 @@ class TestSubject:
 
         assert SUBJECT_PATTERN.pattern == PROTOCOL["naming"]["subject"]["pattern"]
 
+    def test_el_mayor_admite_hasta_cuatro_digitos(self):
+        # 02-naming.md §1: el tope de 4 dígitos es el de protocol.json; v10000 no es un subject.
+        assert parse_subject("pedidos.pedido.v9999.creado").major == 9999
+        assert not is_valid_subject("pedidos.pedido.v10000.creado")
+
     def test_las_mayusculas_dan_un_mensaje_sobre_el_subject_fantasma(self):
         # El mensaje importa: NATS acepta el publish sin error y el evento simplemente
         # no existe para nadie (conformance/cases/broker-invariants.json).
@@ -124,6 +131,7 @@ class TestSubject:
             "pedidos.crear-pedido",  # comando, y le faltan tokens
             "pedidos.pedido.1.creado",  # falta la 'v'
             "pedidos.pedido.v0.creado",  # el mayor empieza en 1
+            "pedidos.pedido.v99999.creado",  # el mayor lleva de 1 a 4 dígitos
             "pedidos.pedido_v1.creado",  # guion bajo prohibido
             "pedidos..v1.creado",  # token vacío
             "pedidos.pedido.v1.creado ",  # espacio
@@ -244,6 +252,70 @@ class TestBuildEvent:
     def test_time_explicito_se_convierte_a_utc(self):
         e = _event(time=datetime(2026, 8, 20, 10, 25, 39, 412_000, tzinfo=timezone.utc))
         assert e.time == "2026-08-20T10:25:39.412Z"
+
+    # Los mismos casos que los vectores `ajuste-*-time-*`, que solo ejecutan los SDKs con estado y rpc.
+    @pytest.mark.parametrize(
+        ("time", "canonico"),
+        [
+            ("2026-08-20T12:25:39.412+02:00", "2026-08-20T10:25:39.412Z"),
+            ("2026-08-20T05:55:39.412-04:30", "2026-08-20T10:25:39.412Z"),
+            ("2026-08-20T10:25:39.4120Z", "2026-08-20T10:25:39.412Z"),
+            ("2026-08-20 10:25:39.412999z", "2026-08-20T10:25:39.412Z"),
+            ("2026-08-20t10:25:39Z", "2026-08-20T10:25:39.000Z"),
+            ("2026-08-20T10:25:39.4Z", "2026-08-20T10:25:39.400Z"),
+            ("0999-12-31T23:59:59.999Z", "0999-12-31T23:59:59.999Z"),
+        ],
+    )
+    def test_time_en_texto_se_normaliza(self, time, canonico):
+        assert _event(time=time).time == canonico
+
+    @pytest.mark.parametrize(
+        "time",
+        [
+            "ayer",
+            "",
+            "2026-13-20T10:25:39.412Z",
+            "2026-02-30T10:25:39.412Z",
+            "2026-08-20T10:25:60.000Z",
+            "2026-08-20T24:00:00.000Z",
+            "2026-08-20T10:25:39.412",
+            "2026-08-20",
+            "2026-08-20T10:25:39.412+24:00",
+            "2026-08-20T10:25:39.412Z\n",
+            "٢٠٢٦-08-20T10:25:39.412Z",
+            "9999-12-31T23:59:59.999-01:00",
+            1755685539,
+            datetime(2026, 8, 20, 10, 25, 39),  # sin zona: sería la del servidor
+        ],
+    )
+    def test_time_que_no_es_un_instante_se_rechaza(self, time):
+        with pytest.raises(InvalidEnvelopeInputError) as e:
+            _event(time=time)
+        assert e.value.code == "WRONG_ATTRIBUTE_TYPE"
+
+    @pytest.mark.parametrize(
+        ("atributo", "code"),
+        [
+            ("id", "MISSING_REQUIRED_ATTRIBUTE"),
+            ("source", "MISSING_REQUIRED_ATTRIBUTE"),
+            ("dataschema", "MISSING_REQUIRED_ATTRIBUTE"),
+            ("correlationid", "MISSING_REQUIRED_EXTENSION"),
+            ("tenantid", "MISSING_REQUIRED_EXTENSION"),
+            ("producerversion", "MISSING_REQUIRED_EXTENSION"),
+        ],
+    )
+    @pytest.mark.parametrize("valor", ["", None, 42])
+    def test_lo_obligatorio_vacio_se_rechaza_al_construir(self, atributo, code, valor):
+        # Publicado, sería POISON en todos los consumidores.
+        with pytest.raises(InvalidEnvelopeInputError) as e:
+            _event(**{atributo: valor})
+        assert e.value.code == code
+
+    @pytest.mark.parametrize("valor", ["secreto", "", None, ["internal"]])
+    def test_una_clasificacion_que_no_existe_se_rechaza_al_construir(self, valor):
+        with pytest.raises(InvalidEnvelopeInputError) as e:
+            _event(dataclassification=valor)
+        assert e.value.code == "INVALID_DATACLASSIFICATION"
 
     def test_aggregate_id_va_al_subject_de_cloudevents(self):
         # ⚠️ El `subject` del envelope es el ID DEL AGREGADO, no el subject de NATS.
@@ -584,3 +656,31 @@ class TestContexto:
         with use_context(ctx):
             assert current_context() == ctx
         assert current_context() is None
+
+
+# ─── `data` como llegó (A-296) ───────────────────────────────────────────────
+
+_SOBRE = serialize(_event()).decode().split('"data":')[0]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        '{"a":4995.00}', '{"a":1E5}', '{"a":-0.0}', '{ "a" : [ 1 , {"data":2} ] }', '{"a":1,"a":2}',
+        '{"a":"\\u00e1\\/"}', '{"a":"\\ud800"}', '{"a":"}\\"{"}', "{}",
+    ],
+)
+def test_data_de_un_evento_recibido_sale_como_llego(data):
+    recibido = parse_event(f"{_SOBRE}\"data\":{data}}}".encode())
+    assert serialize(recibido).decode() == f"{_SOBRE}\"data\":{data}}}"
+    muerto = to_dlq_event(recibido, reason="permanent", attempts=1, consumer="c", error="e")
+    assert serialize(muerto).decode().endswith(f",\"data\":{data}}}")
+    assert serialize(strip_dlq_extensions(muerto)) == serialize(recibido)
+    otro = replace(recibido, data={"a": 3})
+    assert serialize(otro).decode().endswith(',"data":{"a":3}}'), "con otro `data`, el nuevo"
+
+
+def test_data_repetido_o_fuera_de_sitio_es_el_ultimo():
+    recibido = parse_event('{"data":{"x":1}, "d\\u0061ta" :\n{"x":2.0} ,' + _SOBRE[1:-1] + "}")
+    assert recibido.data == {"x": 2.0}
+    assert serialize(recibido).decode() == _SOBRE + '"data":{"x":2.0}}'

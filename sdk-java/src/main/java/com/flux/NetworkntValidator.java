@@ -17,6 +17,8 @@ package com.flux;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.networknt.schema.JsonSchema;
 import com.networknt.schema.JsonSchemaFactory;
 import com.networknt.schema.SpecVersion;
@@ -28,6 +30,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Implementacion de {@link Validation.Validator} sobre networknt json-schema-validator. */
 final class NetworkntValidator implements Validation.Validator {
@@ -42,10 +47,26 @@ final class NetworkntValidator implements Validation.Validator {
     private final Validation.Mode mode;
     private final Map<String, JsonSchema> compiled;
     private final System.Logger logger;
+    private final SchemaBundle bundle;
+    /** Contrato y mayor → su version mas alta del bundle: la que lee una que no esta. */
+    private final Map<String, Version> highest = new LinkedHashMap<>();
+    private final Map<String, JsonSchema> readers = new ConcurrentHashMap<>();
+    private final JsonSchemaFactory readerFactory;
+
+    private record Version(String uri, long minor, long patch) {
+    }
+
+    private static final Pattern VERSIONED = Pattern.compile("^(.+/[0-9]+)\\.([0-9]{1,9})\\.([0-9]{1,9})\\.json$");
+    private static final List<String> SCHEMA_MAPS =
+            List.of("properties", "patternProperties", "$defs", "definitions", "dependentSchemas");
+    private static final List<String> SCHEMA_LISTS = List.of("allOf", "anyOf", "oneOf", "prefixItems");
+    private static final List<String> SCHEMA_VALUES = List.of("items", "contains", "not", "if", "then", "else",
+            "propertyNames", "additionalProperties", "unevaluatedProperties", "unevaluatedItems");
 
     NetworkntValidator(Validation.Mode mode, SchemaBundle bundle, System.Logger logger) {
         this.mode = mode;
         this.logger = logger;
+        this.bundle = bundle;
 
         // El texto de cada esquema, indexado por su URI. Es lo que alimenta al cargador de
         // abajo para que un `$ref` entre esquemas del bundle se resuelva DENTRO del bundle.
@@ -59,7 +80,26 @@ final class NetworkntValidator implements Validation.Validator {
             }
         }
 
-        JsonSchemaFactory factory = JsonSchemaFactory.getInstance(
+        JsonSchemaFactory factory = factory(textos);
+        // Otra instancia: el esquema de lectura conserva su `$id` y no debe pisar al exacto.
+        this.readerFactory = factory(textos);
+
+        this.compiled = new LinkedHashMap<>();
+        for (String uri : bundle.schemaUris()) {
+            // Se compila en connect(), UNA vez por esquema. Un fallo aqui —un esquema
+            // corrupto— debe romper el arranque del servicio, no la primera publicacion.
+            this.compiled.put(uri, factory.getSchema(bundle.schema(uri)));
+            Matcher m = VERSIONED.matcher(uri);
+            if (m.matches()) {
+                Version v = new Version(uri, Long.parseLong(m.group(2)), Long.parseLong(m.group(3)));
+                highest.merge(m.group(1), v,
+                        (a, b) -> b.minor() > a.minor() || b.minor() == a.minor() && b.patch() > a.patch() ? b : a);
+            }
+        }
+    }
+
+    private static JsonSchemaFactory factory(Map<String, String> textos) {
+        return JsonSchemaFactory.getInstance(
                 SpecVersion.VersionFlag.V202012,
                 builder -> builder.schemaLoaders(loaders -> loaders.values(lista -> {
                     // Se REEMPLAZA la lista por completo, no se le anade: los cargadores por
@@ -77,35 +117,97 @@ final class NetworkntValidator implements Validation.Validator {
                     // colarse validando a medias.
                     lista.add(DisallowSchemaLoader.getInstance());
                 })));
+    }
 
-        this.compiled = new LinkedHashMap<>();
-        for (String uri : bundle.schemaUris()) {
-            // Se compila en connect(), UNA vez por esquema. Un fallo aqui —un esquema
-            // corrupto— debe romper el arranque del servicio, no la primera publicacion.
-            this.compiled.put(uri, factory.getSchema(bundle.schema(uri)));
+    /**
+     * El mismo esquema como lo lee quien puede recibir un MINOR posterior al suyo: acepta las propiedades que no conoce y,
+     * en un enum con {@code x-extensible-enum}, los valores que no conoce. Recorre por palabras clave y no a ciegas: un
+     * campo de {@code data} puede llamarse {@code enum}.
+     */
+    static JsonNode readerSchema(JsonNode schema) {
+        if (!(schema instanceof ObjectNode original)) {
+            return schema;
         }
+        ObjectNode s = original.objectNode();
+        s.setAll(original);
+        for (String closed : new String[] {"additionalProperties", "unevaluatedProperties"}) {
+            if (s.path(closed).isBoolean() && !s.path(closed).booleanValue()) {
+                s.remove(closed);
+            }
+        }
+        if (s.path("x-extensible-enum").asBoolean(false)) {
+            s.remove("enum");
+        }
+        for (String k : SCHEMA_MAPS) {
+            if (s.get(k) instanceof ObjectNode map) {
+                ObjectNode out = s.objectNode();
+                map.fields().forEachRemaining(e -> out.set(e.getKey(), readerSchema(e.getValue())));
+                s.set(k, out);
+            }
+        }
+        for (String k : SCHEMA_LISTS) {
+            if (s.get(k) instanceof ArrayNode list) {
+                ArrayNode out = s.arrayNode();
+                list.forEach(e -> out.add(readerSchema(e)));
+                s.set(k, out);
+            }
+        }
+        for (String k : SCHEMA_VALUES) {
+            if (s.has(k)) {
+                s.set(k, readerSchema(s.get(k)));
+            }
+        }
+        return s;
+    }
+
+    private JsonSchema reader(String dataschema) {
+        Matcher m = VERSIONED.matcher(dataschema == null ? "" : dataschema);
+        Version v = m.matches() ? highest.get(m.group(1)) : null;
+        return v == null ? null
+                : readers.computeIfAbsent(v.uri(), uri -> readerFactory.getSchema(readerSchema(bundle.schema(uri))));
+    }
+
+    @Override
+    public Validation.Mode mode() {
+        return mode;
+    }
+
+    @Override
+    public RuntimeException failure(FluxEvent event, String subject) {
+        return failure(compiled.get(event.dataschema()), event, subject);
+    }
+
+    @Override
+    public RuntimeException readFailure(FluxEvent event, String subject) {
+        JsonSchema exact = compiled.get(event.dataschema());
+        return failure(exact != null ? exact : reader(event.dataschema()), event, subject);
+    }
+
+    private RuntimeException failure(JsonSchema schema, FluxEvent event, String subject) {
+        if (schema == null) {
+            return new SchemaNotFoundException(subject, event.dataschema());
+        }
+        Set<ValidationMessage> messages = schema.validate(event.data());
+        if (messages.isEmpty()) {
+            return null;
+        }
+        return new SchemaValidationException(subject, event.dataschema(), format(messages));
     }
 
     @Override
     public void check(FluxEvent event, String subject) {
-        JsonSchema schema = compiled.get(event.dataschema());
-        if (schema == null) {
-            SchemaNotFoundException error = new SchemaNotFoundException(subject, event.dataschema());
-            if (mode == Validation.Mode.STRICT) {
-                throw error;
-            }
-            logger.log(System.Logger.Level.WARNING, "[flux] " + error.getMessage());
+        enforce(failure(event, subject));
+    }
+
+    @Override
+    public void read(FluxEvent event, String subject) {
+        enforce(readFailure(event, subject));
+    }
+
+    private void enforce(RuntimeException error) {
+        if (error == null) {
             return;
         }
-
-        JsonNode data = event.data();
-        Set<ValidationMessage> messages = schema.validate(data);
-        if (messages.isEmpty()) {
-            return;
-        }
-
-        SchemaValidationException error =
-                new SchemaValidationException(subject, event.dataschema(), format(messages));
         if (mode == Validation.Mode.STRICT) {
             throw error;
         }

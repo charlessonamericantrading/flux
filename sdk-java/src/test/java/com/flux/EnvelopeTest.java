@@ -131,8 +131,14 @@ class EnvelopeTest {
         assertThrows(Envelope.EnvelopeException.class, () -> entradaValida().correlationId(null).build());
         assertThrows(Envelope.EnvelopeException.class, () -> entradaValida().dataSchema(null).build());
         assertThrows(Envelope.EnvelopeException.class, () -> entradaValida().id(null).build());
-        assertThrows(Envelope.EnvelopeException.class,
-                () -> entradaValida().dataClassification(null).build());
+        // La clasificacion ausente es INVALID_DATACLASSIFICATION (el mismo codigo que da el parser ante un valor fuera del enum).
+        assertEquals("INVALID_DATACLASSIFICATION", assertThrows(FluxErrors.FluxException.class,
+                () -> entradaValida().dataClassification(null).build()).code());
+        // Y los vacios llevan el MISMO codigo que daria el parser: atributo obligatorio / extension obligatoria.
+        assertEquals("MISSING_REQUIRED_ATTRIBUTE", assertThrows(Envelope.EnvelopeException.class,
+                () -> entradaValida().id("").build()).code());
+        assertEquals("MISSING_REQUIRED_EXTENSION", assertThrows(Envelope.EnvelopeException.class,
+                () -> entradaValida().tenantId("").build()).code());
     }
 
     @Test
@@ -591,22 +597,31 @@ class EnvelopeTest {
     }
 
     @Test
-    @DisplayName("dlqerror se recorta a 1024 sin partir un par suplente")
+    @DisplayName("dlqerror se recorta a 1024 BYTES UTF-8 sin partir un caracter (04-errors.md §3)")
     void dlqErrorSeRecorta() {
         FluxEvent original = Envelope.parseEvent(ENVELOPE_VALIDO.getBytes(StandardCharsets.UTF_8));
 
         FluxEvent dlq = Envelope.toDlqEvent(original,
                 new Envelope.DlqInfo(FluxEvent.DlqReason.PERMANENT, 1, "c", "x".repeat(5000)));
-        assertEquals(1024, dlq.dlqerror().length());
+        assertEquals(1024, dlq.dlqerror().getBytes(StandardCharsets.UTF_8).length);
 
-        // 1023 'x' + un emoji (2 unidades UTF-16): el corte caeria entre los dos suplentes.
-        String conEmoji = "x".repeat(1023) + "🚀";
+        // 1500 `é` (2 bytes cada una): caben 512, no 1024 unidades UTF-16 ni 2693 bytes en total.
+        FluxEvent acentos = Envelope.toDlqEvent(original,
+                new Envelope.DlqInfo(FluxEvent.DlqReason.PERMANENT, 1, "c", "é".repeat(1500)));
+        assertEquals("é".repeat(512), acentos.dlqerror());
+
+        // 1021 `x` + un emoji (4 bytes): el emoji no cabe (1025) y se DESCARTA ENTERO, no se parte.
+        String conEmoji = "x".repeat(1021) + "🚀";
         FluxEvent conSuplente = Envelope.toDlqEvent(original,
                 new Envelope.DlqInfo(FluxEvent.DlqReason.PERMANENT, 1, "c", conEmoji));
-        assertEquals(1023, conSuplente.dlqerror().length(),
-                "debe retroceder una posicion antes que dejar un suplente huerfano");
+        assertEquals("x".repeat(1021), conSuplente.dlqerror(), "un caracter que no cabe se descarta entero");
         assertFalse(Character.isHighSurrogate(
                 conSuplente.dlqerror().charAt(conSuplente.dlqerror().length() - 1)));
+
+        // Justo 1024 bytes: se conserva entero.
+        FluxEvent justo = Envelope.toDlqEvent(original,
+                new Envelope.DlqInfo(FluxEvent.DlqReason.PERMANENT, 1, "c", "x".repeat(1020) + "🚀"));
+        assertTrue(justo.dlqerror().endsWith("🚀"));
 
         // Y el resultado sigue siendo serializable sin U+FFFD.
         assertFalse(Envelope.serializeToString(conSuplente).contains("�"));
@@ -660,5 +675,39 @@ class EnvelopeTest {
                 "dlqreason", "dlqattempts", "dlqconsumer", "dlqerror", "dlqtime", "data"));
         assertEquals(esperados.size(), Envelope.ALLOWED_ROOT_ATTRIBUTES.size());
         assertTrue(Envelope.ALLOWED_ROOT_ATTRIBUTES.containsAll(esperados));
+    }
+
+    // ─── `data` como llego (A-296) ───────────────────────────────────────────
+
+    private static final String SOBRE = ENVELOPE_VALIDO.substring(0, ENVELOPE_VALIDO.indexOf("\"data\":"));
+
+    @Test
+    @DisplayName("un evento recibido se vuelve a escribir con los bytes de data que llegaron")
+    void dataRecibidoSaleComoLlego() {
+        for (String data : List.of("{\"a\":4995.00}", "{\"a\":1E5}", "{\"a\":-0.0}", "{ \"a\" : [ 1 , {\"data\":2} ] }",
+                "{\"a\":1,\"a\":2}", "{\"a\":\"\\u00e1\\/\"}", "{\"a\":\"}\\\"{\"}", "{}",
+                "{\"a\":\"" + "x".repeat(70_000) + "\",\"b\":1E5}")) {
+            FluxEvent recibido = Envelope.parseEvent((SOBRE + "\"data\":" + data + "}").getBytes(StandardCharsets.UTF_8));
+            assertEquals(SOBRE + "\"data\":" + data + "}", Envelope.serializeToString(recibido));
+            FluxEvent muerto = recibido.withDlq(FluxEvent.DlqReason.PERMANENT, 1, "c", "e", "2026-08-20T10:25:39.412Z");
+            assertTrue(Envelope.serializeToString(muerto).endsWith("\",\"data\":" + data + "}"));
+            assertEquals(Envelope.serializeToString(recibido), Envelope.serializeToString(muerto.withoutDlq()));
+        }
+    }
+
+    @Test
+    @DisplayName("si data se repite o no va el ultimo, vale el ultimo")
+    void dataRepetidoEsElUltimo() {
+        FluxEvent e = Envelope.parseEvent(("{\"data\":{\"x\":1}, \"d\\u0061ta\" :\n{\"x\":2.0} ," + SOBRE.substring(1, SOBRE.length() - 1) + "}")
+                .getBytes(StandardCharsets.UTF_8));
+        assertEquals(SOBRE + "\"data\":{\"x\":2.0}}", Envelope.serializeToString(e));
+    }
+
+    @Test
+    @DisplayName("publicar el data de un evento recibido escribe lo que tiene AHORA, en forma canonica")
+    void dataRecibidoQueSePublicaDeNuevo() {
+        JsonNode data = Envelope.parseEvent((SOBRE + "\"data\":{ \"a\" : 1 }}").getBytes(StandardCharsets.UTF_8)).data();
+        ((ObjectNode) data).put("b", 2);
+        assertTrue(Envelope.serializeToString(entradaValida().data(data).build()).endsWith(",\"data\":{\"a\":1,\"b\":2}}"));
     }
 }

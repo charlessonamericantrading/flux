@@ -150,6 +150,38 @@ public final class Validation {
          *                                   esquema.
          */
         void check(FluxEvent event, String subject);
+
+        /**
+         * El fallo de validacion SIN lanzarlo ni registrarlo, o {@code null} si el evento cumple: lo que necesita quien debe
+         * DECIDIR que hacer con el fallo —el que responde a una peticion lo contesta como un error, y no lanza— y contar
+         * {@code invalid_schema} tambien en modo {@link Mode#WARN}, donde {@link #check} solo registra.
+         */
+        default RuntimeException failure(FluxEvent event, String subject) {
+            try {
+                check(event, subject);
+                return null;
+            } catch (RuntimeException e) {
+                return e;
+            }
+        }
+
+        /**
+         * {@link #check} para lo que se LEE (un evento, un estado, la respuesta de una peticion): un MINOR que el bundle no
+         * tiene se valida con el mas alto de su mayor en modo lector — 05-compatibility.md §2.
+         */
+        default void read(FluxEvent event, String subject) {
+            check(event, subject);
+        }
+
+        /** {@link #failure} para lo que se lee; ver {@link #read}. */
+        default RuntimeException readFailure(FluxEvent event, String subject) {
+            return failure(event, subject);
+        }
+
+        /** El modo con el que se creo. */
+        default Mode mode() {
+            return Mode.STRICT;
+        }
     }
 
     /**

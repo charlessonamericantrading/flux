@@ -21,6 +21,8 @@ __all__ = [
     "STREAM_DEFAULTS",
     "DEFAULT_PENDING_POLL_MS",
     "MAX_MESSAGE_BYTES",
+    "MAX_EVENT_BYTES",
+    "RETENTION_SECONDS",
     "SUBJECT_PATTERN",
     "ParsedSubject",
     "InvalidSubjectError",
@@ -79,6 +81,13 @@ STREAM_DEFAULTS: Final = _StreamDefaults(
 
 MAX_MESSAGE_BYTES: Final = 1_048_576
 
+#: `publish()` no deja pasar un evento mayor: con las extensiones `dlq*` ya no cabría en la DLQ
+#: (`protocol.json` → `publish.maxEventBytes`).
+MAX_EVENT_BYTES: Final = 1_040_384
+
+#: Cuánto vive un mensaje según su clasificación (`protocol.json` → `publish.ttlHeader`).
+RETENTION_SECONDS: Final[dict[str, int]] = {"confidential": 604_800, "restricted": 86_400}
+
 #: Cada cuánto se sondea `num_pending` de cada consumidor — 08-observability.md §2.3.
 #: Es el `observability.metrics.flux_consumer_pending.defaultPollMs` de protocol.json.
 #:
@@ -107,7 +116,7 @@ def seconds(ms: float) -> float:
 
 #: `<dominio>.<agregado>.v<major>.<evento>` — 02-naming.md §1
 SUBJECT_PATTERN: Final = re.compile(
-    r"^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]*\.[a-z0-9]+(-[a-z0-9]+)*$"
+    r"^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]{0,3}\.[a-z0-9]+(-[a-z0-9]+)*$"
 )
 
 
@@ -174,15 +183,33 @@ def dlq_stream_name(domain: str) -> str:
     return f"DLQ_{domain.replace('-', '_').upper()}"
 
 
-def durable_name(service: str, subject: str) -> str:
+#: Un tenant que va en un nombre de NATS: ni puntos, ni comodines, ni mayúsculas — 02-naming.md §4.
+_TENANT_IN_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+_TENANT_MAX_LENGTH = 64
+
+
+def durable_name(service: str, subject: str, tenant_id: str | None = None) -> str:
     """
     `facturacion-api__pedidos_pedido_v1_creado`.
     NATS rechaza `.`, `*` y `>` en nombres de durable — 02-naming.md §4.
     Separar el servicio con `__` mantiene la reversibilidad: partiendo por `__` se
     recuperan servicio y subject exactos.
+
+    Con filtro de tenant lleva su sufijo, `…__acme`: un durable compartido REPARTE los
+    mensajes, y dos copias del servicio, una por tenant, confirmaban y descartaban cada una
+    los de la otra — 24 de 100 perdidos sin error (A-261).
     """
     parse_subject(subject)
-    return f"{service}__{subject.replace('.', '_').replace('-', '_')}"
+    base = f"{service}__{subject.replace('.', '_').replace('-', '_')}"
+    if tenant_id is None:
+        return base
+    if len(tenant_id) > _TENANT_MAX_LENGTH or not _TENANT_IN_NAME.fullmatch(tenant_id):
+        raise ValueError(
+            f"el tenant {tenant_id!r} no puede ir en el nombre de un consumidor: minúsculas, "
+            f"dígitos y guiones, {_TENANT_MAX_LENGTH} caracteres como máximo (02-naming.md §4). "
+            f"Si no puedes cambiarlo, pasa un `durable` explícito y distinto por tenant."
+        )
+    return f"{base}__{tenant_id.replace('-', '_')}"
 
 
 def dlq_subject(subject: str) -> str:

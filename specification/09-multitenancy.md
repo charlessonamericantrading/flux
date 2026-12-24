@@ -78,6 +78,15 @@ formato.
 
 Se documenta porque es la propuesta que surge sola, y merece un "no, y por esto".
 
+> **El estado es otra cosa.** El estado replicado ([10-state.md §2.2](10-state.md)) **sí** lleva
+> el tenant en su subject —`state.<dominio>.<agregado>.v<major>.<tenant>.<clave>`—, y no
+> contradice este rechazo: es otro espacio de nombres, con su propio stream y sus seis tokens,
+> que no toca la regla de 4 tokens de los eventos. Allí el tenant **tiene** que estar en el
+> subject, porque un stream de estado guarda un valor por subject y dos tenants con la misma
+> clave se pisarían; y de paso el broker puede confinar a un observador a su tenant (A-38). Lo
+> que **no** consigue es ocultar los nombres de los tenants y de las claves a quien pueda
+> consultar el stream ([10-state.md §8](10-state.md)).
+
 ## 3. Obligaciones del SDK — Modelo A
 
 Un SDK **DEBE**:
@@ -85,7 +94,10 @@ Un SDK **DEBE**:
 1. Aceptar un `tenantId` a nivel de conexión y usarlo como valor por defecto al
    publicar.
 2. **Filtrar al consumir** cuando se configure aislamiento, **antes** de invocar el
-   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros.
+   handler. El evento descartado se `ack`ea: no es un fallo, no es para nosotros. Por eso el
+   filtro **DEBE** llevar su propio durable, con el sufijo `__<tenant>`
+   ([02-naming.md §4](02-naming.md)): en uno compartido con otro tenant, lo que una copia
+   descarta es justo lo que la otra necesitaba, y nadie vuelve a verlo.
 3. Ofrecer un modo **estricto** en el que consumir sin filtro de tenant sea un error
    de configuración, no un descuido silencioso.
 
@@ -112,8 +124,9 @@ ligado a la clave del productor**. Eso convierte tres amenazas de "posibles" en
 - Un evento reinyectado con el tenant cambiado se detecta.
 
 Lo que **no** cambia: un productor legítimo comprometido firma lo que quiera con su
-propia clave. La firma responde "¿quién lo escribió?", no "¿tenía derecho a
-escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
+propia clave, para cualquier tenant; lo que no puede es firmar como otro servicio
+([07-signing.md §5.2](07-signing.md)). La firma responde "¿quién lo escribió?", no
+"¿tenía derecho a escribirlo?". Para eso está la ACL, y para el aislamiento duro entre tenants, el
 Modelo B.
 
 ## 5. Reglas transversales

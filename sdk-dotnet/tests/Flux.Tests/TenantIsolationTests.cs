@@ -92,4 +92,48 @@ public class TenantIsolationTests
 
     private static bool EsParaNosotros(string? tenantFilter, string tenantIdDelEvento) =>
         tenantFilter is null || string.Equals(tenantFilter, tenantIdDelEvento, StringComparison.Ordinal);
+
+    /// <summary>Un durable compartido reparte: cada copia perdía los eventos de la otra (A-261).</summary>
+    [Fact]
+    public void UnDurablePorTenant()
+    {
+        const string subject = "pedidos.pedido.v1.creado";
+        using var doc = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText(
+            System.IO.Path.Combine(ValidationTests.RepoRoot(), "protocol.json")));
+        var ejemplo = doc.RootElement.GetProperty("naming").GetProperty("durableConsumer")
+            .GetProperty("tenantSuffix").GetProperty("example").GetString();
+
+        Assert.Equal(ejemplo, Protocol.DurableName("facturacion-api", subject, "acme"));
+        Assert.EndsWith("__acme_norte", Protocol.DurableName("a", subject, "acme-norte"), StringComparison.Ordinal);
+        Assert.Equal(Protocol.DurableName("a", subject), Protocol.DurableName("a", subject, null));
+        foreach (var malo in new[] { "Acme", "a.b", "*", ">", "", "a b", "acme\n", new string('x', 65) })
+        {
+            var e = Assert.Throws<ArgumentException>(() => Protocol.DurableName("a", subject, malo));
+            Assert.Contains("SubscribeOptions.Durable", e.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void LaEtiquetaNoLlevaElTenantYLosPendientesSeSuman()
+    {
+        const string serie = "flux_consumer_pending{consumer=\"svc__s\",subject=\"s\"} ";
+        var sink = new InMemoryMetrics();
+        var l = new TenantLabels(sink, new UserCode(null));
+        l.Set("svc__s__acme", "svc__s");
+        l.Set("svc__s__globex", "svc__s");
+        l.ConsumerPending("s", "svc__s__acme", 3);
+        l.ConsumerPending("s", "svc__s__globex", 4);
+        l.EventConsumed("s", "svc__s__acme", ConsumeOutcome.Ok);
+        Assert.Contains(serie + "7", sink.Render(), StringComparison.Ordinal);
+        Assert.DoesNotContain("acme", sink.Render(), StringComparison.Ordinal);
+
+        // Una suscripción cerrada no sigue sumando.
+        l.Forget("svc__s__globex");
+        l.ConsumerPending("s", "svc__s__acme", 2);
+        Assert.Contains(serie + "2", sink.Render(), StringComparison.Ordinal);
+
+        // Un durable explícito conserva su nombre.
+        l.EventConsumed("s", "mio", ConsumeOutcome.Ok);
+        Assert.Contains("consumer=\"mio\"", sink.Render(), StringComparison.Ordinal);
+    }
 }

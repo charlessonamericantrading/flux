@@ -11,10 +11,10 @@ package flux
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -25,15 +25,6 @@ import (
 )
 
 // ─── Opciones ────────────────────────────────────────────────────────────────
-
-// Credentials son las credenciales de NATS. NUNCA versionadas — 06-security.md §2.
-type Credentials struct {
-	// CredsFile es la ruta a un fichero .creds. Es la forma recomendada.
-	CredsFile string
-	Token     string
-	User      string
-	Password  string
-}
 
 // ConnectOptions configura la conexión al bus.
 type ConnectOptions struct {
@@ -111,7 +102,15 @@ type ConnectOptions struct {
 	// Classifier es la política de clasificación de errores. Ver classify.go.
 	Classifier ClassifierOptions
 
+	// Credentials son las credenciales de NATS: UN método (.creds, nkey, token o usuario y contraseña). Ver
+	// Credentials y los constructores CredentialsFrom*. Un valor mal formado falla en Connect() con
+	// INVALID_CREDENTIALS, antes de abrir ningún socket (04-errors.md §5.3).
 	Credentials Credentials
+
+	// TLS es el TLS del listener (06-security.md §2). Nil no pide TLS; &TLSOptions{} lo EXIGE y verifica contra
+	// las CA del sistema; con CAFile, contra una CA propia. Un valor mal formado falla en Connect() con
+	// INVALID_TLS_OPTIONS. No hay forma de desactivar la verificación.
+	TLS *TLSOptions
 
 	// Traceparent extrae el traceparent W3C del contexto. Ver TraceparentFunc.
 	Traceparent TraceparentFunc
@@ -124,6 +123,10 @@ type ConnectOptions struct {
 	OnDLQ func(info DLQEventInfo)
 
 	// Logger opcional. Nil significa silencio.
+	//
+	// ⚠️ Con la capacidad `security` CONFIGÚRALO. Un `ack` denegado por la ACL no falla en ningún sitio: es una
+	// publicación sin respuesta, el evento se procesa y se reentrega cada ack_wait para siempre, y la única
+	// salida es una línea de este logger (06-security.md §3.7). Sin él, no deja rastro en ninguna parte.
 	Logger *slog.Logger
 }
 
@@ -145,6 +148,7 @@ type DLQEventInfo struct {
 // ─── Opciones de publicación ─────────────────────────────────────────────────
 
 type publishConfig struct {
+	externalKey    *string
 	aggregateID    string
 	tenantID       string
 	classification DataClassification
@@ -159,6 +163,14 @@ type PublishOption func(*publishConfig)
 // NO al subject de NATS — 01-envelope.md §2.1.
 func WithAggregateID(id string) PublishOption {
 	return func(c *publishConfig) { c.aggregateID = id }
+}
+
+// WithExternalKey publica un hecho IMPORTADO de un sistema externo (el aviso de una pasarela de pagos, que el proveedor
+// reenvía durante horas): el `id` deja de ser un UUIDv7 nuevo y se DERIVA de `<source>|<clave>` y del instante del hecho,
+// de modo que el mismo hecho reenviado da siempre el mismo `id` y los consumidores lo deduplican (01-envelope.md §2.6.1).
+// EXIGE WithEventTime: el instante del hecho EXTERNO es lo que hace estable el `id`; con «ahora», cada reenvío tendría el suyo.
+func WithExternalKey(key string) PublishOption {
+	return func(c *publishConfig) { c.externalKey = &key }
 }
 
 // WithTenantID sobrescribe el tenant para esta publicación.
@@ -257,18 +269,17 @@ type Subscription struct {
 	// Durable name del consumidor.
 	Durable string
 
-	consume jetstream.ConsumeContext
+	pull *puller
 	// stopPoll para el sondeo de num_pending. Nil si el sondeo está desactivado.
 	stopPoll chan struct{}
 	bus      *Bus
 	once     sync.Once
 }
 
-// Unsubscribe detiene la entrega. Los mensajes ya en el búfer se descartan y se
-// reentregarán: eso es correcto, y es exactamente el caso que cubre la idempotencia.
+// Unsubscribe deja de pedir y devuelve con `nak` lo pedido sin empezar. No espera al handler en curso (Close sí).
 func (s *Subscription) Unsubscribe() {
 	s.once.Do(func() {
-		s.consume.Stop()
+		s.pull.stop()
 		if s.stopPoll != nil {
 			// Dentro del once: cerrar dos veces un canal es un pánico, y Close() llama a
 			// Unsubscribe de todas las suscripciones vivas.
@@ -330,6 +341,20 @@ type Bus struct {
 	// validate es nil en modo off: un servicio en L2 no compila ningún esquema.
 	validate *schemaValidator
 	metrics  MetricsSink
+	labels   *tenantLabels // el mismo sumidero que metrics
+
+	// denials reparte las denegaciones de permisos que `nats.go` solo entrega de forma asíncrona. Ver denials.go.
+	denials *denialHub
+
+	state *State
+	rpc   *rpcClient
+
+	// closing se cierra al empezar Close: quien espera por la conexión o repite una publicación deja de hacerlo.
+	closing   chan struct{}
+	closeOnce sync.Once
+
+	// tune acorta plazos en las pruebas; a cero rigen los del protocolo.
+	tune tuning
 
 	mu            sync.Mutex
 	subscriptions map[*Subscription]struct{}
@@ -338,13 +363,36 @@ type Bus struct {
 
 // Connect abre la conexión al bus.
 //
-// Reconecta indefinidamente con backoff y JITTER: sin jitter, mil servicios
-// reconectan en el mismo milisegundo y tiran el cluster que acaba de levantarse
-// — 03-delivery.md §6.
+// Espera a un broker que aún no ha arrancado —un servicio que arranca antes que NATS es lo normal en un
+// compose— con la misma espera con jitter que la reconexión, pero FALLA DE INMEDIATO ante lo que esperar no
+// arregla (03-delivery.md §6.1): credenciales rechazadas o un TLS que no encaja (CONNECTION_REJECTED), y
+// opciones mal formadas (INVALID_CREDENTIALS, INVALID_TLS_OPTIONS, antes de abrir ningún socket). El bucle es
+// de este SDK y no de la librería: `RetryOnFailedConnect` de nats.go devuelve una conexión «viva», sin error,
+// ante esos fallos, y el servicio queda arrancado y mudo (ver security.go).
+//
+// Una vez conectado, reconecta indefinidamente con backoff y JITTER: sin jitter, mil servicios reconectan en
+// el mismo milisegundo y tiran el cluster que acaba de levantarse — 03-delivery.md §6.
+//
+// El ctx gobierna la ESPERA al broker: si se cancela o vence antes de conectar, Connect devuelve su error.
 func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	if opts.Service == "" || opts.Environment == "" || opts.Version == "" {
 		return nil, errors.New("flux: Service, Environment y Version son obligatorios: " +
 			"alimentan `source` y `producerversion`, que son atributos obligatorios del envelope")
+	}
+	inboxPrefix, err := inboxPrefixFor(opts.Service)
+	if err != nil {
+		return nil, err
+	}
+
+	// Todo lo que se puede comprobar sin red se comprueba AQUÍ, ANTES de dialar: una opción mal formada debe
+	// fallar con su nombre y no degradarse a «sin credenciales» o a «sin TLS».
+	authOpts, err := authOptions(opts.Credentials)
+	if err != nil {
+		return nil, err
+	}
+	tlsOpts, err := tlsOptions(opts.TLS)
+	if err != nil {
+		return nil, err
 	}
 
 	// Las claves se validan ANTES de abrir la conexión: una clave mal formada es un
@@ -352,6 +400,12 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	signer, err := NewSigner(opts.Signing)
 	if err != nil {
 		return nil, err
+	}
+	if signer != nil && SigningKeyService(signer.KeyID()) != opts.Service {
+		return nil, &SigningKeyError{Message: fmt.Sprintf(
+			"Signing.KeyID = %q no es una clave de este servicio: DEBE ser %q. Quien verifica "+
+				"rechaza un evento firmado con la clave de otro (07-signing.md §5.2)",
+			signer.KeyID(), opts.Service+"-<n>")}
 	}
 	verifier, err := NewVerifier(opts.Signing, opts.Logger)
 	if err != nil {
@@ -369,38 +423,58 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	if metrics == nil {
 		metrics = NoMetrics{}
 	}
+	user := &userCode{logger: opts.Logger}
+	opts = user.isolate(opts)
+	labels := newTenantLabels(metrics, user)
+	metrics = labels
+	denials := newDenialHub(opts.Service, opts.Logger)
 
+	const reconnectWait = 1 * time.Second
 	natsOpts := []nats.Option{
 		nats.Name(opts.Service + "@" + opts.Environment),
 		nats.MaxReconnects(-1),
-		nats.ReconnectWait(1 * time.Second),
+		nats.ReconnectWait(reconnectWait),
 		nats.ReconnectJitter(500*time.Millisecond, 1*time.Second),
-		// RetryOnFailedConnect equivale al waitOnFirstConnect de Node: un servicio que
-		// arranca antes que el broker no debe morir en el primer intento.
-		nats.RetryOnFailedConnect(true),
+		// Inbox PRIVADO, siempre y no configurable: ver inboxPrefixFor. Rige también las peticiones de la
+		// API de JetStream y las entregas del pull.
+		nats.CustomInboxPrefix(inboxPrefix),
+		// NO se usa RetryOnFailedConnect: devuelve una conexión sin error ante una credencial rechazada, una CA
+		// que no firmó el certificado, un host fuera de los SAN, TLS exigido sin TLS y un mTLS sin certificado
+		// (medido). El bucle de la primera conexión es el de connectWhenAvailable. Lo que viene DESPUÉS de
+		// conectar, las reconexiones, sí es de la librería (MaxReconnects(-1)).
+		nats.RetryOnFailedConnect(false),
+		// Mientras reconecta no se guarda nada para después: un Publish que falla no puede salir luego (A-281).
+		nats.ReconnectBufSize(-1),
+		// Las denegaciones de permisos: la librería solo las entrega aquí (ver denials.go).
+		nats.ErrorHandler(denials.handle),
 
 		// flux_connection_state: 1 conectado, 0 desconectado, 2 reconectando
 		// — 08-observability.md §2.1. Sin estos callbacks el gauge valdría 1 hasta
 		// Close() y no diría nada, que es peor que no publicarlo.
-		nats.DisconnectErrHandler(func(*nats.Conn, error) {
+		nats.DisconnectErrHandler(func(c *nats.Conn, err error) {
+			if c.IsClosed() {
+				return // es Close
+			}
 			// Con MaxReconnects(-1) una caída SIEMPRE es "reconectando".
 			metrics.ConnectionState(StateReconnecting)
+			if opts.Logger != nil {
+				opts.Logger.Warn(fmt.Sprintf("[flux] se perdió la conexión con el broker (%v): reconectando", err))
+			}
 		}),
-		nats.ReconnectHandler(func(*nats.Conn) { metrics.ConnectionState(StateConnected) }),
+		nats.ReconnectHandler(func(c *nats.Conn) {
+			metrics.ConnectionState(StateConnected)
+			if opts.Logger != nil {
+				opts.Logger.Warn("[flux] conexión con el broker recuperada")
+			}
+		}),
 		nats.ClosedHandler(func(*nats.Conn) { metrics.ConnectionState(StateDisconnected) }),
 	}
-	switch {
-	case opts.Credentials.CredsFile != "":
-		natsOpts = append(natsOpts, nats.UserCredentials(opts.Credentials.CredsFile))
-	case opts.Credentials.Token != "":
-		natsOpts = append(natsOpts, nats.Token(opts.Credentials.Token))
-	case opts.Credentials.User != "":
-		natsOpts = append(natsOpts, nats.UserInfo(opts.Credentials.User, opts.Credentials.Password))
-	}
+	natsOpts = append(natsOpts, authOpts...)
+	natsOpts = append(natsOpts, tlsOpts...)
 
-	nc, err := nats.Connect(opts.Servers, natsOpts...)
+	nc, err := connectWhenAvailable(ctx, opts.Servers, natsOpts, reconnectWait, 500*time.Millisecond)
 	if err != nil {
-		return nil, fmt.Errorf("flux: no se pudo conectar a %q: %w", opts.Servers, err)
+		return nil, err
 	}
 
 	js, err := jetstream.New(nc)
@@ -410,7 +484,7 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 	}
 
 	metrics.ConnectionState(StateConnected)
-	return &Bus{
+	b := &Bus{
 		nc:            nc,
 		js:            js,
 		opts:          opts,
@@ -420,19 +494,64 @@ func Connect(ctx context.Context, opts ConnectOptions) (*Bus, error) {
 		verifier:      verifier,
 		validate:      validate,
 		metrics:       metrics,
+		labels:        labels,
+		denials:       denials,
+		closing:       make(chan struct{}),
 		subscriptions: make(map[*Subscription]struct{}),
 		ensured:       make(map[string]struct{}),
-	}, nil
+	}
+	b.state = newState(b)
+	b.rpc = newRPCClient(b)
+	return b, nil
 }
 
-// Connected informa si la conexión sigue viva. Expuesto para el healthcheck que
+// connectWhenAvailable espera a que el broker esté disponible pero NO espera lo que no va a cambiar.
+func connectWhenAvailable(ctx context.Context, servers string, opts []nats.Option, wait, jitter time.Duration) (*nats.Conn, error) {
+	var ultimo error
+	for cortes := 0; ; {
+		nc, err := nats.Connect(servers, opts...)
+		if err == nil {
+			return nc, nil
+		}
+		if rechazo := permanentConnectError(err, servers); rechazo != nil {
+			return nil, rechazo
+		}
+		if !esTransitorio(err) {
+			// Ni el broker que aún no está ni un rechazo que reconozcamos: un bucle sobre un error que no cambia
+			// es justo el servicio mudo que esta capa existe para evitar.
+			return nil, fmt.Errorf("flux: no se pudo conectar a %q: %w", servers, err)
+		}
+		ultimo = err
+		// Con jitter: mil servicios que esperan a un NATS que arranca no deben llamar a la vez — 03-delivery.md §6.
+		espera := wait + time.Duration(rand.Int63n(int64(jitter)+1))
+		if cortadaTrasConectar(err) && cortes < 10 {
+			cortes++
+			espera = 50 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("flux: no se pudo conectar a %q antes de que terminara el contexto (%v): %w",
+				servers, ultimo, ctx.Err())
+		case <-time.After(espera):
+		}
+	}
+}
+
+// Connected informa de si hay conexión AHORA: mientras se reconecta es false. Expuesto para el healthcheck que
 // exige 03-delivery.md §6.
 func (b *Bus) Connected() bool {
-	return b.nc != nil && !b.nc.IsClosed()
+	return b.nc != nil && b.nc.Status() == nats.CONNECTED
 }
 
-// Close detiene las suscripciones y drena la conexión.
+// Close para de forma ordenada (03-delivery.md §2.5, 11-request-reply.md §5.5): deja de pedir y de escuchar peticiones,
+// espera a los handlers en curso y a su `ack` —25 s como mucho—, devuelve con `nak` lo pedido sin empezar, incluido lo
+// que aún viaja, y cierra. Termina también con el broker caído.
+//
+// Las respuestas de `Respond` se esperan antes de cerrar la conexión: un `nc.Drain()` de la conexión entera con un
+// handler en vuelo pierde su respuesta (3 de 3, A-83).
 func (b *Bus) Close() error {
+	b.closeOnce.Do(func() { close(b.closing) })
+
 	b.mu.Lock()
 	subs := make([]*Subscription, 0, len(b.subscriptions))
 	for s := range b.subscriptions {
@@ -440,18 +559,50 @@ func (b *Bus) Close() error {
 	}
 	b.mu.Unlock()
 
+	// Primero dejan de pedir todos, y después se espera a los handlers con un tope común.
 	for _, s := range subs {
 		s.Unsubscribe()
 	}
+	watches := b.state.stopAll()
+	deadline, cancel := b.shutdownDeadline()
+	defer cancel()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() {
+		select {
+		case <-deadline:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	b.rpc.stopAll(ctx)
+	for _, s := range subs {
+		s.pull.wait(deadline)
+	}
+	for _, p := range watches {
+		p.wait(deadline)
+	}
+
+	// Lo pendiente de salir —acks y nak— llega al broker antes de cerrar. Sin conexión no hay a quién esperar, y
+	// Close deja además de reconectar.
+	var err error
+	if b.connected() {
+		if err = b.nc.FlushTimeout(2 * time.Second); err != nil {
+			err = fmt.Errorf("flux: al cerrar no se pudo confirmar que salieran los últimos ack: %w", err)
+		}
+	}
+	b.nc.Close()
 	b.metrics.ConnectionState(StateDisconnected)
-	// Drain y no Close: los acks pendientes no se pierden en silencio.
-	return b.nc.Drain()
+	return err
 }
 
 func (b *Bus) forget(s *Subscription) {
 	b.mu.Lock()
 	delete(b.subscriptions, s)
 	b.mu.Unlock()
+	if b.labels != nil {
+		b.labels.forget(s.Durable)
+	}
 }
 
 // ─── publish ─────────────────────────────────────────────────────────────────
@@ -476,6 +627,12 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 		o(&cfg)
 	}
 
+	// Antes de tocar la librería: sin conexión se espera un poco y se dice que NO se ha publicado — 03-delivery.md §6.
+	if !b.waitConnected(ctx, time.Now().Add(b.connectWait())) {
+		b.metrics.EventPublished(subject, PublishError)
+		return Event{}, notConnected(subject, ctx.Err())
+	}
+
 	if err := b.ensureStream(ctx, parsed.Domain); err != nil {
 		return Event{}, err
 	}
@@ -488,11 +645,25 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 	// UUIDv7: monotónico en el tiempo, así que ordenar por `id` dentro de un mismo
 	// `source` equivale a ordenar por instante de generación — útil al reconstruir
 	// historiales desde la DLQ (01-envelope.md §2.2).
-	id, err := uuid.NewV7()
-	if err != nil {
-		return Event{}, fmt.Errorf("flux: no se pudo generar el UUIDv7 del evento: %w", err)
+	var eventID string
+	if cfg.externalKey != nil {
+		// Un hecho importado de un sistema externo tiene un `id` DETERMINISTA (01-envelope.md §2.6.1).
+		if cfg.when.IsZero() {
+			return Event{}, &EnvelopeError{Message: "WithExternalKey exige WithEventTime: el instante del hecho EXTERNO, que es lo que " +
+				"hace estable el `id`. Con «ahora» cada reenvío del proveedor tendría su propio `id` y nadie podría deduplicarlo " +
+				"(01-envelope.md §2.6.1). Si el proveedor no da un instante, no hay `id` determinista: omite WithExternalKey y " +
+				"deduplica por una clave de negocio de `data`"}
+		}
+		if eventID, err = ExternalEventID(b.source, *cfg.externalKey, cfg.when); err != nil {
+			return Event{}, err
+		}
+	} else {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return Event{}, fmt.Errorf("flux: no se pudo generar el UUIDv7 del evento: %w", err)
+		}
+		eventID = id.String()
 	}
-	eventID := id.String()
 
 	inherited, hasContext := EventContextFrom(ctx)
 
@@ -573,6 +744,13 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 	if err != nil {
 		return Event{}, err
 	}
+	// El sitio de las extensiones dlq*: uno de 1 MiB exacto se publicaba y, si moría, no cabía en la DLQ.
+	if len(payload) > MaxEventBytes {
+		return Event{}, &EnvelopeError{Message: fmt.Sprintf(
+			"evento de %d bytes supera el límite de %d (1 MiB menos el sitio de las extensiones dlq*). Aplica claim-check: "+
+				"sube el contenido a almacenamiento de objetos y publica {uri, sha256, bytes} en su lugar (01-envelope.md §6).",
+			len(payload), MaxEventBytes)}
+	}
 
 	// WithMsgID pone la cabecera Nats-Msg-Id. Deduplica reintentos de PUBLICACIÓN
 	// dentro de duplicate_window: un publish que no recibe el ACK del broker por un
@@ -581,8 +759,24 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 	// NO deduplica reentregas de consumo. Un nak reentrega el mismo mensaje con el
 	// mismo Nats-Msg-Id y eso es correcto y deseado. Nunca sustituye a la
 	// idempotencia del consumidor — 03-delivery.md §3.
-	if _, err := b.js.Publish(ctx, subject, payload, jetstream.WithMsgID(event.ID)); err != nil {
+	//
+	// Bajo `guard`: un publish a un subject que la ACL no concede no devuelve error —el servidor descarta el
+	// mensaje y avisa aparte—, y esperaría el timeout de la API sin decir nada (06-security.md §3.7).
+	gctx, done := b.guard(ctx, subject)
+	err = b.publishUntilKnown(gctx, eventMsg(subject, payload, event.DataClassification), event.ID)
+	done()
+	if err != nil {
 		b.metrics.EventPublished(subject, PublishError)
+		if np := b.ttlNotProvisioned(err, StreamName(parsed.Domain), event.DataClassification); np != nil {
+			return Event{}, np
+		}
+		if pd := deniedCause(gctx); pd != nil {
+			return Event{}, pd
+		}
+		var re *RetryableError
+		if errors.As(err, &re) {
+			return Event{}, re
+		}
 		return Event{}, fmt.Errorf("flux: fallo al publicar en %q: %w", subject, err)
 	}
 	b.metrics.EventPublished(subject, PublishOK)
@@ -646,9 +840,15 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 
 	durable := cfg.durable
 	if durable == "" {
-		if durable, err = DurableName(b.opts.Service, subject); err != nil {
+		// Cada tenant, su consumidor: uno compartido se reparte los eventos.
+		if durable, err = DurableNameForTenant(b.opts.Service, subject, tenantFilter); err != nil {
 			return nil, err
 		}
+		label, err := DurableName(b.opts.Service, subject)
+		if err != nil {
+			return nil, err
+		}
+		b.labels.set(durable, label)
 	}
 	maxAckPending := cfg.maxAckPending
 	if maxAckPending == 0 {
@@ -661,38 +861,50 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		// ack_wait DEBE ser backoff[0]: JetStream lo sobrescribe con ese valor sin
 		// avisar. Ver 03-delivery.md §2.1 y CanonicalBackOff.
-		AckWait:       DefaultAckWait,
+		AckWait:       b.ackWait(),
 		MaxDeliver:    DefaultMaxDeliver,
-		BackOff:       CanonicalBackOff(),
+		BackOff:       b.backOff(),
 		MaxAckPending: maxAckPending,
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 		ReplayPolicy:  jetstream.ReplayInstantPolicy,
 	}
 
 	stream := StreamName(parsed.Domain)
-	consumer, err := b.js.CreateOrUpdateConsumer(ctx, stream, requested)
+	// El durable de un tenant existe solo si el manifiesto lo declara — 04-errors.md §5.
+	note := ""
+	if tenantFilter != "" && cfg.durable == "" {
+		note = fmt.Sprintf(" Esta suscripción filtra por el tenant %q y tiene su propio durable: decláralo en "+
+			"\"consumes\": [{ \"subject\": %q, \"tenants\": [%q] }], regenera la ACL y ejecuta `flux provision` "+
+			"(06-security.md §3.0).", tenantFilter, subject, tenantFilter)
+	}
+	// Info ANTES de crear: en producción el consumidor lo aprovisiona `flux provision`, y entonces el SDK no
+	// necesita permiso de creación (06-security.md §3.4). Si no existe y crearlo está denegado, es
+	// NOT_PROVISIONED y no un timeout. Uno que ya existe no se toca: si es de otro subject, lo rechaza
+	// assertConfigHonored (A-262).
+	consumer, effective, err := b.ensureConsumer(ctx, stream, requested)
 	if err != nil {
-		return nil, fmt.Errorf("flux: no se pudo crear el consumidor %q en %q: %w", durable, stream, err)
+		return nil, delTenant(err, note)
 	}
 
 	// El servidor no siempre devuelve lo que se le pide. Requisito L2.
-	info, err := consumer.Info(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("flux: no se pudo leer la config efectiva de %q: %w", durable, err)
-	}
-	if err := assertConfigHonored(durable, requested, info.Config); err != nil {
+	if err := assertConfigHonored(durable, requested, effective); err != nil {
 		return nil, err
+	}
+
+	// Un pull denegado no da error y deja un consumidor inerte que parece sano: `subscribe()` DEBE fallar
+	// (06-security.md §3.7). Antes de arrancar el consumo: si falla, no queda nada abierto.
+	if err := b.ensurePullAllowed(ctx, stream, durable); err != nil {
+		return nil, delTenant(err, note)
 	}
 
 	sub := &Subscription{Subject: subject, Durable: durable, bus: b}
 
-	consumeCtx, err := consumer.Consume(func(msg jetstream.Msg) {
-		b.dispatch(msg, subject, durable, handler, cfg)
-	})
+	sub.pull, err = b.startPuller(stream, durable, "la suscripción a "+subject,
+		func(stopped <-chan struct{}, m pulled) { b.dispatch(stopped, m, subject, durable, handler, cfg) },
+		func(c jetstream.ConsumerConfig) error { return assertConfigHonored(durable, requested, c) })
 	if err != nil {
 		return nil, fmt.Errorf("flux: no se pudo iniciar el consumo de %q: %w", durable, err)
 	}
-	sub.consume = consumeCtx
 
 	// Sondeo de num_pending. Sin él, flux_consumer_pending solo se alimenta de los
 	// metadatos de los mensajes entregados — y si el bucle muere dejan de llegar
@@ -754,6 +966,19 @@ func assertConfigHonored(durable string, requested, effective jetstream.Consumer
 		diffs = append(diffs, ConfigDifference{"backoff", requested.BackOff, effective.BackOff})
 	}
 
+	// Con otro filtro, el durable entrega el subject de otra suscripción y el propio no llega a nadie (A-262).
+	filtro := effective.FilterSubject
+	if filtro == "" && len(effective.FilterSubjects) == 1 {
+		filtro = effective.FilterSubjects[0]
+	}
+	if filtro != requested.FilterSubject || len(effective.FilterSubjects) > 1 {
+		var efectivo any = filtro
+		if len(effective.FilterSubjects) > 1 {
+			efectivo = effective.FilterSubjects
+		}
+		diffs = append(diffs, ConfigDifference{"filter_subject", requested.FilterSubject, efectivo})
+	}
+
 	// Invariante del protocolo, no solo del SDK: aunque el servidor haya devuelto lo
 	// mismo que se le pidió, ack_wait y backoff[0] tienen que coincidir. Si alguien
 	// cambia CanonicalBackOff y olvida DefaultAckWait, esto lo caza aquí y no en
@@ -788,7 +1013,8 @@ func equalDurations(a, b []time.Duration) bool {
 // No procede con un valor negativo —desactivado explícitamente— ni con el sumidero nulo:
 // sería una petición cada 15 s por consumidor para tirar el resultado.
 func (b *Bus) pendingPollInterval() time.Duration {
-	if _, mudo := b.metrics.(NoMetrics); mudo || b.metrics == nil {
+	sumidero := bareSink(b.metrics)
+	if _, mudo := sumidero.(NoMetrics); mudo || sumidero == nil {
 		return 0
 	}
 	switch {
@@ -840,9 +1066,11 @@ func pollPending(
 
 // ─── despacho ────────────────────────────────────────────────────────────────
 
-func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handler, cfg subscribeConfig) {
+func (b *Bus) dispatch(stopped <-chan struct{}, msg pulled, subject, durable string, handler Handler, cfg subscribeConfig) {
 	attempt := 1
+	var seq uint64
 	if md, err := msg.Metadata(); err == nil {
+		seq = md.Sequence.Stream
 		if md.NumDelivered > 0 {
 			attempt = int(md.NumDelivered)
 		}
@@ -858,7 +1086,7 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 	// handler nunca llega a verlo — 04-errors.md §1.3.
 	event, err := ParseEvent(msg.Data())
 	if err != nil {
-		b.handlePoison(subject, durable, msg, err)
+		b.handlePoison(stopped, subject, durable, msg, seq, attempt, err)
 		return
 	}
 
@@ -868,25 +1096,6 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 		_ = msg.Ack()
 		return
 	}
-
-	// WIP mientras el handler vive: resetea el temporizador de reentrega en el
-	// servidor y evita que el mismo evento se ejecute en concurrencia consigo mismo.
-	// Cada ack_wait/2 para que un ciclo perdido no agote el plazo — 03-delivery.md §2.1.
-	stopWIP := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(DefaultAckWait / 2)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopWIP:
-				return
-			case <-ticker.C:
-				// Un error aquí significa que el mensaje ya está resuelto.
-				_ = msg.InProgress()
-			}
-		}
-	}()
-	defer close(stopWIP)
 
 	// El contexto del evento entrante se inyecta aquí. En Node esto lo hace
 	// AsyncLocalStorage de forma implícita; en Go viaja en el ctx y la aplicación
@@ -902,23 +1111,24 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 
 	// La firma se comprueba ANTES de invocar al handler: si el evento fue manipulado, su
 	// payload puede ser perfectamente válido y aun así no venir del productor que dice
-	// — 07-signing.md §5.1. En modo warn, Check registra y devuelve nil.
+	// — 07-signing.md §5.1. En modo warn se acepta, pero SE CUENTA (§7.1).
 	inicio := time.Now()
-	handlerErr := b.verify(event)
+	avisoFirma, handlerErr := b.verify(event)
 	// L3 al consumir: el evento es sintácticamente válido pero incumple su contrato.
 	// Reintentarlo dará exactamente el mismo resultado, así que la clasificación correcta
 	// es PERMANENT — y la declara el propio error (validation.go), no la política del
 	// clasificador. Va DESPUÉS de la firma a propósito: si el evento fue manipulado, su
 	// payload puede validar perfectamente y aun así no ser del productor que dice.
 	if handlerErr == nil && b.opts.Validation.OnConsume && b.validate != nil {
-		handlerErr = b.validate.check(event, subject)
+		handlerErr = b.validate.checkRead(event, subject)
 	}
 	if handlerErr == nil {
 		handlerErr = b.invoke(ctx, handler, event, delivery)
 	}
 	if handlerErr == nil {
 		_ = msg.Ack()
-		b.metrics.EventConsumed(subject, durable, ConsumeOK)
+		// Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
+		b.metrics.EventConsumed(subject, durable, firmaODe(avisoFirma != "", ConsumeOK))
 		b.metrics.HandlerDuration(subject, durable, time.Since(inicio).Seconds())
 		return
 	}
@@ -964,15 +1174,16 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 		reason = DLQReasonRetryable // agotó los reintentos
 	}
 
-	if err := b.sendToDLQ(subject, event, durable, attempt, reason, c.Code+": "+handlerErr.Error()); err != nil {
-		// No se puede hacer más: si el term() se emitiera igualmente, el evento se
-		// perdería sin rastro. Se deja sin resolver para que JetStream lo reentregue.
-		b.logf(slog.LevelError, "no se pudo enrutar a la DLQ %s: %v — el mensaje se reentregará",
-			DLQSubject(subject), err)
+	// Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún sitio — 04-errors.md §3.1.
+	info := DLQInfo{Reason: reason, Attempts: attempt, Consumer: durable, Error: c.Code + ": " + handlerErr.Error()}
+	if !b.storeInDLQ(stopped, fmt.Sprintf("para %s (evento %s)", subject, event.ID), attempt, func(ctx context.Context) error {
+		return b.sendToDLQ(ctx, subject, event, seq, info)
+	}) {
 		return
 	}
 
-	b.metrics.EventConsumed(subject, durable, outcomeFor(reason, c.Code))
+	outcome := firmaODe(avisoFirma != "", outcomeFor(reason, c.Code))
+	b.metrics.EventConsumed(subject, durable, outcome)
 	b.metrics.EventDLQ(subject, durable, reason, c.Code)
 	b.metrics.HandlerDuration(subject, durable, time.Since(inicio).Seconds())
 
@@ -985,11 +1196,13 @@ func (b *Bus) dispatch(msg jetstream.Msg, subject, durable string, handler Handl
 }
 
 // verify aplica la política de firma, o nil si la extensión está apagada.
-func (b *Bus) verify(event Event) error {
+//
+// El código no vacío es un aviso del modo warn: el evento se acepta, pero hay que contarlo.
+func (b *Bus) verify(event Event) (aviso string, err error) {
 	if b.verifier == nil {
-		return nil
+		return "", nil
 	}
-	return b.verifier.Check(event)
+	return b.verifier.CheckCode(event)
 }
 
 // outcomeFor traduce el motivo de DLQ al valor de la etiqueta `outcome`.
@@ -1000,7 +1213,7 @@ func (b *Bus) verify(event Event) error {
 // enum cerrado de 04-errors.md §1.
 func outcomeFor(reason DLQReason, code string) ConsumeOutcome {
 	switch code {
-	case "MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY":
+	case "MISSING_SIGNATURE", "INVALID_SIGNATURE", "UNKNOWN_SIGNING_KEY", "SIGNING_KEY_MISMATCH":
 		return ConsumeInvalidSignature
 	// Mismo motivo con la validación L3: "este consumidor rechaza el evento" y "el
 	// productor publica payloads que violan su contrato" son dos incidentes con dos
@@ -1019,6 +1232,14 @@ func outcomeFor(reason DLQReason, code string) ConsumeOutcome {
 	}
 }
 
+// firmaODe: en `warn`, `invalid_signature` ocupa el sitio del resultado.
+func firmaODe(aviso bool, outcome ConsumeOutcome) ConsumeOutcome {
+	if aviso {
+		return ConsumeInvalidSignature
+	}
+	return outcome
+}
+
 // invoke aísla el pánico del handler.
 //
 // No existe en el SDK de Node porque una excepción de JavaScript ya es un error
@@ -1035,7 +1256,7 @@ func (b *Bus) invoke(ctx context.Context, handler Handler, event Event, d Delive
 	return handler(ctx, event, d)
 }
 
-func (b *Bus) handlePoison(subject, durable string, msg jetstream.Msg, err error) {
+func (b *Bus) handlePoison(stopped <-chan struct{}, subject, durable string, msg pulled, seq uint64, attempt int, err error) {
 	if b.opts.OnPoison != nil {
 		b.opts.OnPoison(PoisonInfo{Subject: subject, Err: err, Raw: msg.Data()})
 	}
@@ -1044,90 +1265,15 @@ func (b *Bus) handlePoison(subject, durable string, msg jetstream.Msg, err error
 	if errors.As(err, &pe) && pe.Code != "" {
 		code = pe.Code
 	}
-	b.metrics.EventConsumed(subject, durable, ConsumePoison)
-	b.metrics.EventDLQ(subject, durable, DLQReasonPoison, code)
 	b.logf(slog.LevelError, "POISON en %s: %v", subject, err)
-	if dlqErr := b.sendRawToDLQ(subject, msg.Data(), durable, err.Error()); dlqErr != nil {
-		b.logf(slog.LevelError, "no se pudo enrutar el POISON a la DLQ: %v", dlqErr)
+	if !b.storeInDLQ(stopped, fmt.Sprintf("el POISON de %s (secuencia %d)", subject, seq), attempt, func(ctx context.Context) error {
+		return b.sendRawToDLQ(ctx, subject, msg.Data(), seq, attempt, durable, err.Error())
+	}) {
 		return // sin term(): mejor reentregar que perder el cuerpo sin rastro
 	}
+	b.metrics.EventConsumed(subject, durable, ConsumePoison)
+	b.metrics.EventDLQ(subject, durable, DLQReasonPoison, code)
 	_ = msg.Term()
-}
-
-// sendToDLQ publica el CloudEvent original íntegro más las extensiones dlq*.
-func (b *Bus) sendToDLQ(subject string, event Event, consumer string, attempts int, reason DLQReason, errText string) error {
-	dlqEvent := ToDLQEvent(event, DLQInfo{
-		Reason: reason, Attempts: attempts, Consumer: consumer, Error: errText,
-	})
-	payload, err := Serialize(dlqEvent)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	// El msgID incluye el consumidor: dos consumidores distintos del mismo evento
-	// producen dos entradas de DLQ, y son dos hechos distintos.
-	_, err = b.js.Publish(ctx, DLQSubject(subject), payload,
-		jetstream.WithMsgID("dlq-"+event.ID+"-"+consumer))
-	return err
-}
-
-// sendRawToDLQ guarda un mensaje ininterpretable.
-//
-// Un POISON no tiene CloudEvent que preservar, así que se envuelve el cuerpo crudo en
-// un envelope sintético del dominio `system`. Es la única excepción a la regla de "el
-// mensaje de DLQ es el original íntegro": no había original que preservar.
-func (b *Bus) sendRawToDLQ(subject string, raw []byte, consumer, errText string) error {
-	id, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-	eventID := id.String()
-	now := FormatTime(time.Now())
-
-	// El base64 se recorta para que el envelope quepa en 1 MiB con margen para el
-	// resto de atributos.
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	if len(encoded) > 700_000 {
-		encoded = encoded[:700_000]
-	}
-	data, err := marshalNoHTMLEscape(map[string]any{
-		"originalSubject": subject,
-		"rawBase64":       encoded,
-		"rawBytes":        len(raw),
-	})
-	if err != nil {
-		return err
-	}
-
-	envelope := Event{
-		SpecVersion:        SpecVersion,
-		ID:                 eventID,
-		Source:             b.source,
-		Type:               "com.flux.system.poison.capturado.v1",
-		Time:               now,
-		DataContentType:    DataContentType,
-		DataSchema:         "https://schemas.internal/system/poison/capturado/1.0.0.json",
-		CorrelationID:      eventID,
-		TenantID:           "system",
-		ProducerVersion:    b.opts.Version,
-		DataClassification: ClassificationInternal,
-		DLQReason:          DLQReasonPoison,
-		DLQAttempts:        1,
-		DLQConsumer:        consumer,
-		DLQError:           truncateRunes(errText, 1024),
-		DLQTime:            now,
-		Data:               data,
-	}
-	payload, err := Serialize(envelope)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, err = b.js.Publish(ctx, DLQSubject(subject), payload,
-		jetstream.WithMsgID("poison-"+eventID))
-	return err
 }
 
 // ─── provisión de streams ────────────────────────────────────────────────────
@@ -1137,8 +1283,8 @@ func (b *Bus) ensureStream(ctx context.Context, domain string) error {
 		Name:     StreamName(domain),
 		Subjects: []string{domain + ".>"},
 		Storage:  jetstream.FileStorage,
-		// LimitsPolicy: el stream retiene por edad, no hasta que alguien consuma. Un
-		// consumidor lento no debe poder hacer crecer el disco sin límite.
+		// LimitsPolicy: el stream retiene por edad, no hasta que alguien consuma. Un consumidor lento no debe
+		// poder hacer crecer el disco sin límite.
 		Retention: jetstream.LimitsPolicy,
 		Discard:   jetstream.DiscardOld,
 		MaxAge:    StreamMaxAge,
@@ -1160,12 +1306,13 @@ func (b *Bus) ensureDLQStream(ctx context.Context, domain string) error {
 	})
 }
 
-// ensure crea el stream si no existe, y si existe lo deja tal cual.
+// ensure comprueba que el stream existe y, solo si NO existe, lo crea.
 //
-// No se usa CreateOrUpdateStream a propósito: un SDK que actualiza streams ajenos en
-// cada arranque puede pisar en silencio la configuración que puso el equipo de
-// plataforma (replicas, límites, mirrors). En producción los streams los provisiona
-// infraestructura; esto es una comodidad de desarrollo.
+// No se usa CreateOrUpdateStream a propósito: un SDK que actualiza streams ajenos en cada arranque puede
+// pisar en silencio la configuración que puso el equipo de plataforma (replicas, límites, mirrors). En
+// producción los streams los provisiona infraestructura (`flux provision`); crearlos aquí es una comodidad
+// de desarrollo. Si crearlo está denegado, es NOT_PROVISIONED; si ni siquiera se puede CONSULTAR, es
+// PERMISSION_DENIED: no se sabe si falta (04-errors.md §5).
 //
 // Replicas se deja sin fijar: la spec pide 3, pero un cluster de un solo nodo —el
 // docker-compose de desarrollo— rechazaría la creación.
@@ -1177,19 +1324,129 @@ func (b *Bus) ensure(ctx context.Context, name string, cfg jetstream.StreamConfi
 	}
 	b.mu.Unlock()
 
-	_, err := b.js.Stream(ctx, name)
-	if errors.Is(err, jetstream.ErrStreamNotFound) {
-		if _, err = b.js.CreateStream(ctx, cfg); err != nil &&
-			!errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+	// La consulta bajo `guard`: con una ACL sin `STREAM.INFO` la librería no devuelve error, espera su timeout.
+	gctx, done := b.guard(ctx, "$JS.API.STREAM.INFO."+name)
+	_, err := b.js.Stream(gctx, name)
+	done()
+	switch {
+	case err == nil:
+	case errors.Is(err, jetstream.ErrStreamNotFound):
+		// Solo «no existe» autoriza a crearlo. Antes cualquier fallo de la consulta —un permiso denegado,
+		// un JetStream apagado— caía en la creación, y el error que llegaba era el de crear.
+		cctx, cdone := b.guard(ctx, "$JS.API.STREAM.CREATE."+name)
+		err = b.createStream(cctx, cfg)
+		cdone()
+		if pd := deniedCause(cctx); pd != nil {
+			return newNotProvisioned(ResourceStream, name, "", b.opts.Service, pd.Subject, "", pd)
+		}
+		if err != nil {
 			return fmt.Errorf("flux: no se pudo crear el stream %q: %w", name, err)
 		}
-	} else if err != nil {
+	default:
+		if pd := deniedCause(gctx); pd != nil {
+			return pd
+		}
 		return fmt.Errorf("flux: no se pudo consultar el stream %q: %w", name, err)
 	}
 
 	b.mu.Lock()
 	b.ensured[name] = struct{}{}
 	b.mu.Unlock()
+	return nil
+}
+
+// ensureConsumer toma el consumidor durable si existe y, solo si no existe, lo crea.
+//
+// Se pregunta ANTES de crear: en producción lo aprovisiona `flux provision`, y entonces el SDK no necesita
+// permiso de creación. Intentar crear primero provocaba una denegación espuria en cada arranque (una
+// `Publish Violation` en el log del servidor, que es una señal de alerta: una por arranque la vuelve ruido y
+// tapa las reales) y obligaba a conceder `CONSUMER.CREATE` a quien no lo usa nunca (06-security.md §3.4).
+// Que el consumidor ya exista con otra config no es un error de aquí: lo decide assertConfigHonored.
+//
+// Si no existe y crearlo está DENEGADO, no es un fallo de red ni un timeout: es que nadie lo aprovisionó —
+// NOT_PROVISIONED—. Si ni siquiera se puede consultar, es PERMISSION_DENIED.
+func (b *Bus) ensureConsumer(ctx context.Context, stream string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, jetstream.ConsumerConfig, error) {
+	durable := cfg.Durable
+	gctx, done := b.guard(ctx, "$JS.API.CONSUMER.INFO."+stream+"."+durable)
+	c, err := b.js.Consumer(gctx, stream, durable)
+	done()
+	switch {
+	case err == nil:
+		return c, c.CachedInfo().Config, nil
+	case errors.Is(err, jetstream.ErrStreamNotFound):
+		return nil, cfg, newNotProvisioned(ResourceStream, stream, "", b.opts.Service,
+			"$JS.API.CONSUMER.INFO."+stream+"."+durable, "", err)
+	case !errors.Is(err, jetstream.ErrConsumerNotFound):
+		if pd := deniedCause(gctx); pd != nil {
+			return nil, cfg, pd
+		}
+		return nil, cfg, fmt.Errorf("flux: no se pudo consultar el consumidor %q de %q: %w", durable, stream, err)
+	}
+
+	// `CONSUMER.CREATE.<stream>.<durable>.<filtro>`: la librería compone el subject, con el filtro detrás.
+	prefijo := "$JS.API.CONSUMER.CREATE." + stream + "." + durable
+	cctx, cdone := b.guardMatch(ctx, func(d denial) bool {
+		return d.op == "publish" && (d.subject == prefijo || strings.HasPrefix(d.subject, prefijo+"."))
+	})
+	c, err = b.js.CreateConsumer(cctx, stream, cfg)
+	cdone()
+	if pd := deniedCause(cctx); pd != nil {
+		return nil, cfg, newNotProvisioned(ResourceConsumer, durable, stream, b.opts.Service, pd.Subject, "", pd)
+	}
+	if err != nil {
+		// Otra instancia del servicio pudo crearlo entre la pregunta y la creación.
+		if c2, err2 := b.js.Consumer(ctx, stream, durable); err2 == nil {
+			return c2, c2.CachedInfo().Config, nil
+		}
+		return nil, cfg, fmt.Errorf("flux: no se pudo crear el consumidor %q en %q: %w", durable, stream, err)
+	}
+	return c, c.CachedInfo().Config, nil
+}
+
+// pullProbeTimeout es cuánto espera la sonda del permiso de pull antes de darse por no concluyente. Una
+// respuesta o una denegación llegan en ~0,3 ms; 2 s solo se agotan con un broker que no contesta, y entonces
+// el SDK sigue —no poder comprobar un permiso no es lo mismo que no tenerlo— y avisa por el Logger.
+const pullProbeTimeout = 2 * time.Second
+
+// ensurePullAllowed comprueba que el servicio PUEDE pedir mensajes de su consumidor, o falla con
+// PERMISSION_DENIED nombrando el subject denegado.
+//
+// Por qué una sonda y no mirar el primer pull de la librería: un pull denegado no da error. El servidor
+// descarta el mensaje y manda un `-ERR` aparte (A-20, A-28), y `nats.go` lo entrega a un goroutine que corre
+// DESPUÉS: tras un `Flush()` la denegación aún no se había notificado en 180 de 2 000 intentos. Lo
+// determinista es no depender del pull de la librería: se pregunta lo mismo sobre EL MISMO subject
+// (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<durable>`) con una petición propia y se compite su respuesta con la
+// denegación. El cuerpo es un JSON truncado, `{`, a propósito: el servidor lo contesta `400 Bad Request` al
+// instante, sin apuntar la petición como pendiente y sin sacar ningún mensaje del consumidor —cualquier pull
+// válido podría llevarse uno, que quedaría sin ack hasta `ack_wait`—. Medido contra nats-server 2.14.5: `400
+// Bad Request - unexpected end of JSON input` en ~0,3 ms. Lo único que importa es que NO sea una denegación.
+func (b *Bus) ensurePullAllowed(ctx context.Context, stream, durable string) error {
+	subject := "$JS.API.CONSUMER.MSG.NEXT." + stream + "." + durable
+	gctx, done := b.guard(ctx, subject)
+	defer done()
+	pctx, cancel := context.WithTimeout(gctx, pullProbeTimeout)
+	defer cancel()
+	msg, err := b.nc.RequestWithContext(pctx, subject, []byte("{"))
+	if pd := deniedCause(gctx); pd != nil {
+		return newPermissionDenied(b.opts.Service, "publish", pd.Subject, fmt.Sprintf(
+			"Es el permiso de PEDIR MENSAJES del consumidor %q del stream %q: sin él el consumidor se quedaría "+
+				"inerte, sin recibir nada y sin ningún error, y por eso Subscribe falla al arrancar y no en silencio. "+
+				"Se concede exacto por durable (06-security.md §3.4, §3.7).", durable, stream), nil)
+	}
+	if err == nil && msg.Header.Get("Status") == "400" {
+		return nil
+	}
+	if b.opts.Logger != nil {
+		motivo := "sin respuesta"
+		if err != nil {
+			motivo = err.Error()
+		} else {
+			motivo = "respuesta " + msg.Header.Get("Status")
+		}
+		b.logf(slog.LevelWarn, "no se pudo comprobar el permiso de pull de %s en %s: la sonda no obtuvo el 400 esperado (%s). "+
+			"Si la ACL no concede %s, el consumidor se quedará inerte y solo lo dirá este logger",
+			durable, stream, motivo, subject)
+	}
 	return nil
 }
 

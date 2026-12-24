@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$comment": "Constantes verificables del flux Event Protocol v1. Pensado para que un agente o un generador de código VALIDE en vez de recordar. La prosa normativa vive en specification/ y llms-full.txt; si algo diverge, manda la prosa.",
   "protocol": "flux",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "specUrl": "https://raw.githubusercontent.com/charlessonamericantrading/flux/main/llms-full.txt",
   "envelope": "CloudEvents/1.0",
   "transport": "nats-jetstream",
@@ -14,12 +14,19 @@
     "subject": {
       "format": "<dominio>.<agregado>.v<major>.<evento>",
       "tokens": 4,
-      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]*\\.[a-z0-9]+(-[a-z0-9]+)*$",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$",
       "rules": {
         "dominio": "sustantivo plural, kebab-case",
         "agregado": "sustantivo singular, kebab-case",
-        "major": "literal 'v' + entero >= 1",
+        "major": "literal 'v' + entero de 1 a 4 digitos, >= 1 y sin ceros a la izquierda (v1...v9999)",
         "evento": "verbo en pasado, kebab-case"
+      },
+      "majorVersion": {
+        "minDigits": 1,
+        "maxDigits": 4,
+        "max": 9999,
+        "leadingZeros": false,
+        "$comment": "La version mayor son de 1 a 4 digitos: v1...v9999 (02-naming.md §1). Sin tope, Node escribia `v100000000000000000000` en el type (el numero pasaba por `Number`) y Rust rechazaba lo que no cupiese en un `u32`: el mismo subject, dos veredictos. Cada patron de este fichero que lleva la version (subject, type, estado, operacion, ACL) lleva el tope `[1-9][0-9]{0,3}`; check-protocol-json.mjs lo comprueba en todos. Los ejemplos `valid`/`invalid` de abajo NO incluyen v10000; cada SDK lo prueba en su propio test (`v9999` se acepta, `v99999` y `v10000` se rechazan). Los siete SDKs llevan el tope en su patron de subject (Python, Go, Java, .NET y PHP solo ahi: el resto de lo decidido al medir Node contra Rust esta pendiente en esos cinco, Fase 6)."
       },
       "valid": [
         "pedidos.pedido.v1.creado",
@@ -33,7 +40,7 @@
     },
     "type": {
       "format": "com.flux.<dominio>.<agregado>.<evento>.v<major>",
-      "pattern": "^com\\.flux\\.[a-z0-9-]+\\.[a-z0-9-]+\\.[a-z0-9-]+\\.v[1-9][0-9]*$",
+      "pattern": "^com\\.flux\\.[a-z0-9-]+\\.[a-z0-9-]+\\.[a-z0-9-]+\\.v[1-9][0-9]{0,3}$",
       "derivedFromSubject": true,
       "$comment": "Transformacion mecanica y biyectiva con el subject. El SDK la calcula; nunca se pide al desarrollador."
     },
@@ -53,11 +60,22 @@
         "/",
         "\\",
         " "
-      ]
+      ],
+      "statePattern": "^STATE_[A-Z0-9_]+$",
+      "advisories": {
+        "name": "SYS_ADVISORIES",
+        "subjects": [
+          "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>"
+        ],
+        "maxAge": "90d",
+        "createdBy": "flux provision",
+        "spec": "specification/02-naming.md §3.4",
+        "$comment": "El aviso de que un mensaje agoto max_deliver es core NATS: sin un stream que lo guarde desaparece, y con el la unica senal de un evento abandonado (A-270)."
+      }
     },
     "durableConsumer": {
-      "format": "<servicio>__<subject con . sustituido por _>",
-      "pattern": "^[a-z0-9-]+__[a-z0-9_]+$",
+      "format": "<servicio>__<subject con . y - sustituidos por _>[__<tenant con - sustituido por _>]",
+      "pattern": "^[a-z0-9-]+__[a-z0-9_]+(__R(0|[1-9][0-9]{0,2}))?$",
       "example": "facturacion-api__pedidos_pedido_v1_creado",
       "forbiddenChars": [
         ".",
@@ -66,7 +84,14 @@
         "/",
         "\\",
         " "
-      ]
+      ],
+      "tenantSuffix": {
+        "when": "la suscripcion filtra por tenant (09-multitenancy.md §3) y no se da un durable explicito",
+        "tenantPattern": "state.tenant.pattern",
+        "tenantMaxLength": 64,
+        "example": "facturacion-api__pedidos_pedido_v1_creado__acme",
+        "$comment": "Un durable compartido REPARTE los mensajes (A-47). Sin el sufijo, dos copias de un servicio, una por tenant, confirman y descartan lo que era de la otra: 24 de 100 eventos perdidos sin error (A-261). El SDK DEBE comprobar ademas que el filter_subject de un durable existente es el subject pedido (A-262)."
+      }
     },
     "dlqSubject": {
       "rule": "prefix",
@@ -81,6 +106,27 @@
     "service": {
       "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
       "$comment": "NATS aceptaria un durable como FacturacionAPI__pedidos_… sin error. El SDK DEBE validar el nombre de servicio en connect(), o el incumplimiento del patron de durableConsumer solo se descubre al parsear nombres en una herramienta."
+    },
+    "reservedDomains": {
+      "names": [
+        "dlq",
+        "state",
+        "rpc",
+        "system"
+      ],
+      "errorCode": "RESERVED_DOMAIN",
+      "spec": "specification/02-naming.md §1.3",
+      "appliesTo": [
+        "publish",
+        "subscribe",
+        "put",
+        "get",
+        "delete",
+        "watch",
+        "manifest",
+        "schemas"
+      ],
+      "$comment": "Cada nombre es un espacio de nombres del protocolo y un dominio con ese nombre colisiona con el EN EL BROKER: con STATE_CLIENTES (state.clientes.>) creado, EVT_STATE (state.>) falla con 'subjects overlap with an existing stream' (err 10065), y lo mismo EVT_DLQ (dlq.>) junto a DLQ_PEDIDOS (dlq.pedidos.>) — A-43. dlq no estaba reservado en v1.0 y deberia. publish() NO PUEDE escribir en state., rpc. ni dlq.: un evento ahi no pasaria por el chequeo de secuencia del estado (A-45)."
     }
   },
   "cloudevents": {
@@ -93,7 +139,9 @@
         "type": "string",
         "format": "uuid",
         "uuidVersion": 7,
-        "generatedBy": "sdk"
+        "generatedBy": "sdk",
+        "deterministicWhenImported": "edge.externalId",
+        "$commentDeterministic": "Un hecho importado de un sistema externo (un webhook de un tercero) lleva un id DETERMINISTA: UUIDv7 con los ms del hecho externo y 74 bits de SHA-256(source|clave externa). Es un UUIDv7 valido y siempre el mismo. specification/01-envelope.md §2.6.1."
       },
       "source": {
         "type": "string",
@@ -113,6 +161,19 @@
         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
         "precision": "exactly-3-decimals",
         "generatedBy": "sdk",
+        "builderInput": {
+          "accepts": "rfc3339-date-time",
+          "normalizesTo": "exactly-3-decimals-and-Z-in-UTC",
+          "fractionBeyondMillis": "truncated",
+          "rejectsLeapSecond": true,
+          "yearRangeUtc": [
+            0,
+            9999
+          ],
+          "invalidCode": "WRONG_ATTRIBUTE_TYPE",
+          "invalidCodeInRpc": "INVALID_RPC_CALL",
+          "spec": "specification/01-envelope.md §2.2"
+        },
         "$comment": "Instante en que OCURRIO el hecho, no el de publicacion. EXACTAMENTE 3 decimales y sufijo Z: los formateadores ISO por defecto divergen (Go RFC3339Nano recorta ceros -> .41Z; Python isoformat da microsegundos y +00:00). Un SDK DEBE formatear explicitamente."
       },
       "datacontenttype": {
@@ -189,7 +250,10 @@
       },
       "dlqerror": {
         "type": "string",
-        "dlqOnly": true
+        "dlqOnly": true,
+        "maxBytes": 1024,
+        "truncation": "utf8-bytes-never-split-a-character",
+        "$comment": "1024 BYTES UTF-8 como maximo, cortado sin partir un caracter (04-errors.md §3). Node contaba 1024 unidades UTF-16 (2693 bytes con 1500 «é»), Rust 1024 bytes, Python puntos de codigo y Go runas: el mismo evento muerto no tenia los mismos bytes en la DLQ. No se anade `…`. Vectores `ajuste-dlqerror-*`."
       },
       "dlqtime": {
         "type": "string",
@@ -255,6 +319,27 @@
         "description": "Contador monotonico. Habilita handlers insensibles al orden via 'WHERE aggregate_version < $n'."
       }
     },
+    "canonicalForm": {
+      "spec": "specification/01-envelope.md §4.1",
+      "reference": "ecmascript-json-stringify-with-literal-utf8",
+      "insignificantWhitespace": false,
+      "keyOrder": "as-given-repeated-key-keeps-first-position-and-last-value",
+      "escapedCharacters": [
+        "\"",
+        "\\",
+        "U+0000-U+001F"
+      ],
+      "numbers": "untouched",
+      "notPortable": [
+        "integer-outside-2^53-1",
+        "float-or-exponent-notation",
+        "array-index-like-key",
+        "lone-utf16-surrogate",
+        "nesting-over-128",
+        "number-outside-double-range"
+      ],
+      "$comment": "La forma canonica de `data` es la de JSON.stringify de Node con UTF-8 literal; los constructores reescriben `data` a ella (Rust ya no lo guarda como texto crudo). Los numeros NO se tocan (01-envelope.md §2.5), y los que un lenguaje escribe de otra manera —enteros fuera de ±(2^53−1), flotantes, exponentes, -0— no tienen forma comun: el dinero va en enteros. Vectores `ajuste-data-*`."
+    },
     "encoding": "utf-8-literal",
     "$commentEncoding": "UTF-8 con no-ASCII LITERAL, sin escapes de la forma backslash-u-XXXX. El encoder por defecto de System.Text.Json escapa todo lo no-ASCII, asi que un payload en espanol producido por .NET no coincide byte a byte con Node/Go. Requiere JavaScriptEncoder.UnsafeRelaxedJsonEscaping."
   },
@@ -275,7 +360,37 @@
     "replayPolicy": "instant",
     "totalTimeToDlqSeconds": 3090,
     "$comment": "maxDeliver 6 = 1 entrega inicial + 5 reintentos, uno por entrada de backoffMs. TRAMPA VERIFICADA contra NATS 2.14.5: el servidor SOBRESCRIBE ack_wait con backoff[0] sin avisar y devuelve una config distinta de la enviada. Por eso backoffMs[0] == ackWaitSeconds == 30s: backoff[0] ES el presupuesto de duracion del handler. Un backoff[0] de 1s daria ack_wait de 1s y reentrega concurrente en cualquier handler que toque una BD. El SDK DEBE verificar la config devuelta por el servidor y fallar si difiere.",
-    "totalTimeToDlqNote": "Limite INFERIOR = sum(backoffMs), cuando el handler falla rapido. El limite superior anade hasta un ackWait (30s) por intento si el handler agota el plazo en vez de fallar: ~54 min."
+    "totalTimeToDlqNote": "Limite INFERIOR = sum(backoffMs), cuando el handler falla rapido. El limite superior anade hasta un ackWait (30s) por intento si el handler agota el plazo en vez de fallar: ~54 min.",
+    "pull": {
+      "maxBatch": 100,
+      "targetBatchMs": 1000,
+      "initialBatch": 1,
+      "lostRequestDetectedWithinMs": 15000,
+      "wipCovers": "every-message-held-by-the-client",
+      "reopenWhenConsumerMissing": true,
+      "spec": "specification/03-delivery.md §2.3",
+      "$comment": "ack_wait corre desde que el mensaje sale del broker. Pedir 100 y procesar de uno en uno reentregaba lo que esperaba en el cliente: 60 eventos con un handler de 0,8 s dieron 83 ejecuciones (A-264)."
+    },
+    "startFrom": {
+      "values": [
+        "all",
+        "new"
+      ],
+      "default": "all",
+      "declaredIn": "manifest consumes[].from",
+      "spec": "specification/03-delivery.md §2.4",
+      "$comment": "Un durable NUEVO con all recibe toda la historia del stream (hasta 30 dias). Quien actua (correos, cobros) empieza en new."
+    },
+    "shutdown": {
+      "order": [
+        "stop-pulling",
+        "wait-running-handler-and-its-ack",
+        "nak-held-messages",
+        "close-connection"
+      ],
+      "maxWaitMs": 25000,
+      "spec": "specification/03-delivery.md §2.5"
+    }
   },
   "stream": {
     "event": {
@@ -284,14 +399,16 @@
       "maxAge": "30d",
       "replicas": 3,
       "discard": "old",
-      "duplicateWindow": "2m"
+      "duplicateWindow": "2m",
+      "allowMsgTtl": true
     },
     "dlq": {
       "storage": "file",
       "retention": "limits",
       "maxAge": "90d",
       "replicas": 3,
-      "discard": "old"
+      "discard": "old",
+      "allowMsgTtl": true
     },
     "duplicateWindowScope": "publish-only",
     "$comment": "duplicateWindow NO deduplica reentregas de consumo. Solo descarta publicaciones repetidas con el mismo Nats-Msg-Id dentro de la ventana. Nunca sustituye a la idempotencia del consumidor.",
@@ -303,6 +420,35 @@
   "publish": {
     "requiredHeaders": {
       "Nats-Msg-Id": "<id del CloudEvent>"
+    },
+    "maxEventBytes": 1040384,
+    "$commentMaxEventBytes": "1 MiB menos 8 KiB: el sitio de las extensiones dlq*. Un evento de 1 MiB exacto se publicaba y luego no cabia en la DLQ (A-268).",
+    "connectWaitMs": 5000,
+    "lostAckRepeatMaxMs": 60000,
+    "outcomes": {
+      "notConnected": "NOT_CONNECTED",
+      "unknown": "PUBLISH_UNKNOWN",
+      "spec": "specification/03-delivery.md §6",
+      "$comment": "Un publish() que falla NO ha publicado; la unica excepcion es PUBLISH_UNKNOWN. lostAckRepeatMaxMs es la mitad de duplicate_window (A-267)."
+    },
+    "ttlHeader": {
+      "name": "Nats-TTL",
+      "unit": "seconds",
+      "byClassification": {
+        "confidential": 604800,
+        "restricted": 86400
+      },
+      "appliesTo": [
+        "event",
+        "dlq"
+      ],
+      "notAppliedTo": [
+        "state"
+      ],
+      "whenStreamRejectsIt": "NOT_PROVISIONED",
+      "serverErrorCode": 10166,
+      "spec": "specification/06-security.md §5",
+      "$comment": "security.retentionByClassification no lo aplicaba nada: un stream tiene un solo max_age. Sin la cabecera NO se publica (A-260)."
     }
   },
   "errors": {
@@ -380,6 +526,370 @@
       "recognizedRetryable": 6,
       "unknown": 2,
       "permanent": 1
+    },
+    "codePattern": "^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$",
+    "codes": {
+      "$comment": "Codigos de error ESTABLES de las capacidades opcionales (specification/04-errors.md §5). El codigo agrupa el panel (flux_events_dlq_total{code}) y encabeza dlqerror, asi que la aplicacion NO puede sustituirlo. Cada uno declara su capacidad: scripts/check-sdk-codes.mjs comprueba que todo SDK que la declara (capabilities.sdks) lo contiene en su codigo. Los codigos de la firma estan en signing.poisonCodes. Los tres con phase=connect son los de connect() (04-errors.md §5.3, security.sdk.firstConnect.stableCodes): los dos SDKs que declaran security los emiten, y todos son PERMANENT. Los siete codigos de la capacidad state (specification/04-errors.md §6) son una lista CERRADA: un caso que no encaje en ninguno es un hueco de la spec, no un codigo nuevo que cada SDK inventa. Los SEIS codigos de la capacidad rpc (specification/04-errors.md §7) son una lista CERRADA: un caso que no encaje en ninguno es un hueco de la spec, no un codigo nuevo que cada SDK inventa. Los que un SDK de rpc REUTILIZA sin definirlos aqui: INVALID_SCHEMA, RESERVED_DOMAIN, PERMISSION_DENIED, INVALID_DATACLASSIFICATION, los de la firma (signing.poisonCodes) y los del sobre (01-envelope.md §3.1).",
+      "NOT_PROVISIONED": {
+        "class": "permanent",
+        "capability": "security",
+        "spec": "specification/04-errors.md §5",
+        "emittedWhen": "el stream o el consumidor durable NO existe y el broker deniega crearlo",
+        "onlyAfterCheckingItIsMissing": true,
+        "$commentCheck": "La senal medida es una PAREJA: crear -> denegado e info -> no existe (specification/06-security.md §3.6). Un CREATE denegado sobre un recurso que existe NO es un error: el SDK sigue con la consulta. Decir 'no esta aprovisionado' de algo que si lo esta manda a quien opera a buscar donde no es.",
+        "messageMustName": [
+          "resource",
+          "deniedSubject"
+        ],
+        "messageMustPointTo": [
+          "flux provision"
+        ],
+        "tenantDurableMessageMustSay": "security.manifest.consumes.tenants"
+      },
+      "PERMISSION_DENIED": {
+        "class": "permanent",
+        "capability": "security",
+        "spec": "specification/04-errors.md §5",
+        "emittedWhen": "el broker deniega una operacion por permisos y no es el caso de NOT_PROVISIONED: ni siquiera se puede consultar el recurso, se publica en un subject que la ACL no concede, o se deniega una suscripcion",
+        "messageMustName": [
+          "operation",
+          "deniedSubject"
+        ],
+        "messageMustPointTo": [
+          "specification/06-security.md §3"
+        ],
+        "tenantDurableMessageMustSay": "security.manifest.consumes.tenants"
+      },
+      "CONNECTION_REJECTED": {
+        "class": "permanent",
+        "capability": "security",
+        "spec": "specification/04-errors.md §5.3",
+        "phase": "connect",
+        "emittedWhen": "el broker CONTESTO y rechazo la PRIMERA conexion por algo que esperar no arregla: reason=auth (rechazo las credenciales) o reason=tls (el certificado del servidor no verifica, o se exigio TLS y no lo ofrece, o exige mTLS y no se presento certificado de cliente)",
+        "reasons": [
+          "auth",
+          "tls"
+        ],
+        "$commentReasons": "Dos motivos y no mas: la libreria de NATS no distingue mas (A-24, A-30). Los matices (certificado que no verifica / TLS no ofrecido / mTLS sin certificado) viajan en el mensaje.",
+        "failsBeforeNetwork": false,
+        "neverEmittedFor": [
+          "broker-not-started",
+          "malformed-local-options",
+          "reconnect"
+        ],
+        "messageMustName": [
+          "servers",
+          "cause"
+        ],
+        "messageMustPointTo": [
+          "credentials-and-account-user (auth)",
+          "ca-san-tls-offered-mtls (tls)"
+        ],
+        "messageMustSay": "que reintentar no lo arregla"
+      },
+      "INVALID_CREDENTIALS": {
+        "class": "permanent",
+        "capability": "security",
+        "spec": "specification/04-errors.md §5.3",
+        "phase": "connect",
+        "emittedWhen": "las opciones de credenciales estan mal formadas y se sabe sin hablar con el broker: valor vacio o de tipo equivocado, opcion desconocida, user sin pass (o al reves), mas de un metodo a la vez, .creds ilegible o sin JWT y semilla, semilla que no es de usuario (SU...)",
+        "failsBeforeNetwork": true,
+        "neverEmittedFor": [
+          "credentials-rejected-by-broker",
+          "broker-not-started"
+        ],
+        "messageMustName": [
+          "option"
+        ],
+        "messageMustNeverInclude": [
+          "credential-value"
+        ],
+        "messageMustSay": "que reintentar no lo arregla"
+      },
+      "INVALID_TLS_OPTIONS": {
+        "class": "permanent",
+        "capability": "security",
+        "spec": "specification/04-errors.md §5.3",
+        "phase": "connect",
+        "emittedWhen": "las opciones TLS estan mal formadas y se sabe sin red: opcion del tipo equivocado, opcion desconocida, ruta vacia o ilegible (o que no es PEM, en los SDKs que lo comprueban), certificado de cliente sin su clave o al reves",
+        "failsBeforeNetwork": true,
+        "neverEmittedFor": [
+          "certificate-rejected-by-broker",
+          "broker-not-started"
+        ],
+        "messageMustName": [
+          "option"
+        ],
+        "messageMustSay": "que reintentar no lo arregla"
+      },
+      "INVALID_STATE_CONTRACT": {
+        "class": "permanent",
+        "capability": "state",
+        "spec": "specification/04-errors.md §6",
+        "thrownBy": [
+          "put",
+          "get",
+          "delete",
+          "watch"
+        ],
+        "emittedWhen": "el contrato no cumple state.contract.pattern: no son tres tokens (<dominio>.<agregado>.v<major>), un token no es kebab-case en minusculas o la version no es 'v' + un entero >= 1. Un dominio reservado NO es este codigo: es RESERVED_DOMAIN, que se evalua antes (10-state.md §3.6)",
+        "failsBeforeNetwork": true,
+        "notCountedInMetrics": true,
+        "$commentNotCounted": "flux_state_writes_total lleva el contrato en la etiqueta `contract`: uno mal formado es una cadena arbitraria que crearia una serie por cada error de tipeo.",
+        "$commentOrigin": "El septimo codigo. Nacio como hueco de la lista de seis: un contrato mal formado no cabia en ninguno, y Node lanzaba un error sin codigo mientras Rust lanzaba InvalidSubject (que no es de estado).",
+        "messageMustName": [
+          "contract",
+          "expected-form"
+        ],
+        "messageMustNeverInclude": [
+          "data-values"
+        ]
+      },
+      "INVALID_TENANT_FOR_STATE": {
+        "class": "permanent",
+        "capability": "state",
+        "spec": "specification/04-errors.md §6",
+        "thrownBy": [
+          "put",
+          "get",
+          "delete",
+          "watch"
+        ],
+        "emittedWhen": "el tenant no cumple state.tenant.pattern con state.tenant.maxLength como maximo, o no se puede resolver ninguno: en estado NO hay tenant por defecto (ni 'system' implicito)",
+        "failsBeforeNetwork": true,
+        "messageMustName": [
+          "tenant",
+          "option-or-connect-tenantId"
+        ],
+        "messageMustNeverInclude": [
+          "data-values"
+        ]
+      },
+      "INVALID_STATE_KEY": {
+        "class": "permanent",
+        "capability": "state",
+        "spec": "specification/04-errors.md §6",
+        "thrownBy": [
+          "put",
+          "get",
+          "delete"
+        ],
+        "emittedWhen": "la clave no cumple state.key.pattern: un punto, un comodin, un espacio, vacia, de mas de 128 caracteres o que empieza por '_' (reservado al protocolo). El broker NO lo valida (A-41): acepta '*', '>', 'a.b' y 2000 caracteres",
+        "failsBeforeNetwork": true,
+        "messageMustName": [
+          "key",
+          "pattern"
+        ],
+        "messageMustNeverInclude": [
+          "data-values"
+        ]
+      },
+      "MISSING_AGGREGATE_VERSION": {
+        "class": "permanent",
+        "capability": "state",
+        "spec": "specification/04-errors.md §6",
+        "thrownBy": [
+          "put",
+          "delete"
+        ],
+        "alsoWhenConsuming": true,
+        "emittedWhen": "data no tiene aggregateVersion, o no es un entero >= 1 y <= 2^53 - 1: null, cadena, decimal (tambien 7.0 donde el parser de JSON distingue entero de flotante; en Node es indistinguible de 7), 0, negativo o mayor. Se comprueba SIEMPRE, con o sin validacion L3",
+        "failsBeforeNetwork": true,
+        "metricOutcome": "invalid_schema",
+        "messageMustName": [
+          "field"
+        ],
+        "messageMustNeverInclude": [
+          "data-values"
+        ]
+      },
+      "STATE_SUBJECT_MISMATCH": {
+        "class": "poison",
+        "capability": "state",
+        "spec": "specification/04-errors.md §6",
+        "thrownBy": [
+          "watch",
+          "get"
+        ],
+        "emittedWhen": "el tenantid, el subject (CloudEvents) o el type del sobre no coinciden con el subject de NATS en el que llego la entrada. El mensaje es legible pero miente sobre su identidad: un productor roto u hostil",
+        "action": "term+dlq+alert",
+        "neverApplied": true,
+        "metricOutcome": "poison",
+        "dlqKeyIs": "la-del-subject-de-nats",
+        "messageMustName": [
+          "attribute",
+          "envelope-value",
+          "subject-value"
+        ]
+      },
+      "STATE_CONFLICT": {
+        "class": "retryable",
+        "capability": "state",
+        "spec": "specification/04-errors.md §6",
+        "thrownBy": [
+          "put",
+          "delete"
+        ],
+        "emittedWhen": "el chequeo de secuencia (Nats-Expected-Last-Subject-Sequence) agoto sus 3 intentos: alguien escribio la misma clave entre la lectura y la publicacion, las tres veces",
+        "metricOutcome": "conflict",
+        "messageMustName": [
+          "key",
+          "attempts"
+        ]
+      },
+      "RESERVED_DOMAIN": {
+        "class": "permanent",
+        "capability": "state",
+        "spec": "specification/04-errors.md §6",
+        "thrownBy": [
+          "publish",
+          "subscribe",
+          "put",
+          "get",
+          "delete",
+          "watch",
+          "request",
+          "respond"
+        ],
+        "emittedWhen": "un subject o un contrato usa un dominio de naming.reservedDomains",
+        "failsBeforeNetwork": true,
+        "appliesToEverySdk": true,
+        "$commentScope": "El rechazo en publish() lo exige la Fase 6 a los siete SDKs; hoy solo lo comprueba check-sdk-codes.mjs en quien declara `state`, porque el codigo cuelga de esa capacidad.",
+        "messageMustName": [
+          "domain",
+          "reserved-list"
+        ]
+      },
+      "RPC_UNAVAILABLE": {
+        "class": "retryable",
+        "capability": "rpc",
+        "spec": "specification/04-errors.md §7",
+        "thrownBy": [
+          "request"
+        ],
+        "emittedWhen": "nadie escucha la operacion: el broker contesta `no responders` (estado 503) en milisegundos, sin esperar al timeout. Exige que la conexion anuncie `headers` y `no_responders`: sin ellos quien llama solo ve un timeout (A-57)",
+        "immediate": true,
+        "failsBeforeNetwork": false,
+        "metricOutcome": "unavailable",
+        "messageMustName": [
+          "operation"
+        ],
+        "$comment": "RETRYABLE y SIN espera previa: el broker lo dice al instante. Tambien es lo que ve quien llama durante el hueco de un despliegue. Una operacion sin handler da este codigo SOLO porque el SDK se suscribe a su subject exacto, nunca a `rpc.<dominio>.>` (A-64)."
+      },
+      "RPC_TIMEOUT": {
+        "class": "retryable",
+        "capability": "rpc",
+        "spec": "specification/04-errors.md §7",
+        "thrownBy": [
+          "request"
+        ],
+        "emittedWhen": "no llega una respuesta en `rpc.timeout.defaultMs` (o el timeout pedido, hasta `rpc.timeout.maxMs`). AMBIGUO: la operacion PUEDE haberse ejecutado (A-61, A-62, A-63), de ahi que el que responde deduplique por `id`",
+        "metricOutcome": "timeout",
+        "messageMustName": [
+          "operation",
+          "timeoutMs"
+        ],
+        "messageMustSay": "que la operacion puede haberse ejecutado",
+        "$comment": "Tambien lo ve quien llama cuando el que responde recibio la peticion y murio (A-62), cuando una instancia colgada se llevo su parte (A-63), cuando la respuesta es mayor que max_payload (A-65) y —con async-nats— cuando el broker DENIEGA la peticion y nadie escucha el `-ERR` (A-72)."
+      },
+      "STALE_REQUEST": {
+        "class": "permanent",
+        "capability": "rpc",
+        "spec": "specification/04-errors.md §7",
+        "thrownBy": [
+          "respond"
+        ],
+        "carriedBy": "error-event",
+        "emittedWhen": "el que responde tiene la firma en modo `require` y el `time` de la peticion se aleja mas de rpc.signing.staleRequestWindowSeconds (300 s) de su reloj, por delante o por detras. Sin firma no se aplica: un `time` que cualquiera puede escribir no protege de nada",
+        "metricOutcome": "stale_request",
+        "messageMustName": [
+          "time",
+          "window-seconds"
+        ],
+        "$comment": "PERMANENT: reintentar la misma peticion (mismo `time`) da lo mismo. Quien llama tiene el reloj mal o reenvia una peticion capturada."
+      },
+      "RPC_INVALID_REPLY": {
+        "class": "permanent",
+        "capability": "rpc",
+        "spec": "specification/04-errors.md §7",
+        "thrownBy": [
+          "request"
+        ],
+        "emittedWhen": "lo que llega NO es una respuesta a ESTA peticion: no es un CloudEvent valido, su `type` no es el de la respuesta ni com.flux.rpc.error.v1, su `causationid` no es el `id` de la peticion, o su `correlationid`/`tenantid` no los hereda; o `data` del error no cumple su esquema. Es lo que ve quien llama cuando un stream captura `rpc.>` y le contesta con su acuse (A-18, A-67)",
+        "metricOutcome": "invalid_reply",
+        "messageMustName": [
+          "operation",
+          "what-failed"
+        ],
+        "messageShouldHintWhen": {
+          "body-is-a-jetstream-ack": "algun stream de JetStream captura rpc.>: ejecuta `flux doctor` (rpc.doctor)"
+        },
+        "$comment": "Una respuesta que no es de esta peticion es un incidente (un productor roto, un stream mal puesto o algo hostil), no un fallo que esperar: PERMANENT. Se cuenta con su propio outcome para poder alertar."
+      },
+      "RPC_MESSAGE_TOO_LARGE": {
+        "class": "permanent",
+        "capability": "rpc",
+        "spec": "specification/04-errors.md §7",
+        "thrownBy": [
+          "request",
+          "respond"
+        ],
+        "emittedWhen": "el mensaje serializado (sobre + cabeceras) supera el minimo entre rpc.size.maxMessageBytes y el max_payload que anuncia el broker. En la PETICION lo lanza quien llama antes de abrir nada; en la RESPUESTA lo detecta el que responde y contesta con un error de este codigo: si intentara publicarla, la libreria de NATS lanzaria y quien llama solo veria un timeout (A-65)",
+        "carriedBy": "error-event (en la respuesta)",
+        "failsBeforeNetwork": true,
+        "messageMustName": [
+          "bytes",
+          "limit"
+        ],
+        "messageMustPointTo": [
+          "claim-check (01-envelope.md §7)"
+        ],
+        "$comment": "Medido: el broker acepta EXACTAMENTE max_payload y rechaza uno mas (A-65); las cabeceras cuentan. Sin una cabecera en nuestros mensajes, el limite efectivo es el del cuerpo."
+      },
+      "INVALID_RPC_CALL": {
+        "class": "permanent",
+        "capability": "rpc",
+        "spec": "specification/04-errors.md §7",
+        "thrownBy": [
+          "request",
+          "respond"
+        ],
+        "emittedWhen": "la llamada, o el registro del que responde, esta mal formada y se sabe SIN red: la operacion no cumple rpc.operation.pattern (cuatro tokens `<dominio>.<agregado>.v<major>.<operacion>`, sin el prefijo `rpc.`, en minusculas y kebab-case), `timeoutMs` no es un entero entre rpc.timeout.minMs y rpc.timeout.maxMs, o `data` no es un objeto. Ademas, en QUIEN RESPONDE: una peticion cuyo `type` no es el de la peticion de la operacion en cuyo subject llego (viaja en un error)",
+        "carriedBy": "error-event (solo la variante de quien responde)",
+        "failsBeforeNetwork": true,
+        "messageMustName": [
+          "what-is-wrong",
+          "pattern-or-range"
+        ],
+        "$comment": "Un solo codigo para tres equivocaciones de quien programa, como INVALID_TLS_OPTIONS para las opciones de TLS: el remedio y quien lo aplica son los mismos, y el mensaje dice cual. Un dominio reservado NO es este codigo: es RESERVED_DOMAIN (04-errors.md §6). No se cuenta en ninguna metrica: es un error de programacion."
+      }
+    },
+    "dlqDelivery": {
+      "lastDelivery": "retry-dlq-publish-with-wip-until-success-or-shutdown",
+      "otherDeliveriesMaxMs": 15000,
+      "retryDelayMs": [
+        250,
+        5000
+      ],
+      "msgId": "dlq-<id>-<dlqconsumer>-<stream sequence>",
+      "replayMsgId": "replay-<dlq stream sequence>-<id>",
+      "replayChecksDuplicateAck": true,
+      "oversizeData": [
+        "omitido",
+        "stream",
+        "seq",
+        "bytes"
+      ],
+      "rescue": {
+        "command": "flux dlq rescue",
+        "from": "SYS_ADVISORIES",
+        "dlqreason": "retryable",
+        "dlqerrorCode": "MAX_DELIVERIES",
+        "rescuedAdvisory": "deleted",
+        "stateValueAlreadyReplaced": "nothing-to-rescue"
+      },
+      "spec": "specification/04-errors.md §3.1, §4.1 y §4.2",
+      "$comment": "En la ultima entrega no hay reentrega: si la DLQ falla, el evento desaparece (A-268). Si muere el proceso, solo queda el advisory (A-270)."
     }
   },
   "compatibility": {
@@ -405,7 +915,26 @@
     "sunsetAfterZeroConsumersDays": 30,
     "extensibleEnumMarker": "x-extensible-enum",
     "piiMarker": "x-pii",
-    "deprecationMarker": "x-deprecated-since"
+    "deprecationMarker": "x-deprecated-since",
+    "readerMode": {
+      "when": "dataschema desconocido del mismo contrato y mayor",
+      "schema": "el MINOR mas alto del bundle",
+      "unknownProperties": "accepted",
+      "extensibleEnums": "any-value-of-its-type",
+      "everythingElse": "enforced",
+      "appliesTo": [
+        "consume",
+        "state",
+        "rpc-reply"
+      ],
+      "notAppliedTo": [
+        "publish",
+        "put",
+        "rpc-request"
+      ],
+      "spec": "specification/05-compatibility.md §2",
+      "$comment": "Con los esquemas cerrados, un MINOR compatible mandaba a la DLQ el 100% en quien valida al leer (A-271)."
+    }
   },
   "security": {
     "tlsRequired": true,
@@ -414,15 +943,270 @@
     "rotationMaxDays": 90,
     "accountPerEnvironment": true,
     "publishScope": "<dominio propio>.>",
-    "dlqPublishException": "dlq.<subject consumido>",
-    "subscribeScope": "explicit-grant-only",
-    "piiInPayload": "forbidden",
+    "dlqPublishException": "dlq.<subject consumido exacto>",
+    "subscribeScope": "private-inbox-only",
+    "acl": {
+      "$comment": "Lo que scripts/gen-acl.mjs concede a un servicio y lo que NUNCA concede. Normativo en specification/06-security.md §3; ejecutado contra un nats-server real por scripts/verify-acl.mjs. Es una lista CERRADA: un permiso de publicacion que no encaje con ninguno de permissionPatterns es un error del generador. Los permisos de subject no gobiernan JetStream: los SDKs consumen por pull, y lo que confina es $JS.API.",
+      "inbox": {
+        "format": "_INBOX.<servicio>",
+        "permission": "_INBOX.<servicio>.>",
+        "permissionPattern": "^_INBOX\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
+        "private": true,
+        "setBySdkFromServiceName": true,
+        "$comment": "Las entregas de un pull consumer viajan por el inbox. Con un _INBOX.> comun, un servicio sin concesion sobre un dominio lee sus eventos (medido en NATS 2.14.5, Apendice A-2 del plan v1.1). El nombre de servicio no admite puntos, asi que el prefijo de uno nunca es prefijo de otro. No es una opcion del SDK: una opcion es una forma de olvidarlo."
+      },
+      "subscribeToDomainSubjects": "never",
+      "createGrantedByDefault": false,
+      "devOnlyPatterns": [
+        "eventConsumerCreate",
+        "dlqReaderCreate"
+      ],
+      "createComment": "CONSUMER.CREATE NO se concede por defecto: en produccion los durables los crea flux provision y el SDK de Node, si le deniegan el add, cae a CONSUMER.INFO. Concederlo dejaria que un durable borrado lo recrease el propio servicio con deliver_policy all (reentrega silenciosa de hasta 30 dias de eventos) y que un servicio comprometido cambiase el ack_wait o el backoff de su consumidor. gen-acl.mjs --dev lo concede, solo sobre el durable propio y con su filtro exacto.",
+      "permissionPatterns": {
+        "$comment": "Permisos de PUBLICACION por categoria. Por cada subject exacto consumido: consumerInfo, consumerNext y ack de SU durable, y dlqPublish (y eventConsumerCreate solo con --dev). El dueno de un dominio lee su DLQ con un durable propio: consumerInfo, consumerNext y ack (y dlqReaderCreate solo con --dev). streamInfo cubre los streams que publica, los que consume y la DLQ de estos ultimos: subscribe() la comprueba y sin ese permiso falla.",
+        "accountInfo": "^\\$JS\\.API\\.INFO$",
+        "ownDomain": "^[a-z0-9]+(-[a-z0-9]+)*\\.>$",
+        "streamInfo": "^\\$JS\\.API\\.STREAM\\.INFO\\.(EVT|DLQ)_[A-Z0-9_]+$",
+        "eventConsumerCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.EVT_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__[a-z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$",
+        "dlqReaderCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.DLQ_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__dlq_[a-z0-9_]+\\.dlq\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
+        "consumerInfo": "^\\$JS\\.API\\.CONSUMER\\.INFO\\.(EVT|DLQ)_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__[a-z0-9_]+$",
+        "consumerNext": "^\\$JS\\.API\\.CONSUMER\\.MSG\\.NEXT\\.(EVT|DLQ)_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__[a-z0-9_]+$",
+        "ack": "^\\$JS\\.ACK\\.(EVT|DLQ)_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__[a-z0-9_]+\\.>$",
+        "dlqPublish": "^dlq\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$"
+      },
+      "dlqReaderDurable": {
+        "format": "<servicio>__dlq_<dominio>",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*__dlq_[a-z0-9_]+$",
+        "$comment": "El dueno de un dominio lee su propia DLQ con un pull consumer sobre DLQ_<DOMINIO> (filtro dlq.<dominio>.>), no con una suscripcion: asi no se pierde lo que muere mientras esta caido y no hace falta ningun permiso de suscripcion sobre subjects que no son un inbox."
+      },
+      "ackSubject": {
+        "format": "$JS.ACK.<STREAM>.<durable>.<entregas>.<seq-stream>.<seq-consumidor>.<ts>.<pendientes>",
+        "tokens": 9,
+        "$comment": "Formato OBSERVADO en NATS 2.14.5 (Apendice A-3). Con un dominio de JetStream, u otra version, puede llevar tokens delante del stream: la ACL deja de coincidir y se rompe en alto, no en silencio."
+      },
+      "neverGranted": [
+        ">",
+        "$JS.API.>",
+        "$JS.API.CONSUMER.DURABLE.CREATE.>",
+        "$JS.API.STREAM.MSG.GET.>",
+        "$JS.API.DIRECT.GET.>",
+        "$JS.API.STREAM.CREATE.>",
+        "$JS.API.STREAM.UPDATE.>",
+        "$JS.API.STREAM.DELETE.>",
+        "$JS.API.STREAM.PURGE.>",
+        "$JS.API.CONSUMER.DELETE.>",
+        "$JS.API.STREAM.NAMES",
+        "$JS.API.STREAM.LIST"
+      ],
+      "neverGrantedPattern": "^(>|\\$JS\\.>|\\$JS\\.API\\.>|\\$JS\\.API\\.\\*(\\..*)?|\\$JS\\.API\\.CONSUMER\\.DURABLE\\.CREATE(\\..*)?|\\$JS\\.API\\.STREAM\\.(MSG\\.GET|MSG\\.DELETE|CREATE|UPDATE|DELETE|PURGE|NAMES|LIST|SNAPSHOT|RESTORE)(\\..*)?|\\$JS\\.API\\.CONSUMER\\.(DELETE|NAMES|LIST)(\\..*)?|\\$JS\\.API\\.DIRECT\\.GET(\\..*)?)$",
+      "neverGrantedExceptions": [
+        "state.acl.ownerDirectGet",
+        "state.acl.observerDirectGet"
+      ],
+      "$commentNeverGrantedExceptions": "Lo denegable es lo que caza neverGrantedPattern SALVO estas dos formas de DIRECT.GET de ESTADO, referidas a su patron en state.acl (una sola fuente): la del dueno (DIRECT.GET.STATE_<DOM>.state.<dom>.>) y la del observador con el tenant FIJADO (DIRECT.GET.STATE_<DOM>.state.<dom>.<agr>.v<M>.<tenant|*>.*). Es por subject: el broker rechaza un cuerpo en esa forma (408, A-38), asi que no se puede colar la lectura de otro mensaje. La forma de CUERPO ($JS.API.DIRECT.GET.<stream> + {seq}), cualquier comodin por encima del tenant y DIRECT.GET.> siguen denegados. Es una lista aparte y no un lookahead dentro de neverGrantedPattern porque los motores sin lookahead (Rust regex, Go RE2) tienen que poder compilar ese patron; quien lo aplique ignorando las excepciones se equivoca hacia lo seguro (marca como denegable algo concedido), nunca al reves. check-protocol-json.mjs prueba en los dos sentidos que las excepciones son exactamente esas dos y que lo ancho sigue denegado.",
+      "neverGrantedReasons": {
+        "$JS.API.CONSUMER.DURABLE.CREATE": "API antigua: el filtro va solo en el cuerpo y ninguna ACL lo ve (A-5)",
+        "$JS.API.STREAM.MSG.GET y $JS.API.DIRECT.GET": "leen cualquier mensaje por secuencia, sin consumidor ni filtro (A-6)",
+        "$JS.API.> y >": "anulan el modelo entero: con ellos un servicio crea consumidores sobre el stream de otro dominio y lee con MSG.GET"
+      }
+    },
+    "manifest": {
+      "$comment": "El manifiesto de ownership (examples/services.json) que alimenta gen-acl.mjs y flux provision. Normativo en specification/06-security.md §3.8; los permisos de estado concretos, en state.acl. `watches` es la lista de contratos de estado que observa un servicio. `calls` y `serves` (petición/respuesta) son listas de OPERACIONES y se describen en rpc.acl.manifest.",
+      "serviceKeys": [
+        "name",
+        "owns",
+        "consumes",
+        "watches",
+        "calls",
+        "serves",
+        "via"
+      ],
+      "unknownServiceKeysRejected": true,
+      "watches": {
+        "entry": [
+          "<dominio>.<agregado>.v<major>",
+          "{ \"contract\": \"<dominio>.<agregado>.v<major>\", \"tenants\": [\"<tenant>\", ...], \"replicas\": n }"
+        ],
+        "examples": [
+          "clientes.cliente.v1",
+          {
+            "contract": "clientes.cliente.v1",
+            "tenants": [
+              "acme"
+            ]
+          }
+        ],
+        "contractPattern": "state.contract.pattern",
+        "tenantPattern": "state.tenant.pattern",
+        "tenantMaxLength": 64,
+        "withoutTenants": "observes-all-tenants",
+        "withTenants": "confined-to-those-tenants",
+        "confinementEnforcedBy": "broker",
+        "emptyTenantsListRejected": true,
+        "unknownEntryKeysRejected": true,
+        "durablePerTenant": true,
+        "durable": "state.watch.durable.pattern",
+        "ownDomainRejected": true,
+        "stateInConsumesRejected": true,
+        "contractMustExistInBundleStateIndex": true,
+        "domainMustHaveOwner": true,
+        "$comment": "Sin `tenants`, el servicio observa TODOS los tenants del contrato: durable sin sufijo, filtro state.<contrato>.*.* y DIRECT.GET ...<contrato>.*.*. Con `tenants`, un durable y un DIRECT.GET POR TENANT (el durable lleva el tenant en el nombre: un durable compartido reparte los mensajes, A-47) y el broker deniega cualquier otro (A-14, A-38). `tenants: []` se rechaza: leerlo como 'ninguno' y aplicarlo como 'todos' seria la trampa de `allow: []` (A-25); un `tenant` en singular tambien, para que una errata no sea 'todos los tenants'. El dueno de un dominio no lo observa (ya lo escribe y lo lee con get). El estado no va en `consumes`: es un subject de un dominio reservado.",
+        "replicas": {
+          "min": 1,
+          "max": 1000,
+          "durablePerReplica": true
+        }
+      },
+      "stateOwnership": {
+        "domainHasStateIf": "bundle.state-has-a-contract-of-the-domain",
+        "ownerOfDomainWithState": "ownerPublish, ownerDirectGet, durable-of-state-dlq",
+        "ownerStreamInfoState": "never",
+        "observer": "consumerInfo, consumerNext, ack, observerDirectGet per tenant, dlqPublish, streamInfo of DLQ_<DOM>",
+        "observerStreamInfoState": "never",
+        "createOnlyWithDev": true,
+        "$comment": "El generador no concede STREAM.INFO.STATE_<DOM> a NINGUN rol, ni siquiera al dueno (10-state.md §8: el dueno tampoco lo recibe): el SDK no lo usa (put, get y watch funcionan sin el, A-38, A-48) y con subjects_filter lista todas las claves y todos los tenants (A-39). Si un dia hace falta, es un permiso mas del dueno, no del observador."
+      },
+      "reservedDomains": {
+        "ownsRejected": true,
+        "consumesRejected": true,
+        "watchesRejected": true,
+        "names": "naming.reservedDomains.names",
+        "$comment": "ownDomain (security.acl.permissionPatterns) casa con `state.>` y `dlq.>`: un servicio dueno del dominio `state` recibiria permiso para escribir el estado de TODOS los dominios. Lo impide el generador (RESERVED_DOMAIN), no el patron."
+      },
+      "via": {
+        "values": "edge.manifest.values",
+        "annotationOnly": true,
+        "extraPermissions": "none",
+        "servesRejected": true,
+        "$comment": "`\"via\": \"gateway\"` marca un cliente de borde (12-edge.md §3): su conexion NATS vive dentro del gateway, con SU identidad y SUS permisos, que son los de cualquier servicio con lo mismo declarado. El gateway no necesita ninguno especial. Un cliente de borde no puede llevar `serves`: atender una operacion exige una suscripcion viva."
+      },
+      "environmentPattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "consumes": {
+        "entry": [
+          "<subject o patron acabado en >>",
+          "{ \"subject\": \"…\", \"tenants\": [\"<tenant>\", …], \"from\": \"all\" | \"new\" }"
+        ],
+        "tenantPattern": "state.tenant.pattern",
+        "tenantMaxLength": 64,
+        "emptyTenantsListRejected": true,
+        "unknownEntryKeysRejected": true,
+        "durablePerTenant": true,
+        "withTenantsUnsuffixedDurable": "never",
+        "sameSubjectTwiceWithDifferentOptionsRejected": true,
+        "spec": "specification/06-security.md §3.0"
+      }
+    },
+    "provisioning": {
+      "$comment": "Los streams y durables los crea quien opera, no el servicio (y, por defecto, ni siquiera tiene permiso para recrear su durable: acl.createGrantedByDefault). flux provision lee el mismo manifiesto que gen-acl.mjs y crea lo que esas ACLs presuponen. Normativo en specification/06-security.md §3.6.",
+      "outsideSdkInProduction": true,
+      "tool": "flux provision",
+      "credentials": "operacion, nunca las de un servicio",
+      "idempotent": true,
+      "neverDeletes": true,
+      "neverOverwritesDifferentConfig": true,
+      "onlyChangesToAnExistingResource": [
+        "dlq-subjects-widened-when-the-domain-gains-state",
+        "allow-msg-ttl-enabled"
+      ],
+      "createsAdvisoriesStream": "naming.stream.advisories",
+      "reportsHistoryOfNewDurables": true,
+      "notProvisionedErrorCode": "NOT_PROVISIONED",
+      "state": {
+        "createsStateStreamPerDomainWithState": true,
+        "stateStream": "state.stream",
+        "createsStateDurablePerWatch": true,
+        "stateDurableDeliverPolicy": "last_per_subject",
+        "createsOwnerStateDlqDurable": true,
+        "dlqStreamSubjectsWhenDomainHasState": [
+          "dlq.<dominio>.>",
+          "dlq.state.<dominio>.>"
+        ],
+        "widensExistingDlqStream": true,
+        "replicas": "--replicas",
+        "$comment": "flux provision crea STATE_<DOM> con state.stream para cada dominio que TIENE estado (el bundle tiene un contrato suyo), el durable de cada `watches` (uno por tenant si confina) y el durable con el que el dueno lee su DLQ de estado. Un DLQ_<DOM> de la 1.0, que solo captura dlq.<dominio>.>, se AMPLIA con dlq.state.<dominio>.> cuando el dominio gana estado: no pierde mensajes (A-44) y cualquier otra diferencia se sigue informando sin tocar. --dry-run lo muestra como `se ampliaria`."
+      }
+    },
+    "sdk": {
+      "$comment": "Lo que un SDK DEBE poder hacer para ser compatible con la configuracion segura (specification/06-security.md §2).",
+      "credentials": [
+        "creds",
+        "nkeySeed"
+      ],
+      "tls": [
+        "caFile",
+        "certFile",
+        "keyFile"
+      ],
+      "inboxPrefixFromServiceName": true,
+      "capability": "security",
+      "firstConnect": {
+        "$comment": "specification/03-delivery.md §6.1. Medido contra nats-server 2.14.5 (plan v1.1, Apendice A-24 y A-30): waitOnFirstConnect (Node) y retry_on_initial_connect (async-nats, Rust) reintentan CUALQUIER error y sin limite. Con un certificado que no verifica, connect() se cuelga (Node) o el servicio arranca y queda mudo (Rust). El bucle de espera lo escribe el SDK, porque solo el sabe que errores son de 'aun no esta' y cuales de 'esto no cambia por esperar'.",
+        "waitsForBroker": true,
+        "failFastOn": [
+          "credentials-rejected",
+          "tls-verification-failed",
+          "tls-required-not-offered",
+          "malformed-local-options"
+        ],
+        "malformedLocalOptionsFailBeforeNetwork": true,
+        "shouldFailFastOn": [
+          "mtls-client-certificate-missing"
+        ],
+        "$commentMtls": "DEBERIA, no DEBE: async-nats lo distingue (CertificateRequired, A-30) y @nats-io/* no, solo ve un timeout (A-24).",
+        "neverDowngradesToPlaintext": true,
+        "reconnectAfterFirstSuccess": "indefinite",
+        "$commentReconnect": "Que hacer ante credenciales rechazadas en una RE-conexion (caducadas o rotadas) no esta medido y la spec no lo fija.",
+        "stableCodes": {
+          "credentials-rejected": "CONNECTION_REJECTED",
+          "tls-verification-failed": "CONNECTION_REJECTED",
+          "tls-required-not-offered": "CONNECTION_REJECTED",
+          "mtls-client-certificate-missing": "CONNECTION_REJECTED",
+          "malformed-local-options": [
+            "INVALID_CREDENTIALS",
+            "INVALID_TLS_OPTIONS"
+          ]
+        },
+        "$commentStableCodes": "specification/04-errors.md §5.3. Decidido por el coordinador del plan v1.1: tres codigos estables PERMANENT, tal como los usa el SDK de Node (ConnectionRejectedError con reason tls|auth, InvalidCredentialsError, InvalidTlsOptionsError) y como los emite ahora Rust (FluxError::ConnectionRejected, InvalidCredentials, InvalidTlsOptions). Antes divergian: Rust devolvia Transport/Config sin codigo. Una aplicacion PUEDE ramificar por ellos.",
+        "$commentFirstConnectScope": "Solo la PRIMERA conexion. Que hacer ante credenciales rechazadas en una RE-conexion no esta medido y los tres codigos no se definen para ese caso."
+      },
+      "denials": {
+        "$comment": "specification/06-security.md §3.7. El broker no contesta a una publicacion denegada: manda un -ERR aparte por la conexion (A-28).",
+        "mustFailFastNamingSubject": [
+          "jetstream-request",
+          "subscription"
+        ],
+        "mustLog": [
+          "ack",
+          "pull"
+        ],
+        "requiresConfigurableLogger": true,
+        "newMetrics": false,
+        "mustFailSubscribe": [
+          "pull"
+        ],
+        "mustFailSubscribeWith": "PERMISSION_DENIED",
+        "$commentPull": "DEBE, ya no DEBERIA (specification/06-security.md §3.7). Un pull denegado deja un consumidor inerte que parece sano: el peor modo de fallo, y se descubriria semanas despues por la ausencia de eventos. subscribe() falla con PERMISSION_DENIED nombrando el subject denegado ($JS.API.CONSUMER.MSG.NEXT.<STREAM>.<durable>) ANTES de devolver, y ademas lo registra el logger. Node lo detecta tras arrancar el bucle (un flush es un PING/PONG); Rust no puede esperar al pull de async-nats (su flush no hace ida y vuelta y el primer pull sale de una tarea de fondo) y pregunta lo mismo sobre el mismo subject con una peticion propia (medido contra nats-server 2.14.5: sin la comprobacion, subscribe() devolvia Ok a los ~4 ms y la denegacion se registraba ~2 ms despues). El ack denegado NO se puede devolver como Result (es una publicacion sin respuesta): solo lo registra el logger.",
+        "mustLogOnly": [
+          "ack"
+        ]
+      }
+    },
+    "piiInPayload": {
+      "event": "forbidden",
+      "state": "allowed-if-confidential-with-x-pii",
+      "$comment": "El evento lleva referencias (clienteId) y nunca PII: un log append-only no puede satisfacer el derecho de supresion. El estado lleva el DATO, clasificado confidential, con x-pii en los campos del esquema, y es BORRABLE: state.delete sustituye el valor por una lapida y el anterior sale del stream (A-34). `restricted` NO se admite en estado en 1.1. Normativo en specification/06-security.md §5.1 y 10-state.md §7. La primitiva de peticion/respuesta (fase 3) anadira la suya. La peticion/respuesta (fase 3) lleva la suya: `data` PUEDE llevar dato personal como PARAMETRO de una orden o resultado de un calculo, con `x-pii` en el esquema y la clasificacion que le toque, porque el broker NO lo persiste (core NATS, sin stream: rpc.transport) —salvo que un stream capture `rpc.>` (A-18, A-67), y por eso `flux doctor` lo comprueba (rpc.doctor)—. Leer un dato guardado por otro sistema NO es una operacion: es estado. Decidido provisionalmente; normativo en specification/11-request-reply.md §3.6.",
+      "rpc": "allowed-as-parameter-never-persisted",
+      "edge": "hooks-default-confidential-and-pick-fields",
+      "$commentEdge": "El cuerpo de un webhook de un tercero NO es libre de PII por construccion (un cobro trae el email del pagador): su clasificacion por defecto es confidential y el propietario elige que campos pasan (edge.gateway.hooks). Hacia fuera, restricted no sale nunca por HTTP y confidential exige autorizacion explicita (edge.delivery.classification). Normativo en 12-edge.md §4.7 y §6.3."
+    },
     "retentionByClassification": {
       "public": "30d",
       "internal": "30d",
       "confidential": "7d",
       "restricted": "24h"
-    }
+    },
+    "retentionAppliesTo": "event-streams",
+    "$commentRetention": "La tabla retentionByClassification es la de los streams de EVENTOS. Un STATE_<DOM> no caduca (max_age 0): el estado vive hasta que se borra con una lapida."
   },
   "conformanceLevels": {
     "L1": [
@@ -462,8 +1246,214 @@
     "$commentImplementsL3": "En Rust detras de la feature `validation` (crate jsonschema, sin resolucion HTTP); en PHP con opis/json-schema como dependencia opcional de Composer; en Python con el extra [validation] (jsonschema >= 4.18, import diferido). El coste de L3 se paga solo si se usa: sin activarlo, esos SDKs siguen siendo L2 y no arrastran el validador. Go es la excepcion: no existe el extra opcional, asi que santhosh-tekuri/jsonschema/v6 va en go.mod y lo pagan tambien los servicios en L2 (~1 MB de binario); en ejecucion sigue sin costar nada con Mode off.",
     "$commentL3Coverage": "Los SIETE SDKs implementan L3. La validacion es opt-in en todos: por extra (Python), feature (Rust), paquete aparte (.NET, con Flux.Validation), dependencia optional (Java) o suggest (PHP)."
   },
+  "capabilities": {
+    "status": "optional-extensions-of-v1",
+    "spec": "specification/00-protocol.md §5",
+    "$comment": "Extensiones OPCIONALES que un SDK declara sin cambiar de nivel (L1-L3). Un SDK que no implementa una capacidad sigue siendo conforme, pero no es compatible con lo que esa capacidad habilita. Se declara por evidencia ejecutada, no por intencion: si hay duda sobre un SDK, no se lista. Los codigos de error de cada capacidad salen de errors.codes (campo capability) y de signing.poisonCodes. scripts/check-sdk-codes.mjs comprueba que cada SDK que la declara los contiene en su codigo, que la evidencia citada existe y que la tabla 'Estado de los SDKs' del README coincide con este bloque. Necesario y NO suficiente: que un codigo este escrito no prueba que se emita.",
+    "definitions": {
+      "signing": {
+        "spec": "specification/07-signing.md",
+        "evidence": "cross-sdk-harness",
+        "$commentEvidence": "El SDK esta registrado en conformance/harnesses.json y no figura en `pending`: conformance/cross-sdk.mjs ejecuta sus operaciones sign y verify contra los vectores de conformance/harness/vectors.json, que cubren los tres codigos de signing.poisonCodes.",
+        "without": "no firma ni verifica; un evento sin firma sigue siendo valido (modo off)"
+      },
+      "security": {
+        "spec": "specification/00-protocol.md §5",
+        "evidence": "sdk-files",
+        "$commentEvidence": "Cada SDK que la declara cita en `evidence` los ficheros que la ejecutan contra un nats-server real con permisos exactos; deben existir y, entre todos, nombrar cada codigo de la capacidad.",
+        "requires": [
+          "private-inbox",
+          "tls-own-ca",
+          "creds-and-nkey",
+          "not-provisioned-and-permission-denied",
+          "first-connect-fails-fast",
+          "denials-visible"
+        ],
+        "without": "no es compatible con la configuracion segura (specification/06-security.md): con el inbox por defecto el broker le deniega la suscripcion a su propio inbox y su primera peticion falla"
+      },
+      "state": {
+        "spec": "specification/10-state.md",
+        "evidence": "sdk-files",
+        "$commentEvidence": "Como `security`: cada SDK que la declara cita en `evidence` los ficheros que la ejecutan contra un nats-server real con los permisos exactos de estado que genera gen-acl.mjs; deben existir y, entre todos, nombrar cada codigo de la capacidad (check-sdk-codes.mjs). ADEMAS el arnes cruzado (conformance/cross-sdk.mjs) ejecuta las operaciones state-build, state-tombstone, state-subject y state-dlq contra los vectores de conformance/harness/vectors.json y compara los bytes de cada SDK que declara `state` con los de la referencia (Node); un SDK que la declara y no tiene la operacion FALLA (UNSUPPORTED_OP), y uno que no la declara sale como N/A.",
+        "requires": [
+          "put-delete-get-watch",
+          "byte-exact-envelope-tombstone-dlq",
+          "cas-conflict-codes-10071-and-10164",
+          "seven-state-error-codes",
+          "reserved-domains-rejected-in-publish",
+          "bundle-state-index",
+          "broker-cycle-100-keys-both-directions"
+        ],
+        "without": "no escribe ni lee estado replicado: para leer un dato que guarda otro sistema tiene que llamarle por HTTP. Sigue siendo conforme"
+      },
+      "rpc": {
+        "spec": "specification/11-request-reply.md",
+        "evidence": "sdk-files",
+        "$commentEvidence": "Como `state`: cada SDK que la declara cita en `evidence` los ficheros que la ejecutan contra un nats-server real —dos instancias de quien responde, una sin nadie, una denegada— con los permisos exactos que genera gen-acl.mjs; deben existir y, entre todos, nombrar cada codigo de la capacidad (check-sdk-codes.mjs). ADEMAS el arnes cruzado (conformance/cross-sdk.mjs) ejecuta las operaciones rpc-request, rpc-reply, rpc-error, rpc-operation y rpc-timeout contra los `rpcVectors` de conformance/harness/vectors.json y compara los bytes de cada SDK que declara `rpc` con los de la referencia (Node) y, en los cuatro ejemplos de 11-request-reply.md §3.5, con su SHA-256 y su longitud; un SDK que la declara y no tiene la operacion FALLA (UNSUPPORTED_OP), y uno que no la declara sale como N/A.",
+        "requires": [
+          "request-respond",
+          "byte-exact-request-reply-error",
+          "six-rpc-error-codes",
+          "no-responders-connect-flags",
+          "exact-subscription-per-operation",
+          "queue-group-is-service-name",
+          "reply-validated-against-request",
+          "permission-denied-fails-fast",
+          "graceful-stop",
+          "reserved-domains-rejected-in-request-and-respond",
+          "bundle-rpc-index",
+          "broker-cycle-two-instances-both-directions"
+        ],
+        "without": "no hace ni atiende peticiones/respuestas: para una orden con respuesta inmediata o un calculo tiene que llamar por HTTP. Sigue siendo conforme"
+      }
+    },
+    "sdks": {
+      "node": {
+        "capabilities": [
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-node/test/integration/acl.test.ts",
+            "sdk-node/test/integration/auth.test.ts",
+            "sdk-node/test/integration/tls.test.ts",
+            "sdk-node/test/security.test.ts"
+          ],
+          "state": [
+            "sdk-node/test/state.test.ts",
+            "sdk-node/test/integration/state.test.ts"
+          ],
+          "rpc": [
+            "sdk-node/test/rpc.test.ts",
+            "sdk-node/test/integration/rpc.test.ts"
+          ]
+        }
+      },
+      "python": {
+        "capabilities": [
+          "signing"
+        ]
+      },
+      "go": {
+        "capabilities": [
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-go/security_integration_test.go",
+            "sdk-go/security_connect_test.go",
+            "sdk-go/security_test.go"
+          ],
+          "state": [
+            "sdk-go/state_integration_test.go",
+            "sdk-go/state_test.go"
+          ],
+          "rpc": [
+            "sdk-go/rpc_integration_test.go",
+            "sdk-go/rpc_test.go"
+          ]
+        }
+      },
+      "java": {
+        "capabilities": [
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-java/src/test/java/com/flux/SecurityIntegrationTest.java",
+            "sdk-java/src/test/java/com/flux/TlsIntegrationTest.java",
+            "sdk-java/src/test/java/com/flux/SecurityUnitTest.java"
+          ],
+          "state": [
+            "sdk-java/src/test/java/com/flux/StateIntegrationTest.java",
+            "sdk-java/src/test/java/com/flux/StateUnitTest.java"
+          ],
+          "rpc": [
+            "sdk-java/src/test/java/com/flux/RpcIntegrationTest.java",
+            "sdk-java/src/test/java/com/flux/RpcUnitTest.java"
+          ]
+        }
+      },
+      "dotnet": {
+        "capabilities": [
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-dotnet/tests/Flux.Tests/Integration/SecurityIntegrationTests.cs",
+            "sdk-dotnet/tests/Flux.Tests/SecurityTests.cs"
+          ],
+          "state": [
+            "sdk-dotnet/tests/Flux.Tests/Integration/StateIntegrationTests.cs",
+            "sdk-dotnet/tests/Flux.Tests/Integration/StateSemanticsTests.cs"
+          ],
+          "rpc": [
+            "sdk-dotnet/tests/Flux.Tests/Integration/RpcIntegrationTests.cs",
+            "sdk-dotnet/tests/Flux.Tests/RpcTests.cs"
+          ]
+        }
+      },
+      "rust": {
+        "capabilities": [
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-rust/tests/security.rs"
+          ],
+          "state": [
+            "sdk-rust/tests/state.rs",
+            "sdk-rust/src/state.rs"
+          ],
+          "rpc": [
+            "sdk-rust/tests/rpc.rs",
+            "sdk-rust/src/rpc.rs"
+          ]
+        }
+      },
+      "php": {
+        "capabilities": [
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-php/tests/Integration/SecurityIntegrationTest.php",
+            "sdk-php/tests/Integration/NotProvisionedIntegrationTest.php",
+            "sdk-php/tests/NatsClientTest.php"
+          ],
+          "state": [
+            "sdk-php/tests/Integration/StateIntegrationTest.php",
+            "sdk-php/tests/Integration/StateSemanticsIntegrationTest.php",
+            "sdk-php/src/State/StateClient.php"
+          ],
+          "rpc": [
+            "sdk-php/tests/Integration/RpcIntegrationTest.php",
+            "sdk-php/src/Rpc/RpcClient.php"
+          ]
+        }
+      }
+    },
+    "$commentSdks": "Todos menos Python declaran `security`, `state` y `rpc`: Python usa el inbox por defecto y no acepta CA propia (plan v1.1, fase 6), no replica estado y no hace ni atiende peticiones (en el job `cross-sdk` sus vectores de estado y de rpc salen N/A). `signing` la declaran los siete: los siete tienen su arnes en conformance/harnesses.json y el job `cross-sdk` compara sus operaciones sign y verify byte a byte."
+  },
   "outOfScopeV1": [
-    "request/reply",
     "sagas",
     "protobuf",
     "avro",
@@ -480,6 +1470,7 @@
       "signkeyid": {
         "type": "string",
         "format": "<servicio>-<n>",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*-[0-9]+$",
         "signed": true
       },
       "signature": {
@@ -489,7 +1480,7 @@
       }
     },
     "signedPayload": "serialize(evento sin `signature` y sin extensiones dlq*)",
-    "$commentPayload": "No hay canonicalizacion aparte para firmar: es el mismo serialize() del productor. Funciona porque 01-envelope.md 1.1 (UTF-8 literal), 2.2 (time con 3 decimales) y 6 (orden de claves, data al final) fijan una unica representacion en bytes. Las tres se escribieron para otros problemas y juntas resultaron ser la canonicalizacion que la firma necesitaba.",
+    "$commentPayload": "No hay canonicalizacion aparte para firmar: es el mismo serialize() del productor. Funciona porque 01-envelope.md 1.1 (UTF-8 literal), 2.2 (time con 3 decimales) y 6 (orden de claves, data al final) fijan una unica representacion en bytes. Las tres se escribieron para otros problemas y juntas resultaron ser la canonicalizacion que la firma necesitaba. Quien verifica usa los bytes de `data` que llegaron, sin reescribirlos (07-signing.md 5.1).",
     "verificationModes": [
       "off",
       "warn",
@@ -499,7 +1490,34 @@
     "poisonCodes": {
       "MISSING_SIGNATURE": "falta signature en modo require",
       "INVALID_SIGNATURE": "la firma no verifica",
-      "UNKNOWN_SIGNING_KEY": "signkeyid desconocido"
+      "UNKNOWN_SIGNING_KEY": "signkeyid desconocido",
+      "SIGNING_KEY_MISMATCH": "la firma verifica, pero la clave es de otro servicio que el de source"
+    },
+    "sourceBinding": {
+      "rule": "el <servicio> de signkeyid DEBE ser el <servicio> de source",
+      "checkedAfterSignature": true,
+      "code": "SIGNING_KEY_MISMATCH",
+      "signerRefusesToConnect": true,
+      "environmentCompared": false,
+      "examples": {
+        "accepted": [
+          ["pedidos-api-1", "/produccion/pedidos-api"],
+          ["pedidos-api-12", "/pruebas/pedidos-api"],
+          ["crm-1", "/produccion/crm"]
+        ],
+        "rejected": [
+          ["pedidos-api-1", "/produccion/pagos-api"],
+          ["pedidos-1", "/produccion/pedidos-api"],
+          ["pedidos-api-1", "/produccion/pedidos"],
+          ["pedidos-api", "/produccion/pedidos-api"],
+          ["pedidos-api-1x", "/produccion/pedidos-api"],
+          ["pedidos-api-1", "pedidos-api"],
+          ["pedidos-api-1", "//pedidos-api"],
+          ["pedidos-api-1", "/pagos-api/produccion/pedidos-api"],
+          ["pedidos-api-1", "/produccion/pedidos-api/"]
+        ]
+      },
+      "$comment": "Sin esto, la firma demuestra que el evento lo firmo ALGUIEN del ecosistema, no quien dice ser: un servicio comprometido firma con su clave, valida, un evento con el source de otro (A-276). El entorno no se compara porque la clave no lo lleva: cada entorno tiene sus propias claves."
     },
     "keyRotation": {
       "keyIdMustChange": true,
@@ -631,7 +1649,13 @@
       "invalid_schema",
       "invalid_signature"
     ],
-    "$commentMandatoryOutcomes": "NO son opcionales, y se emiten tambien cuando publish() LANZA. Un publish que falla sin dejar rastro en las metricas hace invisible el volumen de contratos rotos: la aplicacion ve una excepcion, pero el panel del ecosistema no ve nada. La excepcion sirve al desarrollador que la provoca; la metrica, a quien opera el ecosistema."
+    "$commentMandatoryOutcomes": "NO son opcionales, y se emiten tambien cuando publish() LANZA. Un publish que falla sin dejar rastro en las metricas hace invisible el volumen de contratos rotos: la aplicacion ve una excepcion, pero el panel del ecosistema no ve nada. La excepcion sirve al desarrollador que la provoca; la metrica, a quien opera el ecosistema.",
+    "capabilityMetrics": {
+      "state": "state.metrics",
+      "$comment": "Las SIETE de `metrics` son las de todo SDK L2 y las suites de los SDKs cuentan exactamente siete (assertCount(7), expuestas == set(metrics)): las de una capacidad opcional NO van ahi sino en el bloque de su capacidad (state.metrics, rpc.metrics). specification/08-observability.md §2.4 y §2.5.",
+      "rpc": "rpc.metrics"
+    },
+    "connectionStateFollowsConnection": true
   },
   "multitenancy": {
     "spec": "specification/09-multitenancy.md",
@@ -665,7 +1689,8 @@
     "sdkRequirements": [
       "tenantId a nivel de conexion",
       "filtrar ANTES del handler",
-      "modo strict donde suscribirse sin filtro es error de configuracion"
+      "modo strict donde suscribirse sin filtro es error de configuracion",
+      "con filtro, el durable lleva el tenant (naming.durableConsumer.tenantSuffix)"
     ],
     "$commentStrict": "Un filtro que hay que acordarse de poner es un filtro que alguien olvidara, y el fallo -ver los datos de otro tenant- no produce ningun error: produce un incidente de privacidad que se descubre semanas despues.",
     "signingBinding": "Con la firma activa, tenantid queda ligado criptograficamente a la clave del productor: alterarlo en transito o en reposo invalida la firma. Lo que NO cambia: un productor legitimo comprometido firma lo que quiera. La firma responde quien lo escribio, no si tenia derecho a escribirlo.",
@@ -675,5 +1700,1803 @@
       "nunca etiquetar metricas por tenantid (si en trazas)",
       "un evento NO DEBE contener datos de mas de un tenant"
     ]
+  },
+  "state": {
+    "status": "optional-extension-of-v1.1",
+    "spec": "specification/10-state.md",
+    "capability": "state",
+    "$comment": "El valor ACTUAL de un agregado, publicado por su dueno y replicado a quien lo observa. Sustituye GET /recurso/123, la carga inicial y el polling de datos. Cada afirmacion sobre el broker es una observacion A-31..A-50 del Apendice A del plan v1.1, ejecutable en conformance/cases/state-broker.json. Si algo diverge, manda la prosa de 10-state.md.",
+    "stream": {
+      "format": "STATE_<DOMINIO>",
+      "pattern": "^STATE_[A-Z0-9_]+$",
+      "subjects": "state.<dominio>.>",
+      "storage": "file",
+      "retention": "limits",
+      "maxMsgsPerSubject": 1,
+      "allowDirect": true,
+      "maxAge": 0,
+      "discard": "old",
+      "duplicateWindow": "2m",
+      "replicas": 3,
+      "replicasProduction": 3,
+      "replicasSdkDefault": 1,
+      "existsOnlyIfDomainHasState": true,
+      "provisioning": "iac-in-production",
+      "sdkQueriesStreamInfo": false,
+      "auditedByDoctor": [
+        "maxMsgsPerSubject",
+        "allowDirect",
+        "maxAge",
+        "discard"
+      ],
+      "$comment": "max_msgs_per_subject 1 + discard old es lo que convierte un log en un mapa: el mensaje nuevo SACA al anterior (A-31). Con discard new + discard_new_per_subject el broker RECHAZARIA la segunda escritura (err 10077): seria un create-only, no un estado (A-46). allow_direct habilita DIRECT.GET; sin el, get y el paso 1 de put reciben 'sin respuesta' (A-32). max_age 0: el estado no caduca. duplicate_window 2m como los eventos, pero NO interviene en las escrituras: el chequeo de secuencia se evalua ANTES que el de duplicados (A-33). Los cuatro de auditedByDoctor, mal puestos, no dan error y rompen la semantica. El SDK NO consulta el stream de estado con STREAM.INFO (lista claves y tenants: A-39) ni lo crea por defecto."
+    },
+    "subject": {
+      "format": "state.<dominio>.<agregado>.v<major>.<tenant>.<clave>",
+      "tokens": 6,
+      "pattern": "^state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*\\.[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+      "valid": [
+        "state.clientes.cliente.v1.acme.cli-1",
+        "state.logistica.linea-envio.v2.acme-corp.Env_00-9"
+      ],
+      "invalid": [
+        "state.clientes.cliente.v1.acme",
+        "state.clientes.cliente.v1.acme.cli.1",
+        "State.clientes.cliente.v1.acme.cli-1",
+        "state.clientes.cliente.v1.Acme.cli-1",
+        "state.clientes.cliente.v1.acme.*",
+        "state.clientes.cliente.v1.acme._reservada"
+      ],
+      "$comment": "El tenant va en el subject para que el BROKER lo confine (A-38) y para que dos tenants con la misma clave no se pisen: un stream de estado guarda un valor por subject. NO contradice el rechazo del Modelo C (09-multitenancy.md §2): otro espacio de nombres, con su propio stream, que no toca la regla de 4 tokens de los eventos."
+    },
+    "contract": {
+      "format": "<dominio>.<agregado>.v<major>",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}$",
+      "valid": [
+        "clientes.cliente.v1",
+        "logistica.linea-envio.v2"
+      ],
+      "invalid": [
+        "clientes.cliente",
+        "clientes.cliente.v1.creado",
+        "state.clientes.cliente.v1",
+        "Clientes.cliente.v1"
+      ],
+      "$comment": "El subject sin `state.`, sin tenant y sin clave. Es lo que recibe watch(), lo que indexa bundle.state y lo que va en la etiqueta `contract` de las metricas. Una cadena que no tiene esta forma es INVALID_STATE_CONTRACT; un dominio reservado, RESERVED_DOMAIN (se evalua antes).",
+      "errorCode": "INVALID_STATE_CONTRACT"
+    },
+    "key": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+      "maxLength": 128,
+      "caseSensitive": true,
+      "reservedPrefix": "_",
+      "autoEncoding": "forbidden",
+      "errorCode": "INVALID_STATE_KEY",
+      "valid": [
+        "cli-1",
+        "Cli_1",
+        "a",
+        "0"
+      ],
+      "invalid": [
+        "",
+        "_reservada",
+        "a.b",
+        "a b",
+        "*",
+        ">",
+        "café",
+        "-uno"
+      ],
+      "brokerValidates": false,
+      "pii": "forbidden",
+      "$comment": "Un unico token de NATS. El broker NO valida nada de esto (A-41): acepta '*', '>', 'a.b' (dos tokens: la entrada quedaria fuera del filtro de todos los observadores, sin error), 'cafe' y 2000 caracteres; solo rechaza los espacios. Una clave sin validar es un subject fantasma. Sin codificacion automatica: dos escapes distintos serian dos claves distintas para el mismo agregado. El prefijo `_` queda reservado al protocolo (decidido provisionalmente): endurecer la regla mas tarde seria incompatible, relajarla no. La clave es un identificador opaco, nunca PII: es visible en los metadatos del stream (A-39) y en los logs."
+    },
+    "tenant": {
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "maxLength": 64,
+      "default": "none",
+      "resolutionOrder": [
+        "call-option",
+        "event-in-progress",
+        "connection-tenantId"
+      ],
+      "resolutionOrderAppliesTo": [
+        "put",
+        "delete",
+        "get"
+      ],
+      "watchResolutionOrder": [
+        "call-option",
+        "connection-tenantId"
+      ],
+      "watchNeverUsesEventInProgress": true,
+      "watchWithoutTenant": "observes-all-tenants-except-strict",
+      "errorCode": "INVALID_TENANT_FOR_STATE",
+      "valid": [
+        "acme",
+        "acme-corp",
+        "system",
+        "t0"
+      ],
+      "invalid": [
+        "",
+        "Acme",
+        "acme_corp",
+        "acme corp",
+        "-acme",
+        "acme-",
+        "acme--corp",
+        "acme.corp"
+      ],
+      "$comment": "El tenant de un EVENTO es cualquier cadena (01-envelope.md §3.1); el de un ESTADO, no. maxLength 64 sale de que el durable de un observador lleva el tenant en el nombre y NATS limita los nombres de consumidor a 255 (A-42). Sin valor por defecto: un evento sin tenant cae en `system`; un estado no, porque aqui el tenant es una direccion y un tenant equivocado es un dato guardado en otro sitio. El patron es puro (sin lookahead, que Rust `regex` no admite); la longitud va aparte. Resolucion: put/delete/get = opcion de la llamada -> evento en curso -> tenantId de connect() (un estado derivado dentro de un handler pertenece al tenant del evento que lo causo). watch = opcion -> tenantId de connect(), NUNCA el evento en curso: un watch no corre dentro de un handler, se abre al arrancar y vive tanto como el servicio, y heredar el tenant del evento que se este procesando haria que su filtro dependiera de que evento llego primero."
+    },
+    "type": {
+      "value": {
+        "format": "com.flux.state.<dominio>.<agregado>.v<major>",
+        "pattern": "^com\\.flux\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}$",
+        "example": "com.flux.state.clientes.cliente.v1"
+      },
+      "tombstone": {
+        "format": "com.flux.state.<dominio>.<agregado>.deleted.v<major>",
+        "pattern": "^com\\.flux\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.deleted\\.v[1-9][0-9]{0,3}$",
+        "example": "com.flux.state.clientes.cliente.deleted.v1",
+        "$comment": "`deleted` en ingles viene del plan (§2.3) mientras el esquema se llama `eliminado`: mezcla de idiomas heredada, marcada como decision del dueno en el informe de la fase."
+      },
+      "derivedFromSubject": true
+    },
+    "envelope": {
+      "subjectAttributeIsKey": true,
+      "tenantidEqualsSubjectToken": true,
+      "subjectEqualsKeyToken": true,
+      "typeMatchesContract": true,
+      "partitionkey": "key",
+      "newRootAttributes": [],
+      "mismatchCode": "STATE_SUBJECT_MISMATCH",
+      "mismatchClass": "poison",
+      "attributeOrder": "declaration-order-with-data-last",
+      "$comment": "La identidad de una entrada esta en el subject de NATS; el sobre la repite para quien lo lea fuera del broker. Si discrepan uno de los dos miente y quien consume no sabe cual: es un mensaje roto, no un dato con un tenant raro. No hay atributos nuevos en el sobre: todo lo propio del estado esta en el subject, en el type y en data. Ejemplos byte a byte en 10-state.md §2.6 y conformance/cases/cross-sdk-state-envelope.json."
+    },
+    "classification": {
+      "allowed": [
+        "public",
+        "internal",
+        "confidential"
+      ],
+      "forbidden": [
+        "restricted"
+      ],
+      "putDefault": "confidential",
+      "tombstone": "internal",
+      "forbiddenCode": "INVALID_DATACLASSIFICATION",
+      "$comment": "Sin classification explicita, un put usa confidential, no el valor por defecto de la conexion: un estado es donde se permite que viva el dato personal, y equivocarse hacia arriba cuesta un log redactado mientras que hacia abajo cuesta PII en un log o en una DLQ. restricted (24 h de retencion) no cabe en un almacen que no caduca. En consumo, un mensaje de estado con restricted es POISON."
+    },
+    "aggregateVersion": {
+      "required": true,
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "errorCode": "MISSING_AGGREGATE_VERSION",
+      "checkedWithoutValidation": true,
+      "decimalIsInvalid": true,
+      "equalVersionIs": "stale",
+      "survivesDeletes": true,
+      "$comment": "Lo pone el DUENO (el contador monotonico de su agregado), no el SDK. 2^53-1 es el mayor entero que Node, y todo lo que use double, representa sin perder precision. Una version igual a la actual tampoco avanza: dos escrituras con la misma version son, por contrato, el mismo dato. El contador sobrevive a los borrados: una clave borrada y recreada continua desde la version de su lapida. `7.0`: un SDK cuyo parser separa el entero del flotante (Rust con serde_json) DEBE rechazarlo; en un lenguaje de numero JSON unico (Node) es indistinguible de `7` y se acepta como `7`: limite conocido del lenguaje, no un fallo del SDK. Por eso conformance/cases/state-semantics.json (JSON, que Node tambien lee) no lo incluye.",
+      "sevenPointZero": {
+        "rejectedWhenParserDistinguishesIntFromFloat": true,
+        "singleNumberLanguages": [
+          "node"
+        ],
+        "singleNumberLanguagesAcceptItAs": "7",
+        "inStateSemanticsJson": false
+      }
+    },
+    "tombstone": {
+      "dataschema": "https://schemas.internal/system/state/eliminado/1.0.0.json",
+      "schemaPath": "schemas/system/state/eliminado/1.0.0.json",
+      "dataclassification": "internal",
+      "data": [
+        "aggregateVersion"
+      ],
+      "carriesVersion": true,
+      "permanent": true,
+      "replacesPreviousValue": true,
+      "recreateRequires": "aggregateVersion-strictly-greater",
+      "deleteOfAbsentKey": "writes-tombstone",
+      "getReturnsNull": true,
+      "$comment": "El valor anterior SALE del stream al entrar la lapida (A-34). La lapida lleva version porque put la lee (paso 1) para decidir si una escritura nueva es stale. Recrear una clave borrada es posible con una version estrictamente mayor: el CAS funciona contra la secuencia de la lapida y con expected=0 falla (A-34). Compactar lapidas queda fuera de alcance en 1.1. get de una clave con lapida devuelve null, igual que de una inexistente."
+    },
+    "write": {
+      "conditional": true,
+      "expectedHeader": "Nats-Expected-Last-Subject-Sequence",
+      "msgIdHeader": "Nats-Msg-Id",
+      "expectedForNewKey": 0,
+      "maxAttempts": 3,
+      "conflictErrCodes": [
+        10071,
+        10164
+      ],
+      "sameIdAndBytesAcrossAttempts": true,
+      "recognizeOwnWriteById": true,
+      "publishViaCoreForbidden": true,
+      "readsViaDirectGet": true,
+      "outcomes": [
+        "ok",
+        "stale"
+      ],
+      "result": [
+        "applied",
+        "outcome",
+        "revision"
+      ],
+      "conflictCode": "STATE_CONFLICT",
+      "unreadableCurrentValue": "overwrite",
+      "mandatoryDelayBetweenAttempts": false,
+      "steps": [
+        "validate-and-build-once",
+        "direct-get-last-message",
+        "own-write-by-id-is-ok",
+        "version-not-greater-is-stale",
+        "publish-with-expected-sequence-and-msg-id",
+        "conflict-reread-max-3"
+      ],
+      "$comment": "10071 'wrong last sequence: N' (un nodo, o un cluster sin carrera) y 10164 'wrong last sequence' (cluster, CARRERA, sin numero) son los DOS un conflicto de secuencia (A-33, A-49): un SDK que solo reconozca el 10071 pasa sus pruebas contra un nodo y falla en produccion porque trata un conflicto corriente como un error desconocido y no reintenta. El chequeo de secuencia se evalua ANTES que el de duplicados: un reenvio con el mismo Nats-Msg-Id y la misma S da el error de secuencia, no `duplicate` (A-33), y por eso existe el paso 1b (reconocer la propia escritura por el id, que el broker conserva en las cabeceras del mensaje almacenado: A-32). Un publish rechazado por secuencia NO gasta el Nats-Msg-Id (A-33). Un publish de CORE a un subject de estado lo captura el stream sin acuse y sin chequeo (A-45): siempre por JetStream. Un valor ilegible no bloquea la clave: se sobrescribe con el CAS sobre su secuencia (decidido provisionalmente)."
+    },
+    "read": {
+      "api": "$JS.API.DIRECT.GET.STATE_<DOM>.<subject>",
+      "notFoundStatus": 404,
+      "streamMissingOrDirectOff": "no-responders",
+      "bodyFormAllowedToServices": false,
+      "bodyOnSubjectFormIsRejected": 408,
+      "getReturnsNullForTombstone": true,
+      "replicaReadsMayBeStale": true,
+      "replicaReadsMeasuredStale": false,
+      "$comment": "DIRECT.GET por subject (A-32): 404 'Message Not Found' si no hay valor; si el stream no existe o no tiene allow_direct no contesta nadie ('no responders') y los dos casos se ven igual. La forma por subject RECHAZA una peticion con cuerpo (408 Bad Request, A-38): la forma de cuerpo ($JS.API.DIRECT.GET.<stream> + {seq}) lee cualquier mensaje y ninguna ACL la ve, asi que no puede colarse por un permiso de subject y no se concede nunca. Con replicas, cualquier replica puede contestar: un get justo despues de un put PUEDE devolver el valor anterior. Medido en 3 nodos locales: 400 de 400 lecturas inmediatas correctas (A-49) — eso NO demuestra que no ocurra sobre una red real."
+    },
+    "watch": {
+      "deliverPolicy": "last_per_subject",
+      "consumerConfig": "consumer",
+      "filter": "state.<dominio>.<agregado>.v<major>.<tenant>.*",
+      "filterWithoutTenant": "state.<dominio>.<agregado>.v<major>.*.*",
+      "withoutTenantAllowedInStrict": false,
+      "connectionTenantAlwaysFilters": true,
+      "durable": {
+        "format": "<servicio>__state_<dominio>_<agregado>_v<major>[__<tenant>][__R<n>]",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
+        "tenantSuffix": "__<tenant con - sustituido por _>",
+        "example": "tienda-web__state_clientes_cliente_v1__acme",
+        "valid": [
+          "tienda-web__state_clientes_cliente_v1",
+          "tienda-web__state_clientes_cliente_v1__acme",
+          "tienda-web__state_logistica_linea_envio_v2__acme_corp",
+          "tienda-web__state_clientes_cliente_v1__acme__R0",
+          "tienda-web__state_clientes_cliente_v1__R12"
+        ],
+        "invalid": [
+          "tienda-web__state_clientes_v1",
+          "tienda-web__clientes_cliente_v1",
+          "tienda-web.state_clientes_cliente_v1",
+          "Tienda__state_clientes_cliente_v1",
+          "tienda-web__state_clientes_cliente_v1__",
+          "tienda-web__state_clientes_cliente_v1__acme-corp",
+          "tienda-web__state_clientes_cliente_v1__R01",
+          "tienda-web__state_clientes_cliente_v1__R0__acme",
+          "tienda-web__state_clientes_cliente_v1__R1000"
+        ],
+        "replicaSuffix": "__R<n>, de 0 a 999, solo si cada copia guarda su propia replica"
+      },
+      "entry": [
+        "key",
+        "tenantId",
+        "deleted",
+        "data",
+        "aggregateVersion",
+        "revision"
+      ],
+      "entryDataWhenDeleted": "null",
+      "ackAfterHandlerReturns": true,
+      "replacedMessagesAreNotRedelivered": true,
+      "usesStreamInfoOnState": false,
+      "resync": "flux state resync",
+      "onSynced": {
+        "invocations": "once-per-watch",
+        "emptyStream": "immediately-before-any-entry",
+        "firesWhen": "delivery-metadata-pending-is-0-and-all-started-handlers-finished",
+        "retryableFailureDelaysIt": false,
+        "guaranteesNoLaterEntries": false,
+        "severalTenantsInOneCall": "once-when-all-synced",
+        "apiTakesOneTenantPerWatch": true,
+        "afterResyncFiresAgain": false,
+        "pollsWhenAnotherCopyHoldsPending": true
+      },
+      "$comment": "Un durable compartido REPARTE los mensajes entre quienes lo usan (A-47): por eso el tenant va en el nombre. Un consumidor que estuvo caido recibe solo el ultimo valor de cada clave (A-35). Un valor reemplazado mientras esta en vuelo NO se reentrega: el nak de la revision 10 y la entrada de la 20 dejan al broker sin la 10 (A-36). El watch no necesita STREAM.INFO.STATE_<DOM>: CONSUMER.INFO distingue 'consumidor no existe' (10014) de 'stream no existe' (10059) (A-48). num_pending de un consumidor last_per_subject es el numero de claves del filtro, lapidas incluidas, y los metadatos `pending` de cada entrega bajan hasta 0 en la ultima (A-35). onSynced: num_pending solo NO basta (no cuenta lo entregado y sin terminar). La entrada lleva tenantId, que no estaba en el plan: un watch sin tenant recibe entradas de todos y la clave sola mezclaria los tenants en la copia local. Un watch vivo durante un `flux state resync` (borrar y recrear su durable): el broker contesta 409 Consumer Deleted al pull pendiente y el SDK DEBE reabrir el consumo (CONSUMER.INFO por nombre, con backoff; sin CONSUMER.CREATE), comprobando la configuracion como al abrir. Medido: nats.js 3.4.0 tarda 43 s en repetir el pull por si solo; async-nats 0.50 da por terminado el flujo (Err y luego None) y un bucle que lo trata como `parar` sale en silencio: un watch muerto con la conexion sana. 10-state.md §5.2.",
+      "durableDeletedWhileWatching": {
+        "action": "reopen-the-consumption",
+        "mustNot": [
+          "stop-silently",
+          "treat-end-of-stream-as-stop-request"
+        ],
+        "needsConsumerCreate": false,
+        "reusesPermissions": [
+          "consumerInfo",
+          "consumerNext"
+        ],
+        "checksConfigBeforeConsuming": true,
+        "backoffMs": [
+          100,
+          5000
+        ],
+        "warnsThroughLogger": true,
+        "stoppedByClose": true,
+        "afterResyncOnSyncedFiresAgain": false,
+        "measured": {
+          "server": "nats-server 2.14.5",
+          "withoutHandling": {
+            "nats.js 3.4.0": "43.0 s (three times)",
+            "async-nats 0.50": "never: 120 s with nothing received, not even a later live put"
+          },
+          "reopening": {
+            "nats.js 3.4.0": "0.1 s",
+            "async-nats 0.50": "0.2-0.3 s"
+          }
+        }
+      },
+      "replica": {
+        "option": "replica",
+        "min": 0,
+        "max": 999,
+        "$comment": "Copias que comparten durable se REPARTEN las claves: 40 claves entre dos copias quedaron 20 y 20 (A-263). Correcto si escriben en una base de datos comun; con la replica en memoria, cada copia necesita la suya."
+      }
+    },
+    "dlq": {
+      "subject": {
+        "format": "dlq.state.<dominio>.<agregado>.v<major>",
+        "tokens": 5,
+        "pattern": "^dlq\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}$",
+        "example": "dlq.state.clientes.cliente.v1",
+        "valid": [
+          "dlq.state.clientes.cliente.v1"
+        ],
+        "invalid": [
+          "dlq.state.clientes.cliente.v1.acme.cli-1",
+          "dlq.clientes.cliente.v1.creado",
+          "dlq.state.clientes.cliente",
+          "state.clientes.cliente.v1"
+        ]
+      },
+      "stream": "DLQ_<DOMINIO>",
+      "streamSubjectsWhenDomainHasState": [
+        "dlq.<dominio>.>",
+        "dlq.state.<dominio>.>"
+      ],
+      "streamSubjectsWhenDomainHasNoState": [
+        "dlq.<dominio>.>"
+      ],
+      "dataReplacedBy": [
+        "key",
+        "revision"
+      ],
+      "dataNeverCopied": true,
+      "unreadableMessageBodyNeverCopied": true,
+      "dlqerrorNeverContainsDataValues": true,
+      "dropsSignature": true,
+      "msgId": "dlq-<id>-<dlqconsumer>-<stream sequence>",
+      "replay": "forbidden",
+      "recovery": "flux state resync",
+      "readerDurable": {
+        "format": "<servicio>__dlq_state_<dominio>",
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*__dlq_state_[a-z0-9]+(_[a-z0-9]+)*$",
+        "filter": "dlq.state.<dominio>.>",
+        "example": "crm-api__dlq_state_clientes"
+      },
+      "$comment": "Sin tenant ni clave en el subject para que no se multiplique. El evento de DLQ de estado NO lleva el dato: data pasa a {key, revision}, porque la DLQ guarda 90 dias y un dato personal ya borrado seguiria vivo ahi tres meses. El stream DLQ_<DOM> captura dlq.state.<dom>.> SOLO si el dominio tiene STATE_<DOM> (decidido provisionalmente: 1.1 es aditiva y no se le pide un cambio a quien no usa estado); ampliar los subjects de un stream con datos es posible y no pierde mensajes (A-44). El estado NO se reproduce desde la DLQ: republicar un valor viejo pisaria uno nuevo, y ya no tiene ni el dato; flux dlq replay DEBE rechazar dlq.state.> y la recuperacion es flux state resync (borrar y recrear el durable: el broker entrega otra vez el ultimo valor de cada clave, A-37). Un mensaje ilegible sintetiza un sobre con time = el instante actual y partitionkey = la clave. Un error que NO es de flux (un driver de base de datos, que puede citar la fila entera) deja en dlqerror solo `<codigo>: <frase fija>`; uno de flux conserva su mensaje, sin su cadena de causas.",
+      "unreadableSynthesizedEnvelope": {
+        "idIsNewUuidV7": true,
+        "time": "now",
+        "partitionkey": "key-from-subject",
+        "subject": "key-from-subject",
+        "tenantid": "tenant-from-subject",
+        "dataclassification": "internal",
+        "dlqreason": "poison",
+        "notReproducibleByteForByte": [
+          "id",
+          "correlationid",
+          "time"
+        ]
+      },
+      "dlqerrorOfNonFluxErrors": "code-and-fixed-phrase-only",
+      "dlqerrorFixedPhrase": "error sin clasificar de la aplicación; el mensaje se omite para no copiar datos a la DLQ (10-state.md §6)",
+      "dlqerrorFluxErrorsKeepOwnMessage": true,
+      "dlqerrorNeverConcatenatesCauseChain": true
+    },
+    "schemaPath": {
+      "format": "schemas/state/<dominio>/<agregado>/<major>.<minor>.<patch>.json",
+      "immutableOncePublished": true,
+      "mustDeclare": {
+        "aggregateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "required": true
+        },
+        "dataRootType": "object"
+      },
+      "bundleIndex": "state",
+      "bundleIndexMaps": "<dominio>.<agregado>.v<major> -> URI del esquema de version mas alta de su mayor",
+      "systemSchemas": "schemas/system/*: van en `schemas` del bundle, fuera de `subjects` y de `state`"
+    },
+    "acl": {
+      "$comment": "Lo que un servicio necesita para el estado, MEDIDO contra un broker con una ACL escrita a mano (A-38 a A-40, A-48) y lo que gen-acl.mjs debe producir (clave `watches`). Extiende security.acl: NO la sustituye ni relaja su lista cerrada, y security.acl.neverGrantedExceptions exceptua de lo denegable estas dos formas por subject de ESTADO de DIRECT.GET (ownerDirectGet y observerDirectGet, y SOLO esas: la forma de cuerpo, y cualquier comodin por encima del tenant, siguen denegados). Lo que gen-acl.mjs genera de verdad esta en security.manifest y se ejecuta contra un broker en conformance/security.mjs (S15 a S20) y scripts/verify-acl.mjs. Un permiso que no encaje en ninguno de estos patrones ni en security.acl.permissionPatterns es un error del generador.",
+      "ownerPublish": "^state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
+      "ownerDirectGet": "^\\$JS\\.API\\.DIRECT\\.GET\\.STATE_[A-Z0-9_]+\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
+      "observerDirectGet": "^\\$JS\\.API\\.DIRECT\\.GET\\.STATE_[A-Z0-9_]+\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
+      "consumerInfo": "^\\$JS\\.API\\.CONSUMER\\.INFO\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
+      "consumerNext": "^\\$JS\\.API\\.CONSUMER\\.MSG\\.NEXT\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?$",
+      "ack": "^\\$JS\\.ACK\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?\\.>$",
+      "consumerCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.STATE_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__state_[a-z0-9]+(_[a-z0-9]+)+_v[1-9][0-9]{0,3}(__[a-z0-9]+(_[a-z0-9]+)*)?(__R(0|[1-9][0-9]{0,2}))?\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.([a-z0-9]+(-[a-z0-9]+)*|\\*)\\.\\*$",
+      "dlqPublish": "^dlq\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}$",
+      "dlqReaderCreate": "^\\$JS\\.API\\.CONSUMER\\.CREATE\\.DLQ_[A-Z0-9_]+\\.[a-z0-9]+(-[a-z0-9]+)*__dlq_state_[a-z0-9]+(_[a-z0-9]+)*\\.dlq\\.state\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
+      "devOnlyPatterns": [
+        "consumerCreate",
+        "dlqReaderCreate"
+      ],
+      "observerStreamInfoState": "never",
+      "observerPermissions": [
+        "consumerInfo",
+        "consumerNext",
+        "ack",
+        "observerDirectGet",
+        "dlqPublish",
+        "security.acl.permissionPatterns.streamInfo (solo DLQ_<DOM>)"
+      ],
+      "ownerPermissions": [
+        "ownerPublish",
+        "ownerDirectGet",
+        "security.acl.permissionPatterns.consumerInfo",
+        "security.acl.permissionPatterns.consumerNext",
+        "security.acl.permissionPatterns.ack"
+      ],
+      "$commentOwnerPermissions": "El durable de la DLQ de estado del dueno (<servicio>__dlq_state_<dom>) vive en DLQ_<DOM>, NO en STATE_<DOM>: sus permisos de CONSUMER.INFO, CONSUMER.MSG.NEXT y $JS.ACK son los de security.acl.permissionPatterns (consumerInfo, consumerNext, ack), que ya admiten ese nombre, y NO los consumerInfo/consumerNext/ack de este bloque, que son de STATE_<DOM> y del observador. Medido con regex: check-protocol-json.mjs (los de este bloque no casan con DLQ_ y los de security.acl si).",
+      "$commentStreamInfo": "STREAM.INFO con `subjects_filter` en el cuerpo devuelve TODOS los subjects del stream con su recuento, es decir todas las claves y todos los tenants (A-39): con ese unico permiso un servicio confinado a `acme` conoce los clientes de `globex`. Sin el, put, get y watch funcionan igual (A-38, A-48). El dueno TAMPOCO lo recibe (10-state.md §8): el SDK no lo usa (security.manifest.stateOwnership.ownerStreamInfoState) y conceder lo que nadie usa es el principio de un permiso que alguien acabara ampliando. Lo que si queda visible para un observador es STREAM.INFO.DLQ_<DOM>: los subjects de DLQ (cinco tokens, sin clave ni tenant) y sus recuentos.",
+      "$commentCreate": "El filtro de un consumidor no se puede ampliar por el cuerpo: con CREATE.<S>.<d>.<filtro>, un filter_subject distinto da 10131 y un filter_subjects da 10137, y tampoco hereda el del subject si el cuerpo no trae ninguno (A-40). Un `*` final en el permiso admite tambien un filtro por UNA clave: mas estrecho, inocuo."
+    },
+    "metrics": {
+      "flux_state_writes_total": {
+        "type": "counter",
+        "labels": [
+          "contract",
+          "outcome"
+        ],
+        "outcomes": [
+          "ok",
+          "stale",
+          "conflict",
+          "invalid_schema"
+        ],
+        "contractLabelPattern": "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}$",
+        "countsOperations": [
+          "put",
+          "delete"
+        ],
+        "outcomeMeaning": {
+          "ok": "applied: true",
+          "stale": "la version no avanzaba: NO es un error",
+          "conflict": "STATE_CONFLICT: el chequeo de secuencia agoto sus 3 intentos",
+          "invalid_schema": "MISSING_AGGREGATE_VERSION, o la validacion L3 de data falla: INVALID_SCHEMA (no cumple su esquema) o SCHEMA_NOT_FOUND (modo estricto: el esquema no esta en el bundle). Igual que publish() con un evento"
+        },
+        "emittedAlsoWhenThrowing": [
+          "invalid_schema"
+        ],
+        "notCounted": [
+          "INVALID_STATE_CONTRACT",
+          "INVALID_STATE_KEY",
+          "INVALID_TENANT_FOR_STATE",
+          "RESERVED_DOMAIN",
+          "transport-errors"
+        ],
+        "invalidSchemaCodes": [
+          "MISSING_AGGREGATE_VERSION",
+          "INVALID_SCHEMA",
+          "SCHEMA_NOT_FOUND"
+        ]
+      },
+      "forbiddenLabels": [
+        "tenantid",
+        "tenant",
+        "key",
+        "id",
+        "correlationid"
+      ],
+      "reusedConsumptionMetrics": {
+        "subject": "state.<contrato>",
+        "consumer": "durable-without-tenant-suffix",
+        "consumerPendingIsSumOfDurables": true
+      },
+      "$comment": "specification/08-observability.md §2.4. `contract` esta acotado (tantos como contratos de estado declarados). NUNCA la clave ni el tenant: la clave tiene una serie por cada agregado del dominio y el tenant una por cada cliente de la plataforma. El `consumer` de las metricas de consumo es el durable SIN el sufijo de tenant: con el, cada tenant nuevo crearia series nuevas. Un watch con un durable por tenant publica flux_consumer_pending como la SUMA de los suyos: varios durables con las mismas etiquetas se pisarian entre si."
+    }
+  },
+  "rpc": {
+    "status": "optional-extension-of-v1.1",
+    "spec": "specification/11-request-reply.md",
+    "capability": "rpc",
+    "$comment": "Una orden o un calculo con respuesta INMEDIATA, sin HTTP. Sustituye POST /accion que necesita respuesta ya y GET /precio?... (un calculo, no un dato guardado). Un dato que otro sistema GUARDA es estado (state), no peticion/respuesta. Cada afirmacion sobre el broker es una observacion A-56..A-76 del Apendice A del plan v1.1, ejecutable en conformance/cases/rpc-semantics.json (conformance/rpc-broker.mjs). Si algo diverge, manda la prosa de 11-request-reply.md.",
+    "transport": {
+      "kind": "core-nats",
+      "stream": "none",
+      "publishViaJetStream": false,
+      "persistence": "none",
+      "dlq": "none",
+      "replies": 1,
+      "$comment": "Core NATS, NO JetStream: una peticion no se persiste, y si nadie responde quien llama lo sabe al instante (A-56). Ningun stream DEBE capturar `rpc.>`: si uno lo hace, quien llama recibe el acuse de JetStream como si fuera la respuesta y el que responde ejecuta igualmente (A-67). El aprovisionamiento no crea ninguno y `flux doctor` lo comprueba (rpc.doctor)."
+    },
+    "subject": {
+      "format": "rpc.<dominio>.<agregado>.v<major>.<operacion>",
+      "tokens": 5,
+      "pattern": "^rpc\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$",
+      "valid": [
+        "rpc.clientes.cliente.v1.obtener",
+        "rpc.clientes.cliente.v1.calcular-descuento",
+        "rpc.logistica.linea-envio.v2.reservar-stock"
+      ],
+      "invalid": [
+        "clientes.cliente.v1.obtener",
+        "rpc.clientes.cliente.v1",
+        "rpc.clientes.cliente.v1.obtener.x",
+        "rpc.Clientes.cliente.v1.obtener",
+        "rpc.clientes.cliente.v1.Obtener",
+        "rpc.clientes.cliente.v1.obtener_cliente",
+        "rpc.clientes.cliente.v0.obtener",
+        "rpc.clientes.cliente.v1.*",
+        "rpc.clientes.cliente.v1.>",
+        "rpc.clientes.>",
+        "state.clientes.cliente.v1.acme.cli-1"
+      ],
+      "$comment": "Cinco tokens, siempre. Es el subject de NATS de la operacion; el NOMBRE de la operacion —lo que reciben `request` y `respond`— es el mismo sin `rpc.` (rpc.operation)."
+    },
+    "operation": {
+      "format": "<dominio>.<agregado>.v<major>.<operacion>",
+      "tokens": 4,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$",
+      "equalsEventSubjectPattern": true,
+      "valid": [
+        "clientes.cliente.v1.obtener",
+        "clientes.cliente.v1.calcular-descuento",
+        "logistica.linea-envio.v2.reservar-stock"
+      ],
+      "invalid": [
+        "clientes.cliente.v1",
+        "rpc.clientes.cliente.v1.obtener",
+        "Clientes.cliente.v1.obtener",
+        "clientes.cliente.v1.Obtener",
+        "clientes.cliente.v1.obtener_cliente",
+        "clientes.cliente.v1.obtener.x",
+        "clientes.cliente.v0.obtener",
+        "clientes.cliente.v1.",
+        "clientes.cliente.v1.*",
+        "clientes.cliente.v1.>"
+      ],
+      "$comment": "El nombre de contrato de una operacion tiene la MISMA forma sintactica que el subject de un evento (naming.subject.pattern): cuatro tokens. Lo que las separa es el prefijo `rpc.` del subject de NATS, del `type` y de la ruta del esquema. Un nombre con el prefijo `rpc.` es un dominio reservado (RESERVED_DOMAIN); uno que no cumple el patron, INVALID_RPC_CALL."
+    },
+    "operationName": {
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "form": "infinitive-kebab-case",
+      "valid": [
+        "obtener",
+        "crear",
+        "calcular-precio",
+        "reservar-stock",
+        "validar-direccion"
+      ],
+      "invalid": [
+        "Obtener",
+        "obtener_cliente",
+        "obtener cliente",
+        "obtener.cliente",
+        "-obtener",
+        "obtener-",
+        "obtener--cliente",
+        ""
+      ],
+      "$comment": "La operacion va en INFINITIVO: `obtener`, `calcular-precio`. El evento va en pasado (`creado`); la orden, en infinitivo; asi se distinguen a simple vista aunque el prefijo `rpc.` ya los separe por construccion. El patron solo fija la sintaxis (kebab-case): que sea un infinitivo es una convencion de revision, como lo es el pasado de un evento (02-naming.md §1)."
+    },
+    "reserved": {
+      "domains": "naming.reservedDomains.names",
+      "errorCode": "RESERVED_DOMAIN",
+      "appliesTo": [
+        "request",
+        "respond"
+      ],
+      "prefixInOperationName": "RESERVED_DOMAIN",
+      "$comment": "`rpc` es un dominio reservado (naming.reservedDomains): `request` y `respond` rechazan cualquier dominio reservado con RESERVED_DOMAIN ANTES de tocar la red, igual que publish, subscribe y las cuatro operaciones de estado. Un nombre de operacion que lleve el prefijo (`rpc.clientes.cliente.v1.obtener`) tiene `rpc` por dominio: RESERVED_DOMAIN, con un mensaje que diga que el prefijo lo pone el SDK. publish() no puede escribir en `rpc.`. El patron de rpc.operation NO los rechaza (lo rechaza el codigo estable)."
+    },
+    "queueGroup": {
+      "name": "service-name",
+      "pattern": "naming.service.pattern",
+      "subscription": "exact-subject-per-operation",
+      "wildcardSubscriptionForbidden": true,
+      "sameGroupForEveryOperationOfTheService": true,
+      "$comment": "El grupo de cola es el NOMBRE DE SERVICIO: dos instancias del mismo servicio se reparten las peticiones (A-58); dos servicios distintos, dos grupos, y CADA UNO ejecuta cada peticion (A-60). La suscripcion es al subject EXACTO de cada operacion que atiende, NUNCA a `rpc.<dominio>.>`: con el comodin una operacion sin handler recibe interes y quien llama espera al timeout en vez de recibir `no responders` (A-64). El permiso del dueño SI es `rpc.<dominio>.>` (rpc.acl.ownerSubscribe): lo que se concede no es lo que se usa."
+    },
+    "type": {
+      "request": {
+        "format": "com.flux.rpc.<dominio>.<agregado>.<operacion>.request.v<major>",
+        "pattern": "^com\\.flux\\.rpc\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.request\\.v[1-9][0-9]{0,3}$",
+        "example": "com.flux.rpc.clientes.cliente.calcular-descuento.request.v1"
+      },
+      "reply": {
+        "format": "com.flux.rpc.<dominio>.<agregado>.<operacion>.reply.v<major>",
+        "pattern": "^com\\.flux\\.rpc\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.reply\\.v[1-9][0-9]{0,3}$",
+        "example": "com.flux.rpc.clientes.cliente.calcular-descuento.reply.v1"
+      },
+      "error": {
+        "value": "com.flux.rpc.error.v1",
+        "pattern": "^com\\.flux\\.rpc\\.error\\.v1$",
+        "sameForEveryOperation": true,
+        "$comment": "Un unico tipo de error para todas las operaciones: la respuesta de error no depende del contrato de la operacion. Su esquema es fijo (rpc.error.dataschema)."
+      },
+      "derivedFromSubject": true
+    },
+    "dataschema": {
+      "request": {
+        "format": "https://schemas.internal/rpc/<dominio>/<agregado>/<operacion>/request/<semver>.json",
+        "pattern": "^https://schemas\\.internal/rpc/[a-z0-9]+(-[a-z0-9]+)*/[a-z0-9]+(-[a-z0-9]+)*/[a-z0-9]+(-[a-z0-9]+)*/request/[0-9]+\\.[0-9]+\\.[0-9]+\\.json$"
+      },
+      "reply": {
+        "format": "https://schemas.internal/rpc/<dominio>/<agregado>/<operacion>/reply/<semver>.json",
+        "pattern": "^https://schemas\\.internal/rpc/[a-z0-9]+(-[a-z0-9]+)*/[a-z0-9]+(-[a-z0-9]+)*/[a-z0-9]+(-[a-z0-9]+)*/reply/[0-9]+\\.[0-9]+\\.[0-9]+\\.json$"
+      },
+      "error": "https://schemas.internal/system/rpc/error/1.0.0.json",
+      "withoutBundle": "<major>.0.0"
+    },
+    "headers": {
+      "required": [],
+      "readBySdk": [
+        "status 503 de la respuesta (no responders)"
+      ],
+      "envelopeIsTheOnlySourceOfMetadata": true,
+      "travelMeasured": true,
+      "$comment": "Ninguna cabecera es obligatoria ni la lee el SDK, salvo el ESTADO 503 con el que el broker dice `no responders`. Las cabeceras SI viajan en peticion y respuesta (A-74): se midio. Se decide no usarlas para `traceparent`, `correlationid` ni `tenantid`: un mensaje es un JSON completo (01-envelope.md §1), las cabeceras no las ve ninguna ACL, no las cubre la firma y abren una segunda fuente de verdad que puede discrepar del sobre. `Nats-Msg-Id` NO deduplica en core NATS: dos peticiones con el mismo se entregan dos veces (A-74)."
+    },
+    "envelope": {
+      "request": {
+        "correlationid": "event-in-progress-else-own-id",
+        "causationid": "event-in-progress-else-absent",
+        "tenantid": "event-in-progress-else-connection-else-system",
+        "traceparent": "active-context",
+        "subject": "aggregateId-when-given",
+        "partitionkey": "aggregateId-when-given",
+        "time": "now-when-built",
+        "dataclassification": "per-call-else-connection-default"
+      },
+      "reply": {
+        "source": "responder-service",
+        "correlationid": "request.correlationid",
+        "causationid": "request.id",
+        "tenantid": "request.tenantid",
+        "subject": "request.subject-when-present",
+        "partitionkey": "same-convention-as-events",
+        "traceparent": "responder-span-same-trace",
+        "dataclassification": "per-operation-else-connection-default"
+      },
+      "errorFallbackWhenRequestUnreadable": {
+        "correlationid": "own-id",
+        "tenantid": "system",
+        "causationid": "request.id-only-if-a-valid-string",
+        "validIdMaxCodePoints": 128,
+        "validIdAllowsControlCharacters": false,
+        "callerExemptedFromCheck4": {
+          "only": "error-with-tenantid-system-and-correlationid-equal-to-own-id",
+          "checksStillApplied": [
+            "causationid-is-request-id",
+            "error-data-fits-error-schema"
+          ]
+        }
+      },
+      "newRootAttributes": [],
+      "attributeOrder": "declaration-order-with-data-last",
+      "$comment": "Mismo CloudEvent que un evento: tenantid, correlationid, traceparent, clasificacion, validacion L3 y firma funcionan sin cambios. Ejemplos byte a byte en 11-request-reply.md §3.5 y conformance/cases/cross-sdk-rpc-envelope.json. Una peticion hecha DENTRO de un handler continua la cadena: hereda correlationid y tenantid del evento en curso y su causationid es el id de ese evento (09-multitenancy.md: tenantid se propaga sin modificar)."
+    },
+    "error": {
+      "dataKeys": [
+        "class",
+        "code",
+        "message",
+        "retryAfterMs"
+      ],
+      "required": [
+        "class",
+        "code",
+        "message"
+      ],
+      "classes": [
+        "retryable",
+        "permanent"
+      ],
+      "codePattern": "errors.codePattern",
+      "dataclassification": "internal",
+      "messageNeverContainsDataValues": true,
+      "messageLength": {
+        "unit": "unicode-code-points",
+        "min": 1,
+        "max": 1000,
+        "emptyOrWhitespaceReplacedBy": "el servicio rechazó la petición",
+        "truncatedTo": "999-code-points-plus-ellipsis"
+      },
+      "retryAfterMsOnlyWhen": "retryable",
+      "dataschema": "https://schemas.internal/system/rpc/error/1.0.0.json",
+      "schemaPath": "schemas/system/rpc/error/1.0.0.json",
+      "callerMapsTo": {
+        "retryable": "RetryableError",
+        "permanent": "PermanentError"
+      },
+      "handlerErrors": {
+        "RetryableError": "retryable",
+        "PermanentError": "permanent",
+        "recognizedByClassifier": "its-class",
+        "unknown": "permanent",
+        "unknownMessage": "generic-never-the-exception-text"
+      },
+      "$comment": "`class` es binaria: `poison` no viaja, porque es una calificacion de quien CONSUME un mensaje ilegible; para quien llama una peticion que el otro lado no pudo interpretar es PERMANENT (el responder la cuenta como `poison` en su metrica, y alerta). Un error DESCONOCIDO del handler se responde como PERMANENT: el presupuesto acotado de 04-errors.md §2.1 se cuenta por entregas de un consumidor y una llamada no tiene numero de entrega; la alternativa, RETRYABLE, haria que el handler de quien llama reintentase 6 veces en 51 minutos un bug del otro servicio (decidido provisionalmente). El mensaje de un error NO clasificado no reenvia el texto de la excepcion (puede llevar valores, rutas o PII): va al log del que responde."
+    },
+    "timeout": {
+      "defaultMs": 5000,
+      "minMs": 1,
+      "maxMs": 25000,
+      "integerOnly": true,
+      "ackWaitMs": 30000,
+      "maxBelowAckWait": true,
+      "outOfRangeCode": "INVALID_RPC_CALL",
+      "attemptsPerCall": 1,
+      "$comment": "5 s por defecto, 25 s como maximo: por debajo del `ack_wait` de 30 s (consumer.ackWaitSeconds), para que una llamada hecha desde un handler de eventos no provoque su reentrega. Un valor fuera de rango es un error (INVALID_RPC_CALL), no se recorta en silencio. La suma de varias llamadas dentro de un handler es de la aplicacion. `request` hace UN intento: los reintentos, si el SDK los ofrece, reutilizan el mismo id y los mismos bytes (rpc.idempotency)."
+    },
+    "idempotency": {
+      "responderMustDeduplicateById": true,
+      "retryReusesIdAndBytes": true,
+      "sdkAutomaticRetries": "optional-default-0",
+      "retryOnlyOn": [
+        "RPC_UNAVAILABLE",
+        "RPC_TIMEOUT"
+      ],
+      "coreNatsDeduplicates": false,
+      "timeoutIsAmbiguous": true,
+      "$comment": "Una orden puede llegar dos veces: un reintento tras un timeout —la operacion pudo ejecutarse— o dos copias. El broker NO deduplica en core (A-74). El que responde DEBE deduplicar por el `id` de la peticion (03-delivery.md §4); si el SDK reintenta, reutiliza el MISMO id y los mismos bytes (time incluido). Lo que NO cubre: un handler de eventos que reintenta por reentrega construye una peticion NUEVA (otro id); si la orden debe ser exactamente-una-vez a traves de reentregas, deduplica por una clave de negocio de `data`."
+    },
+    "signing": {
+      "staleRequestWindowSeconds": 300,
+      "appliesOnlyWithSigningMode": "require",
+      "symmetric": true,
+      "code": "STALE_REQUEST",
+      "repliesSignedByResponder": true,
+      "errorRepliesSigned": true,
+      "responderDoesNotRememberIds": true,
+      "$comment": "Con la firma en modo `require`, el que responde rechaza una peticion cuyo `time` se aleje mas de 300 s de su reloj (por delante o por detras): la firma por si sola no impide reenviar una peticion capturada. Sin `require` no se aplica: no protegeria nada. Dentro de la ventana la defensa es la idempotencia por `id`, la misma que protege los reintentos: el SDK NO recuerda ids (rechazar un id repetido romperia un reintento legitimo)."
+    },
+    "size": {
+      "maxMessageBytes": 1048576,
+      "brokerMaxPayloadDefault": 1048576,
+      "effectiveLimit": "min(maxMessageBytes, max_payload-anunciado-por-el-broker)",
+      "limitCountsHeaders": true,
+      "code": "RPC_MESSAGE_TOO_LARGE",
+      "requestTooLarge": "thrown-by-caller-before-network",
+      "replyTooLarge": "responder-replies-error-event",
+      "brokerOnOversize": "-ERR 'Maximum Payload Violation' y cierra la conexion",
+      "$comment": "1 MiB en cada sentido. Medido (A-65): max_payload por defecto 1048576; EXACTAMENTE ese tamano pasa y uno mas lo rechaza la libreria de NATS al instante (Node: InvalidArgumentError; async-nats: MaxPayloadExceeded); un cliente en bruto que lo envia recibe `-ERR 'Maximum Payload Violation'` y le cierran la conexion. Si es la RESPUESTA la que excede, la libreria lanza en quien responde y quien llama solo ve un timeout: por eso el que responde comprueba el tamano y contesta con un error. Mas de 1 MiB: claim-check, o paginar con un cursor en `data`."
+    },
+    "noResponders": {
+      "status": 503,
+      "code": "RPC_UNAVAILABLE",
+      "connectFlags": [
+        "headers",
+        "no_responders"
+      ],
+      "withoutFlagsCallerSeesTimeout": true,
+      "measuredLatencyMsLessThan": 10,
+      "windowAfterLastResponderLeavesMs": "a-few",
+      "$comment": "El broker contesta con un mensaje de estado 503 sin cuerpo en 1-2 ms (A-56). Solo si la conexion lo ha pedido en CONNECT (`headers` y `no_responders`): sin ellos no hay respuesta y quien llama espera al timeout (A-57). Hay una ventana de unos milisegundos tras irse el ultimo que responde en la que una peticion se pierde y da timeout en vez de 503 (A-70)."
+    },
+    "caller": {
+      "attempts": 1,
+      "replyChecks": [
+        "is-cloudevent",
+        "type-is-reply-or-error",
+        "causationid-is-request-id",
+        "correlationid-equals",
+        "tenantid-equals"
+      ],
+      "invalidReplyCode": "RPC_INVALID_REPLY",
+      "ignoresLateReplies": true,
+      "deniedCode": "PERMISSION_DENIED",
+      "deniedMustFailFast": true,
+      "$comment": "Una respuesta tardia LLEGA al inbox (el broker no la descarta, A-61): la ignora quien llama. Una peticion DENEGADA por la ACL falla en ~1 ms en @nats-io (RequestError con causa PermissionViolationError) pero en async-nats solo da un timeout con el `-ERR` por la conexion (A-72): el SDK DEBE escuchar el `-ERR` y competirlo con la respuesta, y lanzar PERMISSION_DENIED (06-security.md §3.7)."
+    },
+    "responder": {
+      "oneReplyPerRequest": true,
+      "noReplySubject": "not-served-counted-as-poison",
+      "unreadableRequest": "reply-permanent-error",
+      "invalidSchema": "reply-permanent-error-handler-not-called",
+      "tenantFilterByConnection": false,
+      "stop": "unsubscribe-then-wait-inflight-then-close",
+      "$comment": "Una respuesta por peticion (allow_responses lo hace cumplir, A-68). Una peticion sin subject de respuesta no se atiende (nadie espera el resultado de una orden): se cuenta como `poison`. El responder NO filtra por el tenant de `connect()`: en un grupo de cola compartido una instancia atada a un tenant recibiria las peticiones de otro y quien llama veria timeouts (el grupo no sabe de tenants); el tenant de la peticion llega al handler y es suyo autorizar (decidido provisionalmente). Al parar: dejar de escuchar, esperar a lo que esta en vuelo y cerrar; cerrar la conexion de golpe pierde lo que se atiende y dejar de escuchar antes hace que las siguientes den `no responders` en vez de perderse (A-62)."
+    },
+    "doctor": {
+      "check": "no-stream-captures-rpc",
+      "overlapsWith": "rpc.*.*.*.*",
+      "overlapsWithMeaning": "la FORMA de todo subject de operacion: `rpc.` y cuatro tokens. Se compara contra ella y no contra `rpc.>`: un filtro de seis tokens se solapa con `rpc.>` y no puede capturar ninguna operacion",
+      "inspects": [
+        "subjects"
+      ],
+      "algorithm": "token a token: `*` casa un token, `>` casa uno o mas al final; dos subjects se solapan si algun subject concreto casa con los dos",
+      "severity": "error",
+      "flagged": [
+        "rpc.>",
+        ">",
+        "*.>",
+        "rpc.*.>",
+        "rpc.clientes.>",
+        "rpc.otro.>",
+        "rpc.clientes.cliente.v1.obtener",
+        "*.*.*.*.*",
+        "rpc.*.*.*.*"
+      ],
+      "notFlagged": [
+        "clientes.>",
+        "dlq.>",
+        "state.>",
+        "*.*.*.*",
+        "*.*.*.*.*.*",
+        "rpc",
+        "rpc.clientes.cliente.v1"
+      ],
+      "withoutAckOnly": [
+        ">",
+        "*.>",
+        "*.*.*.*.*"
+      ],
+      "$commentWithoutAck": "JetStream solo deja crear SIN acuse (`no_ack`) un stream que captura todo o que se solapa con su propia API ($JS.API.>): `capturing all subjects requires no-ack to be true` o `subjects that overlap with jetstream api require no-ack to be true` (A-69). Esos no contestan con un acuse, pero SI cuentan como interes —quien llama ve un timeout en vez de `no responders`, A-67— y persisten cada peticion: el doctor los marca igual.",
+      "provisioningNeverCreates": "stream-whose-subjects-overlap-rpc",
+      "$comment": "Un stream que captura una operacion contesta a cada peticion con su acuse `{\"stream\":…,\"seq\":n}` (A-18, A-67): quien llama lo recibe como si fuera la respuesta (casi siempre: es una carrera con la respuesta real), el que responde ejecuta igualmente, y ademas el stream PERSISTE cada peticion, datos personales incluidos. `flux doctor` DEBE comprobarlo con ops credentials; `flux provision` no crea ninguno (EVT_<DOM> es `<dom>.>` y `rpc` es un dominio reservado, 02-naming.md §1.3). El algoritmo de solape se midio contra un broker con 16 patrones (A-69)."
+    },
+    "acl": {
+      "$comment": "Lo que la peticion/respuesta necesita, MEDIDO contra un broker (A-66, A-68, A-71, A-73) y que gen-acl.mjs PRODUCE (specification/06-security.md §3.9; ejecutado contra un nats-server real por scripts/verify-acl.mjs y por los casos S21 a S28 de conformance/security.mjs). Extiende security.acl: NO la sustituye. El llamante publica SOLO en el subject EXACTO de cada operacion concedida y se suscribe a su inbox privado; el dueno se suscribe a `rpc.<dominio>.>` y NO necesita ningun permiso de publicacion sobre inboxes: lo da allow_responses. Sin el inbox privado de la fase 1, cualquiera leeria las respuestas ajenas (A-71).",
+      "callerPublish": "^rpc\\.[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$",
+      "callerSubscribe": "security.acl.inbox.permissionPattern",
+      "callerNeverPublish": [
+        "rpc.>",
+        "rpc.*.>",
+        "rpc.clientes.>",
+        "rpc.clientes.cliente.v1.*",
+        "rpc.clientes.cliente.v1.>"
+      ],
+      "ownerSubscribe": "^rpc\\.[a-z0-9]+(-[a-z0-9]+)*\\.>$",
+      "ownerNeverSubscribe": [
+        "rpc.>",
+        "rpc.*.>",
+        ">"
+      ],
+      "ownerPublishOnInboxes": "never",
+      "ownerAllowResponses": {
+        "required": true,
+        "maxReplies": 1,
+        "defaultExpires": "none",
+        "recommendedExpiresSeconds": 30,
+        "expiresBelowAckWaitPlusSlack": true,
+        "$comment": "Medido (A-68): `allow_responses: true` admite UNA respuesta por peticion (la segunda es una violacion) y NO caduca; `{ max: n }` admite n; `{ expires }` deniega la que llega tarde. Responder a un subject que no es el `reply` de la peticion, tambien. Sin allow_responses el dueno no puede responder y quien llama ve un timeout. Como el timeout maximo es 25 s, una respuesta valida nunca llega despues: `{ max: 1, expires: 30s }` acota lo que puede hacer un dueno comprometido con los inboxes que ha visto, sin romper ninguna respuesta legitima. DEBERIA; lo decide el generador."
+      },
+      "ownerWithoutSubscribePermission": "callers-see-no-responders",
+      "$commentOwner": "Un dueno al que la ACL deniega la suscripcion parece un servicio CAIDO para quien llama: `no responders` (A-73). respond() DEBE fallar con PERMISSION_DENIED nombrando el subject (06-security.md §3.7), no arrancar mudo.",
+      "manifest": {
+        "$comment": "Las claves del manifiesto de ownership (examples/services.json) para peticion/respuesta. `calls` (quien llama) y `serves` (el dueno) son listas de OPERACIONES —el nombre de la operacion, sin el prefijo `rpc.`, que pone el SDK—, y de ellas salen los permisos de callerPublish/callerSubscribe y de ownerSubscribe/ownerAllowResponses de este bloque. scripts/check-protocol-json.mjs EJECUTA el generador sobre servicios de prueba y comprueba que emite exactamente eso, y que lo ancho (`rpc.>`, `rpc.<dominio>.>`, un permiso de publicacion sobre inboxes para el dueno, un allow_responses sin acotar) se detecta. Los errores del manifiesto dicen que esta mal y como se arregla (04-errors.md §5.2).",
+        "keys": [
+          "calls",
+          "serves"
+        ],
+        "entry": "<dominio>.<agregado>.v<major>.<operacion>",
+        "entryPattern": "rpc.operation.pattern",
+        "entryWithRpcPrefix": "RESERVED_DOMAIN",
+        "reservedDomainsRejected": true,
+        "wildcardsRejected": true,
+        "duplicatesRejected": true,
+        "nonListRejected": true,
+        "operationMustExistInBundleRpcIndex": true,
+        "calls": {
+          "grants": [
+            "callerPublish"
+          ],
+          "domainMustHaveOwner": true,
+          "ownDomainRejected": true,
+          "operationMustBeServed": true,
+          "$comment": "Un servicio que solo llama NO recibe ninguna suscripcion de dominio ni allow_responses: su unica suscripcion es el inbox privado. Una operacion que nadie atiende se rechaza en el manifiesto: quien llama solo veria `no responders` (RPC_UNAVAILABLE)."
+        },
+        "serves": {
+          "grants": [
+            "ownerSubscribe",
+            "ownerAllowResponses"
+          ],
+          "onlyOwnDomain": true,
+          "subscribePerDomain": true,
+          "noPublishOnInboxes": true,
+          "$comment": "Solo el dueno de un dominio atiende sus operaciones: con dos servicios sobre la misma operacion los dos la ejecutan y quien llama ve UNA respuesta (A-60). El permiso es `rpc.<dominio>.>` (uno por dominio servido), pero el SDK se suscribe al subject EXACTO de cada operacion (A-64). Un dueno que no declara `serves` no recibe ninguna suscripcion ni allow_responses."
+        },
+        "generatedAllowResponses": {
+          "max": 1,
+          "expires": "30s"
+        },
+        "tenantsModelBSamePermissions": true
+      }
+    },
+    "schemaPath": {
+      "request": "schemas/rpc/<dominio>/<agregado>/<operacion>/request/<major>.<minor>.<patch>.json",
+      "reply": "schemas/rpc/<dominio>/<agregado>/<operacion>/reply/<major>.<minor>.<patch>.json",
+      "immutableOncePublished": true,
+      "pairRequired": true,
+      "pairSameMajor": true,
+      "dataRootType": "object",
+      "errorSchema": "schemas/system/rpc/error/1.0.0.json",
+      "errorSchemaRequiredWithAnyRpcSchema": true,
+      "bundleIndex": "rpc",
+      "bundleIndexMaps": "<dominio>.<agregado>.v<major>.<operacion> -> { request, reply }: URI del esquema de version mas alta de su mayor, de cada uno",
+      "systemSchemas": "schemas/system/*: van en `schemas` del bundle, fuera de los indices"
+    },
+    "compatibility": {
+      "$comment": "05-compatibility.md vale igual, con la direccion INVERTIDA donde corresponde. Un esquema describe datos que fluyen de quien ESCRIBE a quien LEE: en la respuesta escribe el dueno y leen los llamantes (como un evento: muchos lectores independientes); en la peticion escriben los llamantes y lee el dueno (un solo lector, que es quien publica el esquema y lo despliega). De ahi: anadir un valor a un enum de una RESPUESTA exige `x-extensible-enum` (los llamantes que no lo conocen tienen que tolerarlo); en una PETICION no, porque el lector es el dueno y se despliega con el esquema. Todo lo demas rige igual en los dos. Y el ORDEN de despliegue: primero quien responde, despues quien llama (una peticion con un campo nuevo contra una instancia vieja es INVALID_SCHEMA).",
+      "request": {
+        "writer": "callers",
+        "reader": "owner",
+        "extensibleEnumRequiredToAddValue": false
+      },
+      "reply": {
+        "writer": "owner",
+        "reader": "callers",
+        "extensibleEnumRequiredToAddValue": true
+      },
+      "deployOrder": "responder-first-then-callers"
+    },
+    "metrics": {
+      "$comment": "specification/08-observability.md §2.5. NO van entre las SIETE de `observability.metrics` (las suites de los SDKs cuentan siete): como las de estado, van en su bloque. `operation` esta acotado (tantas como operaciones declaradas) y sirve como etiqueta. NUNCA el tenant, el id, el correlationid ni quien llama (servicio o cliente): una serie por cada uno.",
+      "flux_rpc_client_requests_total": {
+        "type": "counter",
+        "labels": [
+          "operation",
+          "outcome"
+        ],
+        "outcomes": [
+          "ok",
+          "unavailable",
+          "timeout",
+          "retryable",
+          "permanent",
+          "invalid_schema",
+          "invalid_reply"
+        ],
+        "outcomeMeaning": {
+          "ok": "llego una respuesta valida",
+          "unavailable": "RPC_UNAVAILABLE",
+          "timeout": "RPC_TIMEOUT",
+          "retryable": "llego un error con class retryable",
+          "permanent": "llego un error con class permanent, o PERMISSION_DENIED, STALE_REQUEST, RPC_MESSAGE_TOO_LARGE o un fallo de firma",
+          "invalid_schema": "INVALID_SCHEMA, al construir la peticion o al validar la respuesta",
+          "invalid_reply": "RPC_INVALID_REPLY"
+        },
+        "notCounted": [
+          "INVALID_RPC_CALL",
+          "RESERVED_DOMAIN"
+        ]
+      },
+      "flux_rpc_server_requests_total": {
+        "type": "counter",
+        "labels": [
+          "operation",
+          "outcome"
+        ],
+        "outcomes": [
+          "ok",
+          "retryable",
+          "permanent",
+          "poison",
+          "invalid_schema",
+          "invalid_signature",
+          "stale_request"
+        ],
+        "outcomeMeaning": {
+          "ok": "el handler devolvio una respuesta",
+          "retryable": "el handler fallo con un error retryable",
+          "permanent": "el handler fallo con un error permanent, o uno desconocido",
+          "poison": "la peticion no se pudo interpretar, o no traia subject de respuesta",
+          "invalid_schema": "la peticion no cumple su esquema, o la respuesta del handler no cumple el suyo",
+          "invalid_signature": "firma ausente o invalida en modo require",
+          "stale_request": "STALE_REQUEST"
+        }
+      },
+      "flux_rpc_duration_seconds": {
+        "type": "histogram",
+        "labels": [
+          "operation",
+          "role"
+        ],
+        "roles": [
+          "client",
+          "server"
+        ],
+        "buckets": "observability.durationBucketsSeconds",
+        "measures": {
+          "client": "desde que sale la peticion hasta que llega la respuesta o falla (un timeout dura su timeout)",
+          "server": "lo que tarda el handler, desde que se recibe la peticion hasta que sale la respuesta"
+        }
+      },
+      "operationLabelPattern": "^[a-z0-9]+(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*\\.v[1-9][0-9]{0,3}\\.[a-z0-9]+(-[a-z0-9]+)*$",
+      "forbiddenLabels": [
+        "tenantid",
+        "tenant",
+        "id",
+        "correlationid",
+        "caller",
+        "client",
+        "service"
+      ]
+    }
+  },
+  "edge": {
+    "status": "optional-extension-of-v1.1",
+    "spec": "specification/12-edge.md",
+    "capability": null,
+    "$comment": "El gateway HTTP de borde (gateway/): HTTP solo en el borde, nada dentro del ecosistema. NO es una capacidad de SDK (capabilities no lo lista y ningun SDK lo declara). Es normativo SOLO el formato de la entrega saliente (edge.delivery) y el id determinista de un hecho importado (edge.externalId, specification/01-envelope.md §2.6.1); el resto (edge.gateway) describe el gateway de referencia: es una implementacion, no el protocolo. Si algo diverge, manda la prosa de 12-edge.md.",
+    "normative": [
+      "delivery",
+      "externalId"
+    ],
+    "implementationOnly": [
+      "gateway",
+      "manifest"
+    ],
+    "delivery": {
+      "$comment": "Lo que recibe un sistema HTTP cuando flux le avisa de un evento (12-edge.md §4). Lo implementan los RECEPTORES, que flux no controla: por eso lleva vectores.",
+      "method": "POST",
+      "contentType": "application/cloudevents+json; charset=utf-8",
+      "contentTypeIsStructuredMode": true,
+      "body": {
+        "isEventVerbatim": true,
+        "serialization": "cloudevents.attributeOrder",
+        "dlqExtensionsStripped": true,
+        "sameBytesEveryAttempt": true,
+        "$comment": "El CloudEvent tal cual (01-envelope.md §6: data el ultimo, UTF-8 literal). Si el evento llevaba signature y signkeyid (07-signing.md) viajan tal cual."
+      },
+      "headers": {
+        "idempotencyKey": {
+          "name": "Idempotency-Key",
+          "value": "event.id",
+          "sameEveryAttempt": true
+        },
+        "signature": {
+          "name": "Flux-Signature"
+        },
+        "receiverMustNotAssumeOthers": true
+      },
+      "signature": {
+        "format": "t=<unix>,v1=<hex>[,v1=<hex>...]",
+        "pattern": "^t=[0-9]{1,15}(,v1=[0-9a-f]{64})+(,[a-z0-9]+=[^,]*)*$",
+        "valid": [
+          "t=1700000000,v1=8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84",
+          "t=1700000000,v1=8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84,v1=f63f1341b06e485fe1fe78cbfd5f6d4cee0d492c21bbc3333af817254d0db38a",
+          "t=1700000000,v1=8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84,v2=lo-que-venga"
+        ],
+        "invalid": [
+          "v1=8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84",
+          "t=1700000000",
+          "t=1700000000,v1=8DBBBBF4523B10BBB793E74D854144C45ACCCC2D233667B1C06B805B6DED8A84",
+          "t=1700000000,v1=8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a8",
+          "t=1700000000,v1=zzbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84",
+          "t=17.5,v1=8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84",
+          "t=,v1=8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84"
+        ],
+        "algorithm": "HMAC-SHA256",
+        "key": "secret-utf8-bytes",
+        "signedMessage": "<t>.<body-bytes>",
+        "encoding": "hex-lowercase",
+        "hexLength": 64,
+        "timestampUnit": "seconds",
+        "timestampRenewedEveryAttempt": true,
+        "multipleV1ForRotation": true,
+        "unknownFieldsIgnored": true,
+        "receiver": {
+          "verifyRawBytes": true,
+          "validateHexFormatBeforeDecoding": true,
+          "compare": "constant-time",
+          "toleranceSeconds": 300,
+          "toleranceSymmetric": true,
+          "rejectedAs": "4xx",
+          "deduplicateBy": "Idempotency-Key"
+        },
+        "secret": {
+          "neverInConfiguration": true,
+          "opaque": true,
+          "recommendedMinBytes": 32
+        },
+        "vectors": [
+          {
+            "name": "cuerpo minimo",
+            "secret": "s3cr3t",
+            "t": 1700000000,
+            "body": "{\"a\":1}",
+            "v1": "8dbbbbf4523b10bbb793e74d854144c45acccc2d233667b1c06b805b6ded8a84"
+          },
+          {
+            "name": "cuerpo vacio",
+            "secret": "s3cr3t",
+            "t": 1700000000,
+            "body": "",
+            "v1": "f63f1341b06e485fe1fe78cbfd5f6d4cee0d492c21bbc3333af817254d0db38a"
+          },
+          {
+            "name": "evento de inventario con no-ASCII (12-edge.md §4.1)",
+            "secret": "whsec_flux_prueba_0123456789abcdef",
+            "t": 1787221600,
+            "body": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/inventario-api\",\"type\":\"com.flux.inventario.stock.ajustado.v1\",\"time\":\"2026-08-20T10:25:39.412Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/inventario/stock/ajustado/1.0.0.json\",\"subject\":\"sku-77\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"2.1.0\",\"dataclassification\":\"internal\",\"partitionkey\":\"sku-77\",\"data\":{\"sku\":\"sku-77\",\"almacen\":\"Málaga\",\"delta\":-3,\"aggregateVersion\":12}}",
+            "v1": "3f247f6e0826ff51981ff1403ffc24b9abf8ac981c53818dc897b06173e9eba8"
+          },
+          {
+            "name": "GitHub: el vector publicado en «Validating webhook deliveries» (sin t: sha256=<hex> sobre el cuerpo)",
+            "secret": "It's a Secret to Everybody",
+            "t": null,
+            "body": "Hello, World!",
+            "v1": "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+          }
+        ],
+        "rotationVector": {
+          "secrets": [
+            "whsec_flux_prueba_0123456789abcdef",
+            "whsec_flux_nueva_fedcba9876543210"
+          ],
+          "t": 1787221600,
+          "body": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/inventario-api\",\"type\":\"com.flux.inventario.stock.ajustado.v1\",\"time\":\"2026-08-20T10:25:39.412Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/inventario/stock/ajustado/1.0.0.json\",\"subject\":\"sku-77\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"2.1.0\",\"dataclassification\":\"internal\",\"partitionkey\":\"sku-77\",\"data\":{\"sku\":\"sku-77\",\"almacen\":\"Málaga\",\"delta\":-3,\"aggregateVersion\":12}}",
+          "v1": [
+            "3f247f6e0826ff51981ff1403ffc24b9abf8ac981c53818dc897b06173e9eba8",
+            "5a9bd3b252f61ba78778351adef803dfb1c1c167101bbd687aa23c02ebd302e0"
+          ]
+        }
+      },
+      "response": {
+        "bodyIgnored": true,
+        "bodyNeverLogged": true,
+        "redirectsFollowed": false,
+        "codeFormat": "HTTP_<status>",
+        "codePattern": "^HTTP_[1-5][0-9][0-9]$",
+        "ack": {
+          "httpStatus": "2xx"
+        },
+        "retryable": {
+          "httpStatus": "errors.classes.retryable.httpStatus",
+          "budget": 6
+        },
+        "retryableBounded": {
+          "httpStatus": [
+            408,
+            425
+          ],
+          "alsoEveryOther5xx": true,
+          "budget": 2
+        },
+        "permanent": {
+          "httpStatus": "3xx-and-4xx-not-listed",
+          "budget": 1
+        },
+        "firmRejectedIsPermanent": true,
+        "network": {
+          "retryable": [
+            "TIMEOUT",
+            "ECONNRESET",
+            "ECONNREFUSED",
+            "ETIMEDOUT",
+            "EPIPE",
+            "EHOSTUNREACH",
+            "ENETUNREACH",
+            "EAI_AGAIN"
+          ],
+          "retryableBounded": "anything-else",
+          "tlsVerificationFailure": {
+            "class": "permanent",
+            "code": "TLS_VERIFICATION_FAILED",
+            "systemCodes": [
+              "DEPTH_ZERO_SELF_SIGNED_CERT",
+              "SELF_SIGNED_CERT_IN_CHAIN",
+              "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+              "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+              "CERT_HAS_EXPIRED",
+              "CERT_NOT_YET_VALID",
+              "ERR_TLS_CERT_ALTNAME_INVALID",
+              "HOSTNAME_MISMATCH"
+            ]
+          }
+        },
+        "examples": [
+          {
+            "status": 200,
+            "outcome": "ack"
+          },
+          {
+            "status": 201,
+            "outcome": "ack"
+          },
+          {
+            "status": 204,
+            "outcome": "ack"
+          },
+          {
+            "status": 301,
+            "outcome": "permanent"
+          },
+          {
+            "status": 302,
+            "outcome": "permanent"
+          },
+          {
+            "status": 308,
+            "outcome": "permanent"
+          },
+          {
+            "status": 400,
+            "outcome": "permanent"
+          },
+          {
+            "status": 401,
+            "outcome": "permanent"
+          },
+          {
+            "status": 403,
+            "outcome": "permanent"
+          },
+          {
+            "status": 404,
+            "outcome": "permanent"
+          },
+          {
+            "status": 410,
+            "outcome": "permanent"
+          },
+          {
+            "status": 413,
+            "outcome": "permanent"
+          },
+          {
+            "status": 422,
+            "outcome": "permanent"
+          },
+          {
+            "status": 408,
+            "outcome": "retryable-bounded"
+          },
+          {
+            "status": 425,
+            "outcome": "retryable-bounded"
+          },
+          {
+            "status": 429,
+            "outcome": "retryable"
+          },
+          {
+            "status": 500,
+            "outcome": "retryable-bounded"
+          },
+          {
+            "status": 501,
+            "outcome": "retryable-bounded"
+          },
+          {
+            "status": 505,
+            "outcome": "retryable-bounded"
+          },
+          {
+            "status": 502,
+            "outcome": "retryable"
+          },
+          {
+            "status": 503,
+            "outcome": "retryable"
+          },
+          {
+            "status": 504,
+            "outcome": "retryable"
+          }
+        ]
+      },
+      "timeout": {
+        "defaultMs": 10000,
+        "maxMs": 25000,
+        "maxBelowAckWait": true,
+        "scope": "total-attempt"
+      },
+      "retryAfter": {
+        "appliesTo": "first-retry-only",
+        "maxMs": 300000,
+        "formats": [
+          "delta-seconds",
+          "http-date"
+        ],
+        "onlyOn": "retryable-outcomes",
+        "$comment": "Con backoff configurado, JetStream ignora el delay de un nak desde la segunda reentrega (03-delivery.md §2.2; A-158)."
+      },
+      "retries": "consumer-canonical-config",
+      "ordering": "none",
+      "concurrencyPerDelivery": "sequential",
+      "deliveriesPerSubjectPerClient": 1,
+      "$commentOnePerSubject": "Dos URLs para el mismo evento compartirian durable, y un durable compartido reparte los mensajes entre quienes lo usan (A-47).",
+      "classification": {
+        "allowedByDefault": [
+          "public",
+          "internal"
+        ],
+        "confidentialRequiresExplicitOptIn": true,
+        "confidentialRequiresHttps": true,
+        "restricted": "never",
+        "deniedCode": "DELIVERY_CLASSIFICATION_DENIED",
+        "deniedClass": "permanent",
+        "deniedMessageNeverQuotesData": true,
+        "spec": "specification/06-security.md §5"
+      },
+      "receiverMust": [
+        "verify-raw-bytes",
+        "validate-hex-format",
+        "constant-time-compare",
+        "check-tolerance-symmetric",
+        "deduplicate-by-idempotency-key",
+        "2xx-only-after-storing"
+      ],
+      "state": {
+        "normative": false,
+        "bodyIsEvent": false,
+        "body": "state-entry-json",
+        "fields": [
+          "contract",
+          "tenantId",
+          "key",
+          "deleted",
+          "aggregateVersion",
+          "revision",
+          "data"
+        ],
+        "idempotencyKey": "<contract>/<tenant>/<key>@<revision>",
+        "defaultClassification": "confidential",
+        "$comment": "watch entrega la ENTRADA, no el CloudEvent: el SDK no expone el sobre. Por eso no es normativo (12-edge.md §4.8)."
+      }
+    },
+    "externalId": {
+      "spec": "specification/01-envelope.md §2.6.1",
+      "layout": "uuidv7",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "valid": [
+        "01a01eb4-7a54-7325-ac9b-67da707ec1d4",
+        "00000000-0000-7fdc-8906-90c15f53aa90",
+        "01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55"
+      ],
+      "invalid": [
+        "01a01eb4-7a54-4325-ac9b-67da707ec1d4",
+        "01a01eb4-7a54-7325-1c9b-67da707ec1d4",
+        "01a01eb4-7a54-7325-cc9b-67da707ec1d4",
+        "01A01EB4-7A54-7325-ac9b-67DA707EC1D4",
+        "01a01eb47a54-7325-ac9b-67da707ec1d4"
+      ],
+      "timeBits": 48,
+      "randomBits": 74,
+      "randABits": 12,
+      "randBBits": 62,
+      "derivation": "first-74-bits-of-SHA-256(source|externalKey)",
+      "hash": "SHA-256",
+      "separator": "|",
+      "encoding": "UTF-8-literal",
+      "timeIs": "the-instant-of-the-external-fact",
+      "requiresTime": true,
+      "timeNeverNow": true,
+      "externalKeyMinBytes": 1,
+      "externalKeyMaxBytes": 512,
+      "sourceMustNotContain": "|",
+      "msRange": [
+        0,
+        281474976710655
+      ],
+      "pureFunction": true,
+      "keyIsUniquePerFactWithinSource": true,
+      "doesNotReplaceConsumerDedupe": true,
+      "sdkApi": "publish(subject, data, { externalKey, time })",
+      "casesFile": "conformance/cases/cross-sdk-external-id.json",
+      "vectors": [
+        {
+          "source": "/produccion/pasarela-web",
+          "externalKey": "pasarela:evt_1Nx",
+          "time": "2026-08-20T10:25:39.412Z",
+          "id": "01a01eb4-7a54-7325-ac9b-67da707ec1d4"
+        },
+        {
+          "source": "/produccion/pasarela-web",
+          "externalKey": "pasarela:evt_1Ny",
+          "time": "2026-08-20T10:25:39.412Z",
+          "id": "01a01eb4-7a54-7923-9653-1de6ff56d23a"
+        },
+        {
+          "source": "/produccion/otra-web",
+          "externalKey": "pasarela:evt_1Nx",
+          "time": "2026-08-20T10:25:39.412Z",
+          "id": "01a01eb4-7a54-7b72-9f1e-b64778eeb41f"
+        },
+        {
+          "source": "/produccion/pasarela-web",
+          "externalKey": "pasarela:evt_1Nx",
+          "time": "2026-08-20T10:25:39.413Z",
+          "id": "01a01eb4-7a55-7325-ac9b-67da707ec1d4"
+        },
+        {
+          "source": "/dev/tienda-web",
+          "externalKey": "pedido-ñandú-ß-日本",
+          "time": "2024-02-29T23:59:59.999Z",
+          "id": "018df74f-83ff-72cc-9c87-4843a505450d"
+        },
+        {
+          "source": "/dev/a",
+          "externalKey": "k",
+          "time": "1970-01-01T00:00:00.000Z",
+          "id": "00000000-0000-7fdc-8906-90c15f53aa90"
+        }
+      ],
+      "providerWithoutFactTime": {
+        "hasDeterministicId": false,
+        "gatewayHook": "idempotent-false",
+        "msZeroAdopted": false
+      }
+    },
+    "manifest": {
+      "$comment": "`via` es una ANOTACION del manifiesto (scripts/lib/manifest.mjs, specification/06-security.md §3 y 12-edge.md §3): sus permisos son los de cualquier servicio con lo mismo declarado.",
+      "key": "via",
+      "values": [
+        "gateway"
+      ],
+      "unknownValueRejected": true,
+      "annotationOnly": true,
+      "extraPermissions": "none",
+      "gatewayNeedsSpecialPermissions": false,
+      "servesRejected": true,
+      "serviceHasItsOwnIdentity": true
+    },
+    "gateway": {
+      "implementation": true,
+      "package": "gateway/",
+      "framework": "none",
+      "httpServer": "node:http",
+      "$comment": "Describe el gateway de REFERENCIA. No es el protocolo: otro gateway puede hacerlo distinto mientras respete edge.delivery y edge.externalId.",
+      "routes": [
+        {
+          "method": "POST",
+          "path": "/v1/events/{subject}",
+          "does": "publish",
+          "response": 202
+        },
+        {
+          "method": "PUT",
+          "path": "/v1/state/{contract}/{key}",
+          "does": "state.put",
+          "response": 200
+        },
+        {
+          "method": "DELETE",
+          "path": "/v1/state/{contract}/{key}",
+          "does": "state.delete",
+          "response": 200
+        },
+        {
+          "method": "GET",
+          "path": "/v1/state/{contract}/{key}",
+          "does": "state.get",
+          "response": 200
+        },
+        {
+          "method": "POST",
+          "path": "/v1/rpc/{operation}",
+          "does": "request",
+          "response": 200
+        },
+        {
+          "method": "POST",
+          "path": "/v1/hooks/{name}",
+          "does": "publish-from-third-party",
+          "response": 202,
+          "auth": "hmac"
+        },
+        {
+          "method": "GET",
+          "path": "/healthz",
+          "does": "health",
+          "response": 200,
+          "auth": "none"
+        }
+      ],
+      "headers": {
+        "aggregateId": "Flux-Aggregate-Id",
+        "tenant": "Flux-Tenant",
+        "classification": "Flux-Classification",
+        "eventTime": "Flux-Event-Time",
+        "timeoutMs": "Flux-Timeout-Ms",
+        "idempotencyKey": "Idempotency-Key"
+      },
+      "idempotencyKeyRequiresEventTime": true,
+      "bodyIsDataObject": true,
+      "envelopeNeverWrittenByHand": true,
+      "auth": {
+        "scheme": "Bearer",
+        "storedAs": "sha256",
+        "plaintextTokenStored": false,
+        "compare": "timingSafeEqual-of-sha256-digests",
+        "compareLoopsAllClients": true,
+        "sameResponseForUnknownAndMissing": true,
+        "tokenBytes": 32,
+        "tokensPerClient": "many",
+        "hooksAuthenticatedBy": "hmac-not-bearer",
+        "hookWithoutVerifyRefusesToStart": true,
+        "hookVerifySchemes": [
+          "hmac-sha256"
+        ],
+        "hookSignatureFormats": [
+          "hex",
+          "sha256=hex",
+          "stripe"
+        ],
+        "hookToleranceSecondsDefault": 300
+      },
+      "hooks": {
+        "keyNamespace": "<hook>:<providerKey>",
+        "timeFrom": [
+          "body",
+          "header"
+        ],
+        "timeUnits": [
+          "seconds",
+          "milliseconds",
+          "iso"
+        ],
+        "defaultClassification": "confidential",
+        "dataSelection": "pick-or-whole-body",
+        "idempotentFalseRequiresExplicit": true,
+        "duplicateReturnsSameId": true,
+        "duplicateStatus": 202,
+        "publishesOnlyInOwnDomain": true
+      },
+      "limits": {
+        "maxBodyBytes": 1048576,
+        "maxBodyBytesIsEventLimit": true,
+        "rejectsBeforeReading": true,
+        "closesConnectionOnOversize": true,
+        "chunkedStopsAtLimit": true,
+        "rateLimitPer": "token",
+        "hookRateLimitPer": "hook-name",
+        "rateLimitIsPerInstance": true,
+        "rateLimitAlgorithm": "token-bucket",
+        "serverTimeoutMs": 60000,
+        "serverTimeoutAboveRpcMaxMs": true,
+        "connectionsCheckingIntervalMs": 1000,
+        "headersTimeoutMs": 10000,
+        "requestTimeoutMs": 30000
+      },
+      "tls": {
+        "modes": [
+          "terminates-in-front",
+          "in-gateway"
+        ],
+        "atLeastOneRequiredInProduction": true,
+        "inGatewayConfig": [
+          "certFile",
+          "keyFile"
+        ],
+        "natsTlsSeparate": true
+      },
+      "logging": {
+        "neverLogs": [
+          "data",
+          "authorization",
+          "token",
+          "secrets",
+          "response-body"
+        ],
+        "logsDataOfConfidential": false,
+        "logsDataOfAnyClassification": false,
+        "logs": [
+          "client",
+          "route",
+          "status",
+          "durationMs",
+          "eventId",
+          "subjectOrOperation",
+          "code"
+        ]
+      },
+      "config": {
+        "file": "gateway.json",
+        "holdsSecrets": false,
+        "secretsByEnvVarName": true,
+        "refusesPlaintextSecretKeys": [
+          "nkeySeed",
+          "credsContent",
+          "token",
+          "secret",
+          "password",
+          "pass"
+        ],
+        "refusesNatsSeedShapedValues": true,
+        "missingEnvVarNamedInError": true,
+        "tokensAreSha256Hex": true,
+        "onePerSubjectPerClient": true,
+        "hookNamesUniqueAcrossClients": true
+      },
+      "shutdown": {
+        "order": [
+          "stop-accepting",
+          "answer-in-flight-with-connection-close",
+          "close-idle",
+          "drain-nats"
+        ],
+        "hardDeadline": true
+      },
+      "errors": {
+        "bodyShape": {
+          "error": [
+            "code",
+            "class",
+            "message",
+            "retryAfterMs"
+          ]
+        },
+        "classes": [
+          "retryable",
+          "permanent"
+        ],
+        "statusRule": "4xx-client-5xx-ecosystem-class-says-if-retry-helps",
+        "messageNeverQuotesData": true,
+        "retryAfterHeaderOnRetryable": true,
+        "protocolCodes": {
+          "INVALID_SCHEMA": {
+            "status": 422,
+            "class": "permanent",
+            "definedIn": "reused"
+          },
+          "INVALID_DATACLASSIFICATION": {
+            "status": 400,
+            "class": "permanent",
+            "definedIn": "reused"
+          },
+          "SCHEMA_NOT_FOUND": {
+            "status": 500,
+            "class": "permanent",
+            "definedIn": "reused"
+          },
+          "RESERVED_DOMAIN": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "INVALID_STATE_CONTRACT": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "INVALID_STATE_KEY": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "INVALID_TENANT_FOR_STATE": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "MISSING_AGGREGATE_VERSION": {
+            "status": 422,
+            "class": "permanent"
+          },
+          "STATE_CONFLICT": {
+            "status": 409,
+            "class": "retryable"
+          },
+          "INVALID_RPC_CALL": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "RPC_UNAVAILABLE": {
+            "status": 503,
+            "class": "retryable",
+            "retryAfterSeconds": 1
+          },
+          "RPC_TIMEOUT": {
+            "status": 504,
+            "class": "retryable",
+            "ambiguous": true
+          },
+          "RPC_MESSAGE_TOO_LARGE": {
+            "status": 413,
+            "class": "permanent"
+          },
+          "RPC_INVALID_REPLY": {
+            "status": 500,
+            "class": "permanent"
+          },
+          "STALE_REQUEST": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "PERMISSION_DENIED": {
+            "status": 403,
+            "class": "permanent",
+            "deniedByBroker": true
+          },
+          "NOT_PROVISIONED": {
+            "status": 500,
+            "class": "permanent"
+          }
+        },
+        "remoteErrors": {
+          "retryable": 503,
+          "permanent": 422,
+          "keepsTheirCode": true
+        },
+        "notSurfaced": {
+          "CONNECTION_REJECTED": "connect",
+          "INVALID_CREDENTIALS": "connect",
+          "INVALID_TLS_OPTIONS": "connect",
+          "STATE_SUBJECT_MISMATCH": "consume",
+          "MISSING_SIGNATURE": "signing-not-enabled-in-gateway",
+          "INVALID_SIGNATURE": "signing-not-enabled-in-gateway",
+          "UNKNOWN_SIGNING_KEY": "signing-not-enabled-in-gateway",
+          "SIGNING_KEY_MISMATCH": "signing-not-enabled-in-gateway"
+        },
+        "codes": {
+          "EDGE_UNAUTHENTICATED": {
+            "status": 401,
+            "class": "permanent"
+          },
+          "EDGE_RATE_LIMITED": {
+            "status": 429,
+            "class": "retryable"
+          },
+          "EDGE_BODY_TOO_LARGE": {
+            "status": 413,
+            "class": "permanent"
+          },
+          "EDGE_INVALID_BODY": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "EDGE_UNSUPPORTED_MEDIA_TYPE": {
+            "status": 415,
+            "class": "permanent"
+          },
+          "EDGE_INVALID_REQUEST": {
+            "status": 400,
+            "class": "permanent"
+          },
+          "EDGE_TENANT_NOT_ALLOWED": {
+            "status": 403,
+            "class": "permanent"
+          },
+          "EDGE_NOT_FOUND": {
+            "status": 404,
+            "class": "permanent"
+          },
+          "EDGE_METHOD_NOT_ALLOWED": {
+            "status": 405,
+            "class": "permanent"
+          },
+          "EDGE_INVALID_WEBHOOK_SIGNATURE": {
+            "status": 401,
+            "class": "permanent"
+          },
+          "EDGE_WEBHOOK_TIMESTAMP_OUT_OF_TOLERANCE": {
+            "status": 401,
+            "class": "permanent"
+          },
+          "EDGE_WEBHOOK_PAYLOAD_INVALID": {
+            "status": 422,
+            "class": "permanent"
+          },
+          "EDGE_SHUTTING_DOWN": {
+            "status": 503,
+            "class": "retryable"
+          },
+          "EDGE_INTERNAL": {
+            "status": 500,
+            "class": "permanent"
+          }
+        },
+        "codesAreNotProtocolCodes": true
+      }
+    }
   }
 }

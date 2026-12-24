@@ -19,7 +19,10 @@ mismo, agrupar deja de funcionar en cuanto el ecosistema es polyglot — que es 
 ## 2. Métricas obligatorias
 
 Un SDK L2 **DEBE** exponer estas siete. Nombres en formato Prometheus; un SDK con otro
-backend **DEBE** conservar los nombres y las etiquetas.
+backend **DEBE** conservar los nombres y las etiquetas. Un SDK que declara la capacidad `state`
+([10-state.md](10-state.md)) **DEBE** exponer además la de [§2.4](#24-flux_state_writes_total--la-capacidad-state), y uno
+que declara `rpc` ([11-request-reply.md](11-request-reply.md)), las tres de
+[§2.5](#25-las-métricas-de-la-capacidad-rpc).
 
 | Métrica | Tipo | Etiquetas |
 |---|---|---|
@@ -40,7 +43,8 @@ code     = el código estable de la clasificación   ("HTTP_503", "PEDIDO_YA_CAN
 attempt  = 1..max_deliver
 ```
 
-`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando.
+`flux_connection_state`: `1` conectado, `0` desconectado, `2` reconectando. **DEBE** cambiar con cada caída y cada vuelta, no solo en `connect()` y
+`close()`: una métrica fija en `1` con el broker muerto es peor que no tenerla ([03-delivery.md §6](03-delivery.md)).
 
 **`invalid_schema` e `invalid_signature` NO son opcionales.** Un SDK **DEBE** emitirlos
 siempre que un evento muera por esas causas, incluido cuando `publish()` **lanza**.
@@ -63,6 +67,9 @@ sirve al desarrollador que la provoca; la métrica, a quien opera el ecosistema.
   [04-errors.md](04-errors.md) exige códigos estables para `dlqerror`.
 - **NUNCA** se etiqueta con `tenantid`, `id` ni `correlationid`. Un tenant nuevo no
   debe crear series temporales nuevas; para eso están las trazas.
+
+- **La etiqueta `consumer` es el durable sin el sufijo de tenant ni el de réplica**, también en los eventos, y `flux_consumer_pending` es la
+  suma de los durables de la serie (§2.4).
 
 > La cardinalidad no avisa: el sistema funciona en desarrollo con tres tenants y muere
 > en producción con diez mil. Y el fallo se manifiesta como "Prometheus se ha quedado
@@ -119,6 +126,108 @@ entregados** a ese consumidor. No son los entregados y sin confirmar.
   esperando ack. Se ve en `flux_event_handler_duration_seconds`.
 - Un consumidor **muerto** sí: deja de recoger mensajes y `num_pending` sube sin
   techo. Es la señal, y la conexión sigue reportándose sana mientras tanto.
+
+### 2.4 `flux_state_writes_total` — la capacidad `state`
+
+| Métrica | Tipo | Etiquetas |
+|---|---|---|
+| `flux_state_writes_total` | Counter | `contract`, `outcome` |
+
+```
+contract = <dominio>.<agregado>.v<major>      ("clientes.cliente.v1")
+outcome  = ok | stale | conflict | invalid_schema
+```
+
+Cuenta cada `put` y cada `delete` ([10-state.md §3](10-state.md)), sin distinguirlos: una lápida
+es un valor más.
+
+| `outcome` | Cuándo |
+|---|---|
+| `ok` | Se escribió: `applied: true` |
+| `stale` | La versión no avanzaba: `applied: false`, `outcome: "stale"`. **No es un error** |
+| `conflict` | El chequeo de secuencia agotó sus 3 intentos: `STATE_CONFLICT` |
+| `invalid_schema` | `MISSING_AGGREGATE_VERSION`, o la validación L3 de `data` falla: `INVALID_SCHEMA` (no cumple su esquema) **o `SCHEMA_NOT_FOUND`** (modo estricto: el esquema del contrato, o el de la lápida, no está en el bundle) |
+
+**`invalid_schema` se emite también cuando la llamada lanza**, por la misma razón que en
+[§2.1](#21-valores-de-las-etiquetas): una excepción sirve a quien la provoca, y la métrica a quien
+opera el ecosistema. Es lo mismo que hace `publish()` con un evento: **cualquier** fallo de L3 es
+`invalid_schema`, también el esquema ausente del bundle en modo estricto. Los demás errores de la
+llamada —`INVALID_STATE_CONTRACT`, `INVALID_STATE_KEY`, `INVALID_TENANT_FOR_STATE`,
+`RESERVED_DOMAIN`— son errores de programación y **no** se cuentan (el primero, además, porque su
+valor es el de la etiqueta `contract`: uno mal formado crearía una serie por cada error de tipeo);
+tampoco un fallo de transporte, que es RETRYABLE y ya lo cuenta la conexión.
+
+**Cardinalidad.** `contract` está acotado —hay tantos como contratos de estado declarados— y sirve
+como etiqueta. **Nunca** la clave ni el tenant: la clave tiene una serie por cada agregado del
+dominio, y el tenant, una por cada cliente de la plataforma. Es la regla de
+§2.2, aplicada a lo único que el estado añade.
+
+**Lo que se reutiliza.** Un `watch` se mide con las métricas de consumo de §2 sin cambiar ninguna:
+
+- `subject` = **`state.<contrato>`** (`state.clientes.cliente.v1`), acotado como cualquier otro;
+- `consumer` = el durable **sin el sufijo de tenant** (`tienda-web__state_clientes_cliente_v1`),
+  aunque el servicio tenga un durable por tenant ([10-state.md §5.2](10-state.md)): con el
+  sufijo, cada tenant nuevo crearía series nuevas;
+- `flux_consumer_pending` es la **suma** de los durables del servicio para ese contrato, no el
+  valor del último sondeado: varios durables con las mismas etiquetas se pisarían entre sí.
+
+### 2.5 Las métricas de la capacidad `rpc`
+
+| Métrica | Tipo | Etiquetas |
+|---|---|---|
+| `flux_rpc_client_requests_total` | Counter | `operation`, `outcome` |
+| `flux_rpc_server_requests_total` | Counter | `operation`, `outcome` |
+| `flux_rpc_duration_seconds` | Histogram | `operation`, `role` |
+
+```
+operation = <dominio>.<agregado>.v<major>.<operacion>      ("clientes.cliente.v1.calcular-descuento": sin el prefijo rpc.)
+role      = client | server
+```
+
+Van en **su propio bloque** (`protocol.json` → `rpc.metrics`), **no entre las siete**: las suites de los SDKs cuentan
+exactamente siete, y una capacidad opcional no puede cambiar esa cuenta (la de estado, §2.4, hace lo mismo).
+
+**`outcome` del cliente** (`flux_rpc_client_requests_total`), uno por llamada:
+
+| `outcome` | Cuándo |
+|---|---|
+| `ok` | Llegó una respuesta válida |
+| `unavailable` | `RPC_UNAVAILABLE`: nadie escucha la operación |
+| `timeout` | `RPC_TIMEOUT` |
+| `retryable` | Llegó un error con `class: retryable` |
+| `permanent` | Llegó un error con `class: permanent`, o `PERMISSION_DENIED`, `STALE_REQUEST`, `RPC_MESSAGE_TOO_LARGE` o un fallo de firma |
+| `invalid_schema` | `INVALID_SCHEMA`, al construir la petición o al validar la respuesta |
+| `invalid_reply` | `RPC_INVALID_REPLY`: lo que llegó no es la respuesta a esta petición |
+
+**`outcome` del servidor** (`flux_rpc_server_requests_total`), uno por petición recibida:
+
+| `outcome` | Cuándo |
+|---|---|
+| `ok` | El handler devolvió una respuesta |
+| `retryable` / `permanent` | El handler falló con un error de esa clase (un error **desconocido** es `permanent`) |
+| `poison` | La petición **no se pudo interpretar**, o no traía subject de respuesta. **Es lo que debe despertar a alguien**: alguien publica a mano, o hay un SDK roto |
+| `invalid_schema` | La petición no cumple su esquema, o la respuesta del handler no cumple el suyo |
+| `invalid_signature` | Firma ausente, inválida o de otro servicio en modo `require` |
+| `stale_request` | `STALE_REQUEST`: `time` a más de 300 s |
+
+**`invalid_schema` se emite también cuando la llamada lanza**, por la misma razón que en [§2.1](#21-valores-de-las-etiquetas).
+Con la validación en `warn` la llamada sigue, y entonces `invalid_schema` **ocupa el sitio del `ok`**: una cuenta por
+llamada y por petición, nunca dos (A-289). Si después falla, gana la clase del fallo.
+Los errores de programación —`INVALID_RPC_CALL`, `RESERVED_DOMAIN`— **no** se cuentan.
+
+**`flux_rpc_duration_seconds`**: en el cliente, desde que sale la petición hasta que llega la respuesta **o falla**
+(un timeout dura su timeout); en el servidor, lo que tarda el handler desde que recibe la petición hasta que sale la
+respuesta. **Mismos buckets** que [§3](#3-histograma-de-duración): el último, `30`, es el `ack_wait`, y una llamada
+cerca de él es una llamada hecha desde un handler que está a punto de reentregarse.
+
+**Cardinalidad.** `operation` está acotado —hay tantas como operaciones declaradas— y sirve como etiqueta.
+**Nunca** el `tenantid`, el `id`, el `correlationid` **ni quién llama** (servicio o cliente): son una serie por cada
+uno. Es la regla de §2.2, aplicada a lo único que la petición/respuesta añade. En **trazas** sí
+([§5](#5-trazas)): un span por llamada y otro por petición atendida.
+
+**Alertas.** Además de las cuatro de [§4](#4-alertas-mínimas): `poison` del servidor (es el POISON de las peticiones),
+`invalid_reply` del cliente (es la trampa de un stream que captura `rpc.>`, [11-request-reply.md §8](11-request-reply.md))
+y la tasa de `unavailable` y de `timeout` por operación.
 
 ## 3. Histograma de duración
 

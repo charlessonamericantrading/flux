@@ -5,6 +5,15 @@
 #
 # Un solo nodo, sin réplicas: es para desarrollo y para la suite de conformidad.
 # La configuración de producción (replicas: 3) está en specification/02-naming.md §3.2.
+#
+# Perfil `secure`: el mismo broker con la configuración SEGURA —TLS, una nkey por servicio y las
+# ACLs que genera scripts/gen-acl.mjs—, para desarrollar contra lo que se va a desplegar y no
+# contra un NATS abierto donde todo funciona porque nada está confinado.
+#
+#   node scripts/dev-secure.mjs                         # genera .dev-secure/ (antes de arrancar)
+#   docker compose --profile secure up -d nats-secure   # solo este servicio: `nats` ya usa 4222
+#   NODE_EXTRA_CA_CERTS=.dev-secure/ca.pem node cli/src/index.mjs provision examples/services.json \
+#       --server tls://localhost:4223 --creds .dev-secure/ops.creds
 
 services:
   nats:
@@ -43,5 +52,62 @@ services:
       - ./schemas:/schemas:ro
     entrypoint: ["/bin/sh", "-c", "trap : TERM INT; sleep infinity & wait"]
 
+  # Perfil `secure`. No arranca con `docker compose up`: hay que pedirlo (`--profile secure`).
+  # `.dev-secure/` DEBE existir antes (node scripts/dev-secure.mjs): si no, Docker crea un
+  # directorio vacío del que `root` es dueño y el servidor no arranca.
+  nats-secure:
+    profiles: ["secure"]
+    image: nats:2.14-alpine
+    container_name: flux-nats-secure
+    command: ["-c", "/etc/flux/nats-compose.conf"]
+    ports:
+      - "4223:4222"           # cliente, por TLS
+      - "127.0.0.1:8223:8222" # monitorización: solo desde esta máquina (06-security.md §6)
+    volumes:
+      - ./.dev-secure:/etc/flux:ro
+      - nats-secure-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # Perfil `gateway`: el gateway HTTP de borde (specification/12-edge.md, gateway/README.md) contra el `nats` de arriba.
+  # Un sistema que no puede mantener una conexión NATS (hosting compartido, cron, un tercero) publica, lee estado, llama y recibe
+  # webhooks por HTTP; sus permisos son los del manifiesto (`"via": "gateway"`), que `gen-acl.mjs` convierte en ACL.
+  #
+  #   # Una semilla de usuario de NATS por cliente de borde (con el `nats` abierto de arriba da igual cuál; con `nats-secure`, la de
+  #   # .dev-secure/nkeys/<servicio>.nk que genera scripts/dev-secure.mjs), y los secretos de las entregas y de los webhooks:
+  #   export TIENDA_WEB_NKEY_SEED=… CATALOGO_WEB_NKEY_SEED=… PASARELA_WEB_NKEY_SEED=…
+  #   export TIENDA_WEB_ENTREGA_SECRETO=$(openssl rand -hex 32) PASARELA_HOOK_SECRETO=$(openssl rand -hex 32) GITHUB_HOOK_SECRETO=$(openssl rand -hex 32)
+  #   docker compose --profile gateway up -d --build
+  #   curl -s localhost:8080/healthz
+  #
+  # `gateway/examples/gateway.json` apunta a `nats://nats:4222` y es solo un ejemplo (sus tokens son de mentira: genera los tuyos con
+  # `node gateway/src/index.mjs token`). Con otro fichero: GATEWAY_CONFIG=./mi-gateway.json.
+  gateway:
+    profiles: ["gateway"]
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    container_name: flux-gateway
+    depends_on:
+      nats:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"   # sin TLS: delante, un proxy que lo termine (12-edge.md §7.2)
+    volumes:
+      - ${GATEWAY_CONFIG:-./gateway/examples/gateway.json}:/etc/flux/gateway.json:ro
+    environment:
+      TIENDA_WEB_NKEY_SEED: ${TIENDA_WEB_NKEY_SEED:?define la semilla NATS de tienda-web}
+      CATALOGO_WEB_NKEY_SEED: ${CATALOGO_WEB_NKEY_SEED:?define la semilla NATS de catalogo-web}
+      PASARELA_WEB_NKEY_SEED: ${PASARELA_WEB_NKEY_SEED:?define la semilla NATS de pasarela-web}
+      TIENDA_WEB_ENTREGA_SECRETO: ${TIENDA_WEB_ENTREGA_SECRETO:?define el secreto que firma las entregas a tienda-web}
+      PASARELA_HOOK_SECRETO: ${PASARELA_HOOK_SECRETO:?define el secreto del webhook de la pasarela}
+      GITHUB_HOOK_SECRETO: ${GITHUB_HOOK_SECRETO:?define el secreto del webhook de github}
+    restart: unless-stopped
+
 volumes:
   nats-data:
+  nats-secure-data:

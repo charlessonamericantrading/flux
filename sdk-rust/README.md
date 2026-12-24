@@ -14,9 +14,24 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
-Requiere **Rust 1.83+** (por `io::ErrorKind::{HostUnreachable, NetworkUnreachable}`, que
-el clasificador usa para reconocer lo transitorio por semántica), `async-nats` 0.50+ y un
-runtime Tokio.
+Requiere **Rust 1.88+** (el mínimo lo impone `async-nats` 0.50, que declara
+`rust-version = "1.88.0"`; la cadena de dependencias, en `Cargo.toml`), `async-nats` 0.50.x
+y un runtime Tokio.
+
+Esa cifra se **mide**, no se hereda: con 1.87 `cargo` se niega a compilar
+(`async-nats@0.50.0 requires rustc 1.88.0`) y con 1.88 compila, con y sin features. El job
+`sdk-rust` de CI lo ejecuta en cada PR: lee `rust-version` de `Cargo.toml`, instala ese
+toolchain y hace `cargo check --all-targets` con y sin `--all-features`, así que la
+declaración y la realidad no pueden separarse sin que CI lo diga. En local es lo mismo:
+
+```bash
+msrv=$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+rustup toolchain install "$msrv" --profile minimal   # no cambia tu toolchain por defecto
+cargo "+$msrv" check --all-targets --all-features
+```
+
+Antes valía 1.83 —el mínimo de nuestro propio código, no el del árbol de dependencias— y
+nada lo comprobaba: CI usa `stable`.
 
 | Feature | Por defecto | Qué añade | Coste |
 |---|---|---|---|
@@ -227,10 +242,12 @@ flux::ConnectOptions::new(/* … */).with_signing(
 |---|---|---|
 | `Off` (**default**) | Se acepta | Se acepta (no se mira) |
 | `Warn` | Se registra por el `LogFn` y se acepta | Se registra y se acepta |
-| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` |
+| `Require` | POISON `MISSING_SIGNATURE` | POISON `INVALID_SIGNATURE` / `UNKNOWN_SIGNING_KEY` / `SIGNING_KEY_MISMATCH` |
 
-Cuatro cosas que un port suele dar por hechas y no lo están:
+Cinco cosas que un port suele dar por hechas y no lo están:
 
+- **La clave es del servicio**: `<servicio>-<n>`, y ese servicio tiene que ser el del `source`. Si no,
+  quien verifica lo rechaza (`SIGNING_KEY_MISMATCH`) y el SDK no conecta: nadie firma en nombre de otro.
 - **`Warn` no es un adorno.** Adoptar la firma en un ecosistema en marcha exige un periodo
   en el que unos productores firman y otros no; pasar directo a `Require` convierte en
   POISON todo evento de un servicio aún no migrado.
@@ -402,13 +419,29 @@ es la que dispara la alerta de "consumidor atascado" de §4.
 flux::ConnectOptions::new(/* … */)
     .with_metrics(metrics.clone())
     .with_pending_poll(std::time::Duration::from_secs(15));  // el default
-    // .with_pending_poll(Duration::ZERO)                    // lo desactiva
+    // Duration::ZERO es lo mismo: el sondeo no se desactiva (08 §2.3)
 ```
 
 Un fallo del sondeo **no afecta al consumo**: es telemetría, corre en su propio task y una
 petición perdida se recupera sola en el siguiente tick. Solo se sondea si hay `metrics`
 configurado —sin destino, la petición no le sirve a nadie— y el task muere con
 `unsubscribe()` o `close()`.
+
+## Entrega: lo que hace el SDK para no perder nada en silencio
+
+- **Lotes de ~1 s de trabajo** (1 al empezar, hasta 100) y `WIP` cada 15 s para todo lo pedido. Un
+  durable borrado se reabre solo, avisando por el `logger`.
+- **`Bus::close()`** espera al handler en curso y a su ack (hasta 25 s) y devuelve con `nak` lo
+  pedido sin empezar.
+- **`publish()`**: sin conexión falla sin encolar nada. Si la conexión cae con el envío en vuelo,
+  **bloquea** y repite el mismo `id` y los mismos bytes hasta saber el resultado (o hasta
+  `close()`); acota con `tokio::time::timeout` solo si puedes vivir sin saberlo. El payload máximo es
+  `MAX_PUBLISH_BYTES` (1 040 384): el resto del MiB es para las extensiones de la DLQ.
+- **Retención**: `confidential` y `restricted` llevan `Nats-TTL` (7 días y 1 día), también en la
+  DLQ. El stream necesita `allow_msg_ttl`; sin él, `NOT_PROVISIONED` (`flux provision`).
+- **Replay**: con la secuencia de la DLQ usa `replay_from_dlq_at(evento, seq)`; repetirlo dentro
+  de la ventana de dedupe devuelve error en vez de un `Ok` falso.
+- **Última entrega**: si la DLQ no contesta, se insiste con `WIP` hasta guardarlo.
 
 ## Aislamiento de tenant
 
@@ -439,6 +472,509 @@ productor legítimo comprometido que publica con el `tenantid` de otro, y un con
 comprometido que lee el subject entero—. Para eso hace falta el Modelo B (una account de
 NATS por tenant). Lo que sí añade la firma es que alterar el `tenantid` en tránsito o en
 reposo **invalida la firma** (§4).
+
+## Estado replicado
+
+[10-state.md](../specification/10-state.md). Extensión **opcional** de v1.1 (capacidad `state`):
+el **valor actual** de un agregado, que su dueño publica y los demás observan. Un evento dice
+*qué pasó*; el estado lleva *el dato*. Sustituye a `GET /clientes/123` (`get`), a la carga
+inicial (`watch` entrega una foto completa) y al polling de cambios (`watch` sigue entregándolos),
+sin recrear la API que flux quiere eliminar. No va detrás de una feature: no añade ninguna
+dependencia y un servicio que no lo use no paga nada por él.
+
+```rust
+use serde_json::json;
+
+// El dueño escribe. `aggregateVersion` lo pone él: es el contador monotónico de SU agregado.
+let r = bus.state()
+    .put_with(
+        "clientes.cliente.v1", "cli-1",
+        &json!({ "clienteId": "cli-1", "nombre": "Ana", "email": "ana@example.com", "aggregateVersion": 7 }),
+        flux::PutOptions::default().with_tenant_id("acme"),
+    )
+    .await?;                                   // StateWrite { applied, outcome, revision, … }
+
+bus.state().delete("clientes.cliente.v1", "cli-1", 8).await?;      // una lápida, con su versión
+
+// Quien observa: una foto completa y después los cambios, por el mismo canal.
+let vigilante = bus.state()
+    .watch_with(
+        "clientes.cliente.v1",
+        |entrada: flux::StateEntry, _entrega| async move {
+            if entrada.deleted {
+                // El derecho de supresión se cumple AQUÍ: borra o anonimiza tu copia local.
+                return Ok(());
+            }
+            // UPDATE … WHERE aggregate_version < entrada.aggregate_version
+            Ok(())
+        },
+        flux::WatchOptions::default().with_tenant_id("acme").on_synced(|| println!("réplica lista")),
+    )
+    .await?;
+vigilante.wait_synced().await;                 // `on_synced` como Future
+
+let actual = bus.state().get_with("clientes.cliente.v1", "cli-1",
+    flux::GetOptions::default().with_tenant_id("acme")).await?;    // Option<StateEntry>
+```
+
+| Operación | Devuelve | Qué hace |
+|---|---|---|
+| `put` / `put_with` | `StateWrite { applied, outcome: ok \| stale, revision, attempts, own_write }` | Escritura **condicional**: lee la secuencia (`DIRECT.GET`), no escribe si la versión no avanza y publica con `Nats-Expected-Last-Subject-Sequence` |
+| `delete` / `delete_with` | `StateWrite` | `put` de una **lápida** con su `aggregate_version`; el valor anterior **sale del stream** |
+| `get` / `get_with` | `Option<StateEntry>` | Lectura puntual por `DIRECT.GET`. `None` si no existe **y** si hay lápida |
+| `watch` / `watch_with` | `StateWatch` | Durable `last_per_subject`: foto + cambios. `wait_synced()`, `is_synced()`, `unsubscribe()` |
+
+Lo que el SDK hace y no te dice:
+
+- **`stale` no es un error**, y una versión **igual** tampoco avanza. Sí lo es ignorarlo: un dueño
+  que necesita su valor en el estado y recibe `stale` tiene un contador que retrocede. **La
+  trampa:** borrar la fila y recrearla con `aggregateVersion: 1` da `stale` y la clave **sigue
+  borrada**, sin ningún error: una clave borrada solo se recrea con una versión **estrictamente
+  mayor** que la de su lápida.
+- **Reconoce su propia escritura** (paso 1b): si el acuse se pierde y el reintento relee su
+  propio `id`, el resultado es `ok` con `own_write: true`, no un `stale` con su propio dato. Por
+  eso el `id` y los bytes son **los mismos en todos los intentos**.
+- **Reconoce los dos códigos de conflicto de secuencia**: `10071` (un nodo) y `10164` (un cluster
+  bajo carrera, **sin número**). Un SDK que solo vea el 10071 pasa todo contra un NATS de un nodo y
+  no reintenta en producción. Tres intentos; agotados, [`FluxError::StateConflict`] (RETRYABLE).
+- **Todo se valida antes de la red**, en este orden: dominio reservado, forma del contrato, clave,
+  tenant, `aggregateVersion`, clasificación, y con L3 el esquema. El broker **no** valida la clave
+  (acepta `*`, `a.b` —dos tokens: la entrada queda fuera de todo filtro— y 2000 caracteres).
+- **El tenant se resuelve** de la opción de la llamada, del evento en curso (un estado derivado en
+  un handler pertenece al tenant del evento que lo causó) y de `ConnectOptions::with_tenant_id`.
+  **No hay tenant por defecto**: sin ninguno, `INVALID_TENANT_FOR_STATE`, no `system`. **Un `watch`
+  solo usa la opción y `connect()`, nunca el evento en curso**: no corre dentro de un handler, y
+  heredar el tenant del evento que se esté procesando haría depender su filtro de qué evento llegó
+  primero (10-state.md §2.4).
+- **`7.0` no vale como `aggregateVersion`** (`serde_json` lo lee como `f64`): `MISSING_AGGREGATE_VERSION`.
+  En Node es indistinguible de `7` (un límite del lenguaje, 10-state.md §3.4).
+- **Sin `classification`, un `put` usa `confidential`**, no el valor por defecto de la conexión; `restricted` se rechaza.
+- **Siempre por JetStream**: un `publish` de core a un subject de estado sobrescribe sin chequeo ni acuse.
+- **Sin `STREAM.INFO` del stream de estado**: lista todas las claves y todos los tenants. El stream
+  y el durable los aprovisiona `flux provision`; sin ellos, `NOT_PROVISIONED`, y para el stream el
+  mensaje nombra **las dos causas** (no existe, o existe sin `allow_direct`: se ven igual).
+- **`on_synced` se invoca una vez por `watch`** (ni por reconexión ni tras un `resync`), con la foto ya
+  procesada; con el contrato vacío, de inmediato. Si lo pendiente lo termina **otra copia** con el
+  mismo durable, se sondea el consumidor (`num_pending` y `num_ack_pending` a cero). Cada réplica
+  que necesite la foto entera usa `WatchOptions::with_replica(n)` (durable `…__R<n>`). **`watch` toma un
+  tenant** (`WatchOptions::with_tenant_id`): un servicio que observa N tenants hace N llamadas y
+  recibe N `on_synced`; combinarlas es de la aplicación.
+- **Un `watch` vivo sobrevive a `flux state resync`** (borrar y recrear su durable). `async-nats` 0.50
+  da por terminado el flujo de mensajes al recibir `409 Consumer Deleted` (`Err` y después `None`), y
+  el bucle del SDK **salía en silencio**: un `watch` muerto con la conexión sana. Medido: **tras el
+  `resync` no llegaba nada nunca** (120 s, ni un `put` en vivo). Ahora **reabre el consumo**
+  (`CONSUMER.INFO` por nombre con backoff, **sin `CONSUMER.CREATE`**, comprobando la configuración:
+  un durable recreado con otro filtro no se consume), avisa por el `logger` y `close()` lo detiene.
+  Tarda **0,2–0,3 s** en entregar la foto otra vez.
+- Una entrada que el handler rechaza para siempre va a `dlq.state.<contrato>` **sin el dato**
+  (`data` es `{ key, revision }`) y **sin la firma**; un mensaje ilegible no se copia en ninguna
+  forma. El estado **no se reproduce** desde la DLQ: la recuperación es `flux state resync`. Un error
+  que **no es de flux** (un `sqlx::Error`, un `HttpError`, un `io::Error`) deja en `dlqerror` solo su
+  código y una frase fija (`UNKNOWN: error sin clasificar de la aplicación; el mensaje se omite…`):
+  el mensaje de un driver puede citar la fila entera. **Un error de flux** (`FluxError::permanent(…)`)
+  conserva su mensaje, **sin su cadena de causas**: no debe contener valores de la entrada.
+
+### Los siete códigos
+
+| Código | Clase | Variante |
+|---|---|---|
+| `INVALID_STATE_CONTRACT` | PERMANENT | `FluxError::InvalidStateContract` |
+| `INVALID_TENANT_FOR_STATE` | PERMANENT | `FluxError::InvalidTenantForState` |
+| `INVALID_STATE_KEY` | PERMANENT | `FluxError::InvalidStateKey` |
+| `MISSING_AGGREGATE_VERSION` | PERMANENT (también al consumir) | `FluxError::MissingAggregateVersion` |
+| `STATE_SUBJECT_MISMATCH` | **POISON** | `FluxError::StateSubjectMismatch` |
+| `STATE_CONFLICT` | RETRYABLE | `FluxError::StateConflict` |
+| `RESERVED_DOMAIN` | PERMANENT | `FluxError::ReservedDomain` — también en `publish()` y `subscribe()` |
+
+Cada uno con `code()` y `class()` como `NotProvisioned`; la aplicación no puede sustituir el
+código. Un contrato mal formado (`clientes.cliente`) es `INVALID_STATE_CONTRACT`, el séptimo (antes
+era un `FluxError::InvalidSubject` sin código de estado); un dominio reservado, `RESERVED_DOMAIN`, que
+se evalúa antes.
+
+### Permisos exactos por rol
+
+Escritos a mano en [`tests/state.rs`](tests/state.rs) a partir de `protocol.json` → `state.acl` y
+**ejecutados**: el ciclo de aceptación (100 claves → observador nuevo → lápida → `get` = `None`)
+pasa con ellos **sin una sola violación del broker**, y quitar cada permiso falla con un error que
+nombra el subject. Un test cruza cada permiso con los patrones de `protocol.json`.
+
+| Rol | `publish` | `subscribe` |
+|---|---|---|
+| **Dueño** de `<dom>` | `state.<dom>.>` · `$JS.API.DIRECT.GET.STATE_<DOM>.state.<dom>.>` | `_INBOX.<servicio>.>` |
+| **Observador** de `<contrato>` y `<tenant>` (durable `<d>` = `flux::state_durable_name(servicio, contrato, Some(tenant))`) | `$JS.API.CONSUMER.INFO.STATE_<DOM>.<d>` · `$JS.API.CONSUMER.MSG.NEXT.STATE_<DOM>.<d>` · `$JS.ACK.STATE_<DOM>.<d>.>` · `$JS.API.DIRECT.GET.STATE_<DOM>.state.<dom>.<agr>.v<M>.<tenant>.*` · `dlq.state.<dom>.<agr>.v<M>` · `$JS.API.STREAM.INFO.DLQ_<DOM>` | `_INBOX.<servicio>.>` |
+
+- **Nunca `STREAM.INFO.STATE_<DOM>`** a un observador: con un `subjects_filter` lista todas las
+  claves y todos los tenants (A-39). Este SDK no lo usa.
+- `CONSUMER.CREATE.STATE_<DOM>.<d>.<filtro>` es **solo de desarrollo**: en producción el durable lo
+  crea `flux provision`, y el SDK lo encuentra con `CONSUMER.INFO` y compara su config con la pedida
+  (canónica + `last_per_subject` + el filtro): uno distinto es `ConsumerConfigMismatch`.
+- Los tres permisos del durable `<servicio>__dlq_state_<dom>` que `protocol.json` da al **dueño**
+  son para **leer** su DLQ de estado: este SDK no implementa ese lector y no los pide.
+- Un `ack` denegado no lanza (06-security.md §3.7): la entrada se reentrega para siempre. No puede
+  ser un `Result`, pero **no** pasa en silencio: el `logger` recibe la denegación.
+
+### Funciones puras, para el arnés cruzado
+
+`state_subject`, `build_state_event`, `build_state_tombstone` y `to_state_dlq_event` construyen los
+**bytes** exactos de `10-state.md` §2.6 **sin reloj ni UUID propios** (`id`, `time` y `dlqtime`
+vienen dados): los tests las comparan con el texto de la spec, con el fixture
+`cross-sdk-state-envelope.json` y con sus SHA-256, y comprueban que cambiar el `tenantid` cambia el
+hash. `state_dataschema(base, contrato)` deriva el `dataschema` de la URL base de esquemas.
+
+### Diferencias con Node
+
+- **`StateWrite` lleva dos campos más**, `attempts` y `own_write`: diagnóstico, no están en la spec.
+- **`StateEntry::data` es `Option<Box<RawValue>>`**, no un valor ya interpretado: conserva el orden
+  de claves y la fidelidad numérica, y se tipa con `StateEntry::data_as::<T>()`.
+- **El handler recibe `(StateEntry, Delivery)`**, no un `ctx` con control de ack: devolver `Ok(())`
+  es el ack explícito, como en los eventos.
+- **`delete` toma la versión como `u64`**: `-1` o `7.5` no se pueden expresar. `0` y `> 2^53 − 1`
+  siguen siendo `MISSING_AGGREGATE_VERSION`. En `put`, que recibe `data` serializable, se comprueban
+  todos los casos de la spec.
+- **`ConnectOptions::servers` admite varias direcciones separadas por coma** (o `with_servers([…])`, el
+  `string[]` de Node). Con `async-nats` 0.50 un `&str` es **una** dirección y una lista daba «la lista
+  de servidores no se entiende» (medido, también con todas las direcciones válidas): `connect()` la
+  separa antes de dárselo. Se prueba con un `nats-server` real: el primero caído conecta al siguiente,
+  y al morir el servidor al que está conectado el cliente se reconecta al otro **por la lista**. Los
+  tests de cluster ya se conectan a los tres nodos.
+
+## Petición/respuesta
+
+[11-request-reply.md](../specification/11-request-reply.md). Extensión **opcional** de v1.1 (capacidad `rpc`,
+declarada en `protocol.json` → `capabilities` por Node y Rust: el arnés cruzado reproduce sus vectores byte a byte): una
+**orden** o un **cálculo** con respuesta inmediata entre dos servicios, por **core NATS** —sin stream, sin DLQ,
+sin persistir nada— y con el mismo sobre, tenant, clasificación de errores y permisos que el resto del protocolo.
+Sustituye a un `POST /accion` entre servicios propios. **Si lo que pides es un dato que otro sistema guarda, es
+[estado](#estado-replicado), no petición/respuesta.** No va detrás de una feature: no añade ninguna dependencia.
+
+```rust
+use serde_json::json;
+
+// El dueño atiende la operación: una suscripción por operación, con el servicio como grupo de cola.
+let responder = bus
+    .respond("clientes.cliente.v1.calcular-descuento", |peticion: flux::RpcRequest, ctx: flux::RpcContext| async move {
+        // OBLIGATORIO: deduplicar por `ctx.id`. Una orden puede llegar dos veces.
+        let p: Pedido = peticion.data_as()?;
+        Ok(json!({ "descuentoCents": 500, "moneda": p.moneda }))   // o `Err(FluxError::permanent(..).into())`
+    })
+    .await?;
+
+// Quien llama recibe el sobre de la respuesta; `data_as` decodifica su `data`.
+let respuesta = bus
+    .request_with(
+        "clientes.cliente.v1.calcular-descuento",
+        &json!({ "clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR" }),
+        flux::RequestOptions::default().with_timeout_ms(2_000).with_aggregate_id("cli-1"),
+    )
+    .await?;
+let descuento: Descuento = respuesta.data_as()?;
+
+responder.stop().await;   // dejar de escuchar, esperar a lo que está en vuelo, y solo entonces cerrar
+```
+
+- **El nombre de la operación son cuatro tokens, sin `rpc.`**: `clientes.cliente.v1.calcular-descuento`. El prefijo lo
+  pone el SDK y pasarlo es `RESERVED_DOMAIN`; la operación va en **infinitivo**, no en pasado (`creado` es un evento).
+- **Solo escribes la operación, `data` y, opcionalmente, el `aggregate_id`.** `id`, `time`, `type`, `source`,
+  `correlationid`, `tenantid`, `traceparent`… los rellena el SDK, y **una llamada hecha dentro de un handler continúa
+  la cadena** (`correlationid` y `tenantid` heredados, `causationid` = el `id` de lo que está en curso).
+- **El timeout** es de 5 s por defecto y de **1 ms a 25 s** (por debajo del `ack_wait`): fuera de rango, o un número no
+  entero de milisegundos, es `INVALID_RPC_CALL` —no se recorta en silencio—.
+- **`request` hace un solo intento.** `RequestOptions::with_retries(n)` reintenta solo ante `RPC_UNAVAILABLE` y
+  `RPC_TIMEOUT`, con el **mismo `id` y los mismos bytes** (`time` incluido), y solo es seguro si quien responde
+  deduplica por el `id`: **un `RPC_TIMEOUT` no dice que la operación no se ejecutó**.
+- **`respond` falla al arrancar**, con `PERMISSION_DENIED` y el subject, si la ACL no concede la suscripción: un dueño
+  sin permiso parecería, para quien llama, un servicio caído (`RPC_UNAVAILABLE`).
+
+### Los seis códigos y lo que ve quien llama
+
+| Situación | Código | Clase |
+|---|---|---|
+| Nadie escucha (el broker contesta `no responders` en ~1 ms) | `RPC_UNAVAILABLE` | RETRYABLE, inmediato |
+| No llega respuesta a tiempo (la operación **puede** haberse ejecutado) | `RPC_TIMEOUT` | RETRYABLE |
+| La ACL deniega la petición | `PERMISSION_DENIED` | PERMANENT |
+| Lo que llega no es la respuesta a **esta** petición (cinco comprobaciones; también el acuse de un stream que captura `rpc.>`) | `RPC_INVALID_REPLY` | PERMANENT |
+| El mensaje no cabe en `min(1 MiB, max_payload)` (la respuesta, la comprueba quien responde y contesta con un error) | `RPC_MESSAGE_TOO_LARGE` | PERMANENT |
+| Operación mal formada, `timeout` fuera de rango, `data` que no es un objeto | `INVALID_RPC_CALL` | PERMANENT |
+| Con la firma en `require`, `time` a más de 300 s del reloj de quien responde (lo emite **quien responde**, en un error) | `STALE_REQUEST` | PERMANENT |
+| El que responde falló | `FluxError::Retryable` / `Permanent` con **su** `code` y `message` | su `class` |
+
+Un handler de eventos que llama a una operación **hereda la clasificación sin hacer nada**: si el otro servicio dice
+`retryable`, el evento se reentrega con su backoff; si dice `permanent`, va a la DLQ en la primera entrega. En quien
+responde, un error **desconocido** es `permanent` con código `UNKNOWN` y mensaje genérico —**el texto de la excepción no
+viaja**: va al `logger`, con el `id` de la petición—.
+
+### Lo que este SDK hace por `async-nats` y no te dice
+
+- **Una petición denegada no falla rápido con `async-nats`**: el servidor descarta el mensaje y el `-ERR` solo aparece en
+  el evento de la conexión, mientras la petición espera su timeout (A-72). `connect()` escucha ese evento y `request` lo
+  compite con la respuesta: `PERMISSION_DENIED` en ~0,3 ms, no `RPC_TIMEOUT` a los 5 s. Configura el `logger`: una
+  respuesta denegada por falta de `allow_responses` no tiene otra salida (el log del dueño, con la pista).
+- **`no responders` exige `headers` y `no_responders` en CONNECT**: `async-nats` 0.50 los pone siempre
+  (`connector.rs`), y un test lo comprueba con un servidor de mentira que lee el CONNECT.
+- **La suscripción es al subject exacto** y su grupo de cola es el nombre del servicio. Dos instancias se reparten las
+  peticiones; **dos servicios** sobre la misma operación ejecutan los dos (por eso solo el dueño responde: lo hace
+  cumplir la ACL). Una segunda `respond` sobre la misma operación en un mismo `Bus` es `INVALID_RPC_CALL`.
+- **No hay una señal positiva de «el servidor aceptó mi suscripción»** (el `flush()` de `async-nats` solo vacía el
+  búfer, y el dueño no puede publicar nada con lo que provocar un viaje de ida y vuelta): `respond` espera el aviso de
+  denegación hasta 100 ms. Medido, llega en ~0,3 ms (p99 ~1 ms, A-90). Es el único temporizador fijo del módulo, y es
+  de arranque.
+- **Parar es `Responder::stop()` o `Bus::close()`** —que para los responders en orden antes de drenar—: cerrar la
+  conexión de golpe pierde lo que se atiende (A-62). **Hay un límite que la librería no deja cerrar**: el `drain` de
+  `async-nats` 0.50 retira la suscripción de su tabla sin esperar al `PONG`, así que, con latencia de red, **la
+  petición que ya viajaba hacia la instancia que se va se pierde** (quien llama ve `RPC_TIMEOUT`): medido con 5 ms
+  por sentido, ~10 peticiones por parada con carga continua de 16 llamantes (A-91). Los reintentos con el mismo `id`
+  son la compensación, y una parada con la instancia ya fuera del balanceo la evita.
+- **La cola de la suscripción es acotada** (65 536 mensajes en `async-nats`) y, llena, **descarta** (A-92): el SDK limita
+  los handlers a 256 por operación (`RespondOptions::with_max_concurrent`), el exceso espera en esa cola, y el `logger`
+  recibe un aviso (`DESCARTANDO mensajes`) si se llena —un responder desbordado no puede parecer sano—.
+
+### Métricas
+
+`flux_rpc_client_requests_total{operation,outcome}`, `flux_rpc_server_requests_total{operation,outcome}` y
+`flux_rpc_duration_seconds{operation,role}` ([08-observability.md §2.5](../specification/08-observability.md)):
+`operation` es el nombre de la operación (sin `rpc.`) y **nunca** el tenant, el `id` ni quién llama. Los errores de
+programación (`INVALID_RPC_CALL`, `RESERVED_DOMAIN`) no se cuentan. `MetricsSink` tiene tres métodos nuevos con
+implementación vacía por defecto: añadirlos no rompe a quien ya implementa el trait.
+
+### Funciones puras, para el arnés cruzado
+
+`rpc_subject`, `resolve_timeout_ms`, `build_rpc_request`, `build_rpc_reply` y `build_rpc_error` construyen los **bytes**
+exactos de `11-request-reply.md` §3.5 **sin reloj ni UUID propios** (`id` y `time` vienen dados): los tests unitarios
+los comparan con los cuatro ejemplos del fixture `cross-sdk-rpc-envelope.json`, con su longitud y su SHA-256, y el
+arnés (`rpc-request`, `rpc-reply`, `rpc-error`, `rpc-operation`, `rpc-timeout`) los reproduce igual que el de Node.
+
+### Permisos exactos
+
+[`tests/rpc.rs`](tests/rpc.rs) carga como **datos** la ACL de `conformance/cases/rpc-semantics.json` → `acls.rpc` en un
+`nats-server` real y ejecuta con ella el ciclo de aceptación de la fase: **dos instancias del dueño reparten las
+peticiones, al parar ambas quien llama recibe `RPC_UNAVAILABLE` en menos de 100 ms, sin una sola violación**, y quitar
+cada permiso se nota (`publish` y `subscribe` de quien llama, `subscribe` y `allow_responses` del dueño). El dueño
+necesita `rpc.<dominio>.>` y `allow_responses` —mejor `{ max: 1, expires: 30s }`: el SDK contesta una vez—; quien llama,
+el subject **exacto** de cada operación y `_INBOX.<servicio>.>`.
+
+### Diferencias con Node
+
+- **El handler recibe `(RpcRequest, RpcContext)`** y devuelve `Result<R: Serialize, HandlerError>`; el sobre de la
+  petición está en `ctx.event`. `request` devuelve el **sobre** de la respuesta (`Event`) y `data_as::<T>()` lo tipa.
+- **La versión mayor de la operación no tiene tope** (`v99999999999999999999`): el patrón de `protocol.json` no lo tiene y
+  aquí no pasa por un `u32` ni por un número de coma flotante.
+- **`time` se normaliza** en el arnés (recibe un instante, no una cadena), y `data` viaja **sin reordenar ni
+  renormalizar**: `4995.00`, `1E+2` o un entero mayor que 2^53 salen tal cual. Con un valor `Serialize` no se nota.
+- **El mensaje de un error se mide en caracteres**, como el `maxLength` de JSON Schema (mil emojis son 1000), no en
+  unidades UTF-16.
+
+## Seguridad: permisos, inbox, TLS y credenciales
+
+[06-security.md §2 y §3](../specification/06-security.md). Lo que sigue **está ejecutado
+contra un `nats-server` real** en [`tests/security.rs`](tests/security.rs), no solo escrito:
+cada afirmación tiene un test que pasa con lo correcto y otro que falla con lo incorrecto.
+
+> **Mientras el generador de ACL v2 (`scripts/gen-acl.mjs`) no esté en `main`, la lista de
+> permisos requeridos es la de esta sección, que es la del informe del PR.** La ACL que
+> genera hoy el v1 **no sirve** para este SDK: no concede nada de `$JS.API.*` y JetStream se
+> consume por ahí. Con ella `publish()` y `subscribe()` fallan con `PERMISSION_DENIED` —al
+> instante y nombrando el subject denegado— en vez de colgarse.
+
+### El inbox es privado y no es una opción
+
+El SDK conecta **siempre** con `_INBOX.<servicio>` como prefijo de inbox
+(`flux::inbox_prefix`). `async-nats` lo aplica a todo lo que viaja por un inbox: las
+peticiones a la API de JetStream, las entregas de los consumidores pull y el acuse de cada
+publicación —comprobado sniffeando un flujo completo—; los acks, en cambio, son un `publish` a
+`$JS.ACK.…` y no pasan por él. Con el inbox común `_INBOX.>` cualquier servicio con permiso de
+suscripción sobre él **lee las entregas de los demás**: `facturacion-api` leyó un evento de
+`inventario` sin tener concedido ese dominio (el test
+`d_con_el_inbox_comun_antiguo_el_espia_lee_el_evento` lo reproduce, y su contrario,
+`d_el_espia_confinado_no_lee_nada`, lo confina). No es una opción porque un servicio que
+eligiera otro prefijo se quedaría sin permiso de suscripción y sin una pista de por qué.
+
+### Permisos exactos por rol
+
+Sin **ningún** permiso de suscripción sobre subjects de dominio: se consume por pull y lo que
+confina es `$JS.API`. Nunca a un servicio: `$JS.API.CONSUMER.DURABLE.CREATE.*`,
+`$JS.API.STREAM.MSG.GET.*` ni crear, modificar, borrar o purgar streams en producción.
+
+| Rol | `publish` | `subscribe` |
+|---|---|---|
+| **Dueño de `<dom>`** | `<dom>.>` · `$JS.API.STREAM.INFO.EVT_<DOM>` | `_INBOX.<servicio>.>` |
+| **Consumidor** de `<subject>` (dominio `<dom>`, durable `<d>`) | `$JS.API.STREAM.INFO.EVT_<DOM>` · `$JS.API.STREAM.INFO.DLQ_<DOM>` · `$JS.API.CONSUMER.CREATE.EVT_<DOM>.<d>.<subject>` · `$JS.API.CONSUMER.INFO.EVT_<DOM>.<d>` · `$JS.API.CONSUMER.MSG.NEXT.EVT_<DOM>.<d>` · `$JS.ACK.EVT_<DOM>.<d>.>` · `dlq.<subject>` | `_INBOX.<servicio>.>` |
+
+`<d>` es `flux::durable_name(servicio, subject)`, por ejemplo
+`facturacion-api__pedidos_pedido_v1_creado`, y **con filtro de tenant lleva además `__<tenant>`**
+(`…_creado__acme`): un durable compartido entre tenants reparte y descarta lo ajeno. Un servicio suele ser las dos cosas: la unión de
+sus filas. El test `a_extremo_a_extremo_con_inbox_privado_y_permisos_exactos` comprueba la
+lista **en los dos sentidos** sobre el tráfico real del SDK: todo subject al que publica está
+concedido, **y cada permiso concedido se usa** —ni falta ni sobra—.
+
+Matices que la tabla no dice:
+
+- **`$JS.API.STREAM.INFO.DLQ_<DOM>`** lo exige `subscribe()`: comprueba que la DLQ existe
+  antes de empezar, para no descubrir en el primer fallo que no hay dónde enrutarlo.
+- **`$JS.API.CONSUMER.INFO…` es imprescindible**: `subscribe()` **pregunta primero** si el
+  consumidor existe y solo lo crea si no. Sin el permiso, `subscribe()` falla con
+  `PERMISSION_DENIED` nombrando ese subject (no se sabe si falta, así que tampoco es
+  `NOT_PROVISIONED`). Lo usa además el sondeo de `flux_consumer_pending` (solo si hay `metrics`).
+- **`$JS.API.CONSUMER.CREATE…` es prescindible en producción.** Si el consumidor lo crea
+  `flux provision`, el SDK lo encuentra con `INFO` y lo usa sin intentar crear nada
+  (`assert_config_honored` sigue comparando su config con la canónica). **Antes** intentaba
+  crear primero y absorbía la denegación: funcionaba, pero cada arranque dejaba en el log del
+  servidor un `Publish Violation - Subject "$JS.API.CONSUMER.CREATE…"`. Ahora un servicio
+  aprovisionado, sin `CREATE`, arranca con **cero** violaciones
+  (`c_info_antes_de_crear_en_los_dos_sentidos`). Con el permiso y sin consumidor, lo crea.
+- **`$JS.API.CONSUMER.MSG.NEXT…` (el pull) también hace fallar `subscribe()` si falta**, con
+  `PERMISSION_DENIED`. El broker no contesta a un pull denegado, así que sin esto el
+  consumidor se quedaría inerte y parecería sano: el peor modo de fallo. Se comprueba
+  **antes** de arrancar el bucle de consumo, con una petición propia —un JSON truncado, `{`,
+  que el servidor contesta `400` sin entregar ni apuntar nada—, porque el `flush()` de
+  `async-nats` no hace ida y vuelta y su primer pull sale de una tarea de fondo sin orden
+  respecto a quien llama (medido: sin la comprobación, `subscribe()` devolvía `Ok` a los
+  ~4 ms y la denegación se registraba ~2 ms después). Un permiso que se pierda *después*
+  de suscribirse ya no puede devolverse como `Result`: solo lo registra el `logger`.
+- **`$JS.API.INFO`, `STREAM.CREATE` y `STREAM.MSG.GET` no los usa el SDK.** Un `$JS.API.INFO`
+  en una ACL candidata sobra.
+- **El ack va por `$JS.ACK.<stream>.<d>.>`**, y el mismo permiso cubre `+ACK`, `+WPI`
+  (work-in-progress), `-NAK` y `+TERM`. Formato observado en nats-server 2.14.5:
+  `$JS.ACK.EVT_PEDIDOS.<d>.<entrega>.<sec. stream>.<sec. consumidor>.<ts>.<pendientes>`. Si
+  una versión futura lo cambiara (dominios de JetStream), la ACL fallaría en alto, no en
+  silencio: el test de extremo a extremo lo detecta.
+
+### Cuando falta un permiso: un error, no un timeout
+
+Un `publish` denegado **no devuelve un error**: el servidor descarta el mensaje y manda un
+`-ERR 'Permissions Violation for Publish to "…"'` aparte. La petición no recibe respuesta, y
+`async-nats` lo cuenta como *timed out* a los 5–30 s sin una palabra sobre permisos. El SDK
+escucha esas denegaciones y las compite con la respuesta: gana la que llega antes, y la
+denegación llega en milisegundos.
+
+| Situación | Error | Código | Clase |
+|---|---|---|---|
+| El stream o el consumidor **no existe** y la ACL no concede crearlo | `FluxError::NotProvisioned` | `NOT_PROVISIONED` | PERMANENT |
+| Ni siquiera hay permiso para **consultar** el recurso, o para publicar en un subject | `FluxError::PermissionDenied` | `PERMISSION_DENIED` | PERMANENT |
+| **No se puede pedir mensajes** del consumidor (`CONSUMER.MSG.NEXT`): `subscribe()` falla en vez de dejar un consumidor inerte | `FluxError::PermissionDenied` | `PERMISSION_DENIED` | PERMANENT |
+
+`NOT_PROVISIONED` nombra el recurso y dice que en producción se aprovisiona con
+`flux provision`; no es un timeout. Las dos son PERMANENT por la misma razón que un 403:
+esperar no crea el recurso ni concede el permiso. `PERMISSION_DENIED` es la que verás con una
+ACL de la v1, y al publicar en un dominio ajeno (`solo el servicio dueño del dominio publica
+en él`). Ninguna expone un tipo de NATS: el texto de la denegación es el del servidor, para
+poder buscarlo tal cual en su log.
+
+⚠️ **Lo que no se puede convertir en `Result`:** el `ack` (y `nak`, `term` y WIP, que publican
+en el mismo `$JS.ACK.…`) es un `publish` sin respuesta, y un `subscribe()` que ya devolvió
+`Ok` y después pierde el permiso de `MSG.NEXT` tampoco tiene a quién devolver el error. Esas
+denegaciones llegan por el `logger` (`[flux] el broker denegó Publish to "$JS.ACK.…"`), y el
+síntoma en el broker es un mensaje que sigue pendiente y se reentrega. Configura siempre
+`with_logger`.
+
+### Los errores de `connect()`
+
+[04-errors.md §5.3](../specification/04-errors.md). Tres códigos estables, **todos PERMANENT**
+(`FluxError::class()` es `Permanent` y `code()` devuelve el literal):
+
+| Variante | `code()` | Cuándo |
+|---|---|---|
+| `FluxError::ConnectionRejected { reason, .. }` | `CONNECTION_REJECTED` | El broker **contestó** y rechazó la primera conexión por algo que esperar no arregla. `reason` es `RejectionReason::Auth` (rechazó la credencial) o `RejectionReason::Tls` (el certificado no verifica, se exigió TLS y no lo ofrece, o exige certificado de cliente) |
+| `FluxError::InvalidCredentials(texto)` | `INVALID_CREDENTIALS` | Una credencial mal formada, detectada **antes de abrir ningún socket**: vacía, un `.creds` ilegible o sin JWT y semilla, una semilla que no es `SU…` |
+| `FluxError::InvalidTlsOptions(texto)` | `INVALID_TLS_OPTIONS` | Una opción TLS mal formada, también **sin red**: un fichero ilegible o que no es PEM, o un certificado de cliente sin su clave (o al revés) |
+
+Se distinguen porque lo que hay que revisar es distinto: las dos últimas son *lo que pasaste a
+`connect()`*; la primera es *lo que hay en el broker* (o un certificado que no encaja), con la
+opción bien formada. Una credencial bien formada pero equivocada es `CONNECTION_REJECTED`,
+nunca `INVALID_CREDENTIALS`; y un broker que aún no ha arrancado **no es ninguno de los
+tres**: `connect()` espera. `FluxError::Config` y `FluxError::Transport` siguen existiendo
+para lo demás (un servicio sin nombre, una lista de servidores que no se entiende) y **no**
+llevan código. `code()` es lo que se lee —`match err.code()`— y no hace falta ramificar por
+variante; las constantes están exportadas: `flux::CONNECTION_REJECTED_CODE`,
+`flux::INVALID_CREDENTIALS_CODE` y `flux::INVALID_TLS_OPTIONS_CODE`.
+
+> **Cambio respecto a versiones anteriores.** Un `.creds` ilegible, una semilla mal formada o
+> una CA que no es PEM eran `FluxError::Config`, y una credencial o un TLS rechazados eran
+> `FluxError::Transport`. Ahora son las variantes de arriba. `FluxError` es `#[non_exhaustive]`
+> (un `match` ya necesitaba un brazo `_`), pero quien comparara con `Config`/`Transport` para
+> esos casos debe pasar a `code()`.
+
+### TLS
+
+```rust
+let tls = flux::TlsOptions::new()
+    .with_ca_file("/etc/flux/ca.pem")                              // CA propia
+    .with_client_cert("/etc/flux/cert.pem", "/etc/flux/key.pem");  // mTLS, opcional
+let opts = flux::ConnectOptions::new("tls://nats.interno:4222", "pedidos-api", "produccion", "1.0.0")
+    .with_tls(tls);
+```
+
+- **`with_tls` exige TLS** (`required = true` por defecto): contra un broker que solo habla
+  texto plano falla en `connect()`, no degrada en silencio —que enviaría la credencial en
+  claro—. `with_required(false)` solo para el docker-compose de desarrollo.
+- Una **CA propia sustituye** a las raíces del sistema, no las amplía: con una CA propia,
+  solo esa CA es de fiar.
+- Las opciones se comprueban **antes de tocar la red** (los ficheros existen y son PEM; un
+  certificado de cliente va con su clave): una equivocación es `FluxError::InvalidTlsOptions`
+  (`INVALID_TLS_OPTIONS`), no un handshake que falla con un error que no lo dice. Un
+  certificado que el broker no acepta —CA ausente o equivocada, host fuera de los SAN,
+  caducado— es otra cosa: `FluxError::ConnectionRejected` con `RejectionReason::Tls`, y el
+  mensaje lleva la causa de `rustls` (`certificate not valid for name …`).
+- Se traducen a `require_tls`, `add_root_certificates` y `add_client_certificate` de
+  `async-nats`; ningún tipo de `rustls` ni de NATS aparece en la API.
+
+### Credenciales
+
+```rust
+.with_credentials(flux::Credentials::CredsFile("/run/secrets/pedidos-api.creds".into()))
+```
+
+| Variante | Qué es |
+|---|---|
+| `CredsFile(ruta)` | `.creds` de `nsc`: JWT de usuario + semilla. La forma recomendada con un operador |
+| `NkeySeed(semilla)` / `NkeyFile(ruta)` | Semilla nkey de usuario (`SU…`), con las cuentas en la config del broker |
+| `Token(token)` | Token estático |
+| `UserPassword { user, password }` | Usuario y contraseña |
+
+- **Un valor mal formado falla en `connect()`, antes de tocar la red**, con
+  `FluxError::InvalidCredentials` (`INVALID_CREDENTIALS`) y sin volcar el secreto en el
+  mensaje: un token, usuario o contraseña vacíos (casi siempre una variable de entorno sin
+  definir; si no quieres autenticarte, `Credentials::None`), un `.creds` ilegible o sin las
+  dos secciones, una semilla que no es de usuario (`SA…`, `SO…`), un fichero que no existe.
+  `Debug` de las credenciales nunca imprime secretos.
+- **Una credencial bien formada pero rechazada también falla en `connect()`**, con
+  `FluxError::ConnectionRejected` (`CONNECTION_REJECTED`, `RejectionReason::Auth`):
+  `rechazó la credencial de este servicio`. Antes el SDK usaba `retry_on_initial_connect` de
+  `async-nats`, que reintenta **para siempre y sin distinguir causas**: una contraseña
+  equivocada o una CA que no encaja se volvían un servicio que arranca, pasa el healthcheck y
+  se queda mudo hasta el primer timeout. Ahora `connect()` espera —con backoff y jitter— al
+  broker que aún no ha arrancado (un servicio que arranca antes que el broker no debe morir),
+  pero **no reintenta lo que reintentar no arregla**: credencial rechazada, TLS que no encaja.
+  Los fallos de TLS llegan de `async-nats` como `ConnectErrorKind::Io` con un `io::Error
+  InvalidData` dentro, no como `Tls`: por eso se mira la cadena de causas.
+
+### Qué está verificado y cómo
+
+```bash
+NATS_SERVER=/ruta/a/nats-server cargo test --test security   # 30 tests, ~16 s
+```
+
+Cada test arranca su propio broker en un puerto libre (rango `FLUX_TEST_PORT_BASE`, por defecto
+4450–4499) con una config escrita por el propio test. Sin `NATS_SERVER` (ni `nats-server` en el
+`PATH`) se **saltan con un aviso**… salvo que `FLUX_REQUIRE_BROKER=1`, en cuyo caso fallan: es
+lo que usa CI, para que un job verde no pueda significar «no se ejecutó nada».
+
+| Se comprueba | Test |
+|---|---|
+| Publicar, suscribir, ack, WIP, DLQ por permanente y reintento, de extremo a extremo bajo permisos exactos, sin una denegación | `a_*` |
+| Con los permisos de la ACL antigua falla **claro y rápido**, y con los exactos la misma operación funciona | `b_*` |
+| `NOT_PROVISIONED` (stream, consumidor), consumidor aprovisionado sin permiso de crear **y sin una violación en el log del servidor**, creación con permiso (preguntando antes), y `PERMISSION_DENIED` sin permiso de consultar | `c_*` |
+| Sin concesión sobre un dominio: ni lo recibe, ni espía el inbox ajeno; con el `_INBOX.>` antiguo **sí** lo lee | `d_*` |
+| Aislamiento estricto de tenant bajo la ACL: los eventos ajenos se descartan **con ack** | `e_*` |
+| Autenticación nkey, usuario/contraseña, token —correctas e incorrectas— y `.creds` | `f_*` |
+| TLS con CA propia, mTLS, TLS exigido contra un broker sin TLS | `tls_*` |
+| Sin permiso de pull, `subscribe()` falla con `PERMISSION_DENIED` y no deja bucle; con él funciona y la sonda no se lleva ningún mensaje; y la premisa del broker (`400` a un pull truncado, nada sacado; un pull válido sí saca) | `g_*` |
+| Cada código de `connect()` en **todas** sus situaciones —22 filas, 10 de ellas contra brokers reales— y en ninguna otra, con su motivo y su causa | `h_*` |
+
+⚠️ **`.creds`**: verificado contra un broker en **modo operador/JWT** real
+(`f_creds_contra_un_broker_en_modo_operador_jwt`): operador, cuenta con JetStream y usuario con
+sus permisos dentro del JWT, firmados por el propio test con `nkeys` —no hace falta `nsc`—.
+Incluye los dos casos incorrectos (semilla que no es la del JWT; JWT de una cuenta que el
+operador no conoce).
 
 ---
 
@@ -705,59 +1241,99 @@ La validación añade un matiz que la firma no tiene: **el nivel de conformidad 
 depende de la compilación**. `CONFORMANCE_LEVEL` es `"L3"` con la feature y `"L2"` sin ella,
 porque un binario que no valida no es L3 por mucho que el repositorio lo sea.
 
+### L. Un permiso denegado no es un error: es un timeout
+
+**Hallazgo de este port, medido contra nats-server 2.14.5**, y es la razón de ser de
+`FluxError::PermissionDenied` y `NotProvisioned`. Cuando una ACL deniega una publicación el
+servidor **no responde a la petición**: descarta el mensaje y manda un `-ERR` por la conexión.
+En `async-nats` eso solo existe como `Event::ServerError(ServerError::Other(texto))` —el enum
+solo distingue `AuthorizationViolation` y `SlowConsumer`, el resto es una cadena—, que nadie
+escucha por defecto; quien hizo la petición ve *timed out* a los 5 s (API de JetStream) o 30 s
+(acuse de publicación). Y el log del **servidor** dice otra cosa que el cliente
+(`Publish Violation - Subject "…"` frente a `Permissions Violation for Publish to "…"`): un
+test que busque en el log el texto del cliente pasa en vacío.
+
+Sugerencia para la spec: `06-security.md` debería exigir que un SDK convierta una denegación
+de permisos en un error propio y rápido, y reservar el código `NOT_PROVISIONED` para cuando el
+recurso falta. Sin ello cada SDK reportará un timeout, y un timeout es RETRYABLE: el handler
+reintentaría 51 minutos lo que nunca se va a arreglar.
+
 ---
 
 ## Ficheros
 
 | Fichero | Contenido |
 |---|---|
-| `protocol.rs` | Constantes verificadas y naming (`parse_subject`, `subject_to_type`, `stream_name`, `durable_name`, `dlq_subject`, `source_uri`, `validate_service_name`) |
+| `protocol.rs` | Constantes verificadas y naming (`parse_subject`, `subject_to_type`, `stream_name`, `durable_name`, `dlq_subject`, `source_uri`, `validate_service_name`, `inbox_prefix`) |
 | `envelope.rs` | `Event`, `build_event`, `serialize`, `parse_event`, `Event::data_as`, `to_dlq_event`, `strip_dlq_extensions` |
-| `errors.rs` | `ErrorClass`, `FluxError`, `Failure`, `Classification`, `as_classified`, `describe`, `SchemaValidationError`, `SchemaNotFoundError` |
+| `errors.rs` | `ErrorClass`, `FluxError`, `Failure`, `Classification`, `as_classified`, `describe`, `SchemaValidationError`, `SchemaNotFoundError`, `ResourceKind` (y las variantes `NotProvisioned`, `PermissionDenied` y los siete códigos de estado) |
 | `classify.rs` | `Classifier`, `ClassifierOptions`, `UnknownPolicy`, `HttpError` |
 | `context.rs` | Propagación por task-local con override explícito |
 | `metrics.rs` | `MetricsSink`, `NoMetrics`, `InMemoryMetrics`, `DURATION_BUCKETS` y los enums de etiqueta |
 | `signing.rs` | `Signer`, `Verifier`, `SigningOptions`, `VerificationMode`, `generate_key_pair` — feature `signing` |
 | `validation.rs` | `Validator`, `SchemaBundle`, `ValidationOptions`, `ValidationMode` — feature `validation` |
-| `client.rs` | `connect`, `Bus::publish`, `Bus::subscribe`, `Bus::close`, `Bus::replay_from_dlq`, `TenantIsolation` |
+| `client.rs` | `connect`, `Bus::publish`, `Bus::subscribe`, `Bus::close`, `Bus::replay_from_dlq`, `TenantIsolation`, `Credentials` |
+| `security.rs` | `TlsOptions`; el registro de denegaciones del broker y la validación de credenciales y de errores de conexión |
+| `state.rs` | Estado replicado: `Bus::state()`, `State::{put, delete, get, watch}`, `StateEntry`, `StateWrite`, los constructores puros (`state_subject`, `build_state_event`, `build_state_tombstone`, `to_state_dlq_event`) y sus tests unitarios |
+| `rpc.rs` | Petición/respuesta: `Bus::request`/`Bus::respond`, `Responder`, `RequestOptions`, los constructores puros (`rpc_subject`, `build_rpc_request`, `build_rpc_reply`, `build_rpc_error`) y sus tests unitarios (los bytes de la spec, el algoritmo de quien responde con un entorno de mentira y el de quien llama con un transporte en memoria) |
 | `tests/cross_sdk.rs` | Los fixtures compartidos de `conformance/cases/`, sin broker |
 | `tests/integration.rs` | Conformidad contra un NATS real |
+| `tests/security.rs` | Seguridad contra un `nats-server` real con ACLs, TLS, nkey y modo operador/JWT |
+| `tests/rpc.rs` | Petición/respuesta contra un `nats-server` real con la ACL de `acls.rpc`: el ciclo de §12.9, la petición denegada, el dueño sin permiso, el acuse de un stream, la respuesta que no cabe, la parada ordenada, la firma y la ventana de 300 s, L3, y las medidas A-90 a A-92 (`-- --ignored`) |
+| `tests/state.rs` | Estado replicado contra un `nats-server` real: los escenarios de `state-semantics.json` como datos (un nodo y un cluster de tres), permisos exactos por rol, DLQ de estado, validación L3 y firma |
 
 ## Desarrollo
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features        # 200 tests
+cargo test --all-features        # todo; lo que necesita broker se salta sin él
 ```
 
-| Suite | Tests (`--all-features`) | Sin features | Requiere broker |
-|---|--:|--:|---|
-| Unitarios (en cada módulo) | 170 | 122 | no |
-| `tests/cross_sdk.rs` | 3 | 3 | no |
-| `tests/integration.rs` | 17 | 13 | **sí** |
-| Doctests | 10 | 8 | no |
+| Suite | Qué cubre | Requiere broker |
+|---|---|---|
+| Unitarios (en cada módulo) | Nombres, sobre, clasificación, métricas, firma | no |
+| `tests/cross_sdk.rs` | Los vectores compartidos con los demás SDKs | no |
+| `tests/integration.rs` | Publicar, consumir, DLQ, validación | **sí** (NATS en `FLUX_NATS_URL`) |
+| `tests/correcciones.rs` | Entrega sin pérdidas: tenants, WIP, caducidad, caídas, parada | **sí** (binario `nats-server`, `NATS_SERVER`) |
+| `tests/security.rs` | Credenciales, TLS, permisos | **sí** (ídem) |
+| `tests/state.rs` | Estado replicado | **sí** (ídem) |
+| `tests/rpc.rs` | Petición/respuesta | **sí** (ídem) |
+| Doctests | Los ejemplos de la documentación | no |
 
-La diferencia entre las dos columnas son los tests de `signing` y `validation`, que solo
-existen con su feature activa. **Conviene ejecutar las dos formas en CI**: sin ellas se
+Los tests de `signing` y `validation` solo existen con su feature activa. **Conviene ejecutar las dos formas en CI**: sin ellas se
 comprueba que el crate compila y pasa cuando nadie usa la firma ni la validación —que es el
 caso por defecto y el único que le cuesta algo a quien no las usa—, y con ellas que las dos
-funcionan.
+funcionan. CI ejecuta las dos —`clippy` y `cargo test`, con y sin `--all-features`—.
 
 Los unitarios cubren naming, envelope, clasificación, métricas y firma, que es donde vive la
 semántica del protocolo. `cross_sdk.rs` ejecuta **los fixtures compartidos de
 [`conformance/cases/`](../conformance/cases/)** —los mismos ficheros que verifican los otros
 cinco SDKs— e incluye la comprobación del `expectedKeyOrder` exacto del evento de DLQ.
 
-Los de integración requieren un broker y **se saltan solos** si no lo encuentran, para que
-`cargo test` siga siendo verde en una máquina sin Docker:
+Los de integración y los de seguridad requieren un broker y **se saltan solos, con un
+aviso**, si no lo encuentran, para que `cargo test` siga siendo verde en una máquina sin Docker.
+Con `FLUX_REQUIRE_BROKER=1` **fallan** en vez de saltarse: es lo que usa CI, porque un fixture
+que nadie ejecuta aparenta cobertura.
 
 ```bash
 docker compose up -d                             # en la raíz del repo
 cargo test --all-features --test integration     # 17 tests contra NATS real
 ```
 
-Cubren lo que los unitarios no pueden: que la config canónica de consumidor sobreviva al
+Los de seguridad y los de estado no necesitan Docker: arrancan su propio `nats-server` (ver
+[Seguridad](#seguridad-permisos-inbox-tls-y-credenciales) y
+[Estado replicado](#estado-replicado)). Los de estado usan los puertos de `FLUX_TEST_PORT_BASE`
+(por defecto 4500) más 50, hasta 6 a la vez —el cluster de tres nodos—; los de petición/respuesta, los de
+`FLUX_TEST_PORTS=desde-hasta` o, si no está, `FLUX_TEST_PORT_BASE` (por defecto 4750) más 50. `tests/state.rs` ejecuta,
+además de sus propios casos, **`conformance/cases/state-semantics.json` como datos** con la API del SDK.
+
+```bash
+GOBIN=$PWD/bin go install github.com/nats-io/nats-server/v2@v2.14.5      # Go 1.25
+NATS_SERVER=$PWD/bin/nats-server FLUX_REQUIRE_BROKER=1 cargo test --all-features
+```
+
+Los de integración cubren lo que los unitarios no pueden: que la config canónica de consumidor sobreviva al
 servidor (`ack_wait = 30 s`, `max_deliver = 6`, `backoff = [30s, 1m, 5m, 15m, 30m]`
 verificados en la respuesta), que el ack explícito funcione, que un PERMANENT no gaste
 reintentos, que el presupuesto acotado mande a la DLQ en la 2ª entrega, que un mensaje
