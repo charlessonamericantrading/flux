@@ -639,6 +639,8 @@ interface PreparedRequest {
   readonly replyUri: string;
   readonly timeoutMs: number;
   readonly retries: number;
+  /** En `warn`, la petición o su respuesta incumplen su esquema: la llamada cuenta `invalid_schema` en vez de `ok`. */
+  schemaWarned: boolean;
 }
 
 interface ResponderState {
@@ -687,7 +689,7 @@ export class RpcClient {
       intento++;
       try {
         const out = await this.#attempt(prep);
-        m.rpcClientRequest?.(prep.operation, "ok");
+        m.rpcClientRequest?.(prep.operation, prep.schemaWarned ? "invalid_schema" : "ok");
         m.rpcDuration?.(prep.operation, "client", (performance.now() - inicio) / 1000);
         return out as R;
       } catch (e) {
@@ -753,12 +755,16 @@ export class RpcClient {
 
     // L3: la petición contra su esquema, ANTES de abrir nada: reporta TODAS las rutas y ningún valor.
     const v = h.validator();
+    let schemaWarned = false;
     if (v) {
       const fallo = v.check(event, p.operation);
       if (fallo) {
-        h.metrics.rpcClientRequest?.(p.operation, "invalid_schema");
-        if (v.mode === "strict") throw this.#asRpcSchemaError(fallo, "petición", p.operation);
+        if (v.mode === "strict") {
+          h.metrics.rpcClientRequest?.(p.operation, "invalid_schema");
+          throw this.#asRpcSchemaError(fallo, "petición", p.operation);
+        }
         v(event, p.operation); // `warn`: lo registra la propia validación, y se sigue
+        schemaWarned = true;
       }
     }
 
@@ -770,7 +776,7 @@ export class RpcClient {
       if (e instanceof RpcMessageTooLargeError) h.metrics.rpcClientRequest?.(p.operation, "permanent");
       throw e;
     }
-    return { operation: p.operation, subject: `rpc.${p.operation}`, bytes, event, replyUri, timeoutMs, retries };
+    return { operation: p.operation, subject: `rpc.${p.operation}`, bytes, event, replyUri, timeoutMs, retries, schemaWarned };
   }
 
   /**
@@ -830,7 +836,7 @@ export class RpcClient {
       if (fallo) {
         if (v.mode === "strict") throw this.#asRpcSchemaError(fallo, "respuesta", p.operation);
         v(leida, p.operation, "read");
-        h.metrics.rpcClientRequest?.(p.operation, "invalid_schema");
+        p.schemaWarned = true;
       }
     }
     return event.data;
@@ -1195,6 +1201,7 @@ export class RpcClient {
 
     // 6. Con L3: `data` contra el esquema de la petición. Falla → error `permanent` INVALID_SCHEMA con TODAS las rutas.
     const v = h.validator();
+    let schemaWarned = false;
     if (v) {
       const fallo = v.check({ ...event, dataschema: r.requestUri }, op);
       if (fallo) {
@@ -1205,9 +1212,9 @@ export class RpcClient {
           await this.#sendError(reply, r, event, undefined, { class: "permanent", code: fallo.code, message: msg });
           return "invalid_schema";
         }
-        // `warn`: queda en el log y en la métrica, y el handler SE EJECUTA.
+        // `warn`: queda en el log y en la métrica —en el sitio del `ok`—, y el handler SE EJECUTA.
         v({ ...event, dataschema: r.requestUri }, op);
-        h.metrics.rpcServerRequest?.(op, "invalid_schema");
+        schemaWarned = true;
       }
     }
 
@@ -1255,7 +1262,7 @@ export class RpcClient {
           return "invalid_schema";
         }
         v(candidato, op);
-        h.metrics.rpcServerRequest?.(op, "invalid_schema");
+        schemaWarned = true;
       }
     }
 
@@ -1282,7 +1289,7 @@ export class RpcClient {
       return "permanent";
     }
     this.#publish(reply, bytes, op);
-    return "ok";
+    return schemaWarned ? "invalid_schema" : "ok";
   }
 
   /** El `traceparent` de la respuesta: el del que responde, de la MISMA traza; sin span activo, el de la petición. */
