@@ -288,6 +288,8 @@
       "why": "encoding/json de Go empareja campos SIN distinguir mayúsculas: sin la regla de atributos raíz cerrados, {\"ID\":…} poblaría Event.ID en silencio."
     }
   ],
+  "$commentVerifyTexto": "Los vectores con `firmarTexto` los firma el propio runner, sobre ESE texto: el evento tal como lo escribiría un productor de otro lenguaje. Verificar exige usar los bytes de `data` que llegaron, no una versión reescrita (07-signing.md §5.1). Los ejecutan los SDKs de `verifyTextoSdks`.",
+  "verifyTextoSdks": ["node", "rust"],
   "verifyVectors": [
     {
       "id": "verify-firma-valida",
@@ -350,6 +352,49 @@
       "signVector": "firma-con-acentos",
       "expect": "ok",
       "why": "Un SDK que escape los no-ASCII firma sobre bytes distintos: su firma no verificaria en ningun otro, y al reves tampoco."
+    },
+    {
+      "id": "verify-texto-decimal-con-cero",
+      "spec": "07-signing.md §5.1, 01-envelope.md §2.5",
+      "firmarTexto": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/pedidos-api\",\"type\":\"com.flux.pedidos.pedido.creado.v1\",\"time\":\"2025-08-20T10:25:39.410Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/pedidos/pedido/creado/1.0.0.json\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"3.4.1\",\"dataclassification\":\"internal\",\"signkeyid\":\"pedidos-api-1\",\"data\":{\"pesoKg\":2.0,\"alto\":4995.00,\"cero\":0.10}}",
+      "expect": "ok",
+      "why": "Un `2.0` de Java, Go, Rust, .NET o Python. Node y PHP lo reescribían como `2` antes de verificar: la firma de un evento legítimo salía inválida y, con `require`, acababa en la DLQ."
+    },
+    {
+      "id": "verify-texto-exponente",
+      "spec": "07-signing.md §5.1, 01-envelope.md §2.5",
+      "firmarTexto": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/pedidos-api\",\"type\":\"com.flux.pedidos.pedido.creado.v1\",\"time\":\"2025-08-20T10:25:39.410Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/pedidos/pedido/creado/1.0.0.json\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"3.4.1\",\"dataclassification\":\"internal\",\"signkeyid\":\"pedidos-api-1\",\"data\":{\"a\":1E5,\"b\":1e21,\"c\":0.0000001,\"d\":1e-7,\"e\":-0.0}}",
+      "expect": "ok",
+      "why": "Cada lenguaje escribe a su manera un número con exponente. El que verifica no elige: usa lo que llegó."
+    },
+    {
+      "id": "verify-texto-entero-largo",
+      "spec": "07-signing.md §5.1, 01-envelope.md §2.5",
+      "firmarTexto": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/pedidos-api\",\"type\":\"com.flux.pedidos.pedido.creado.v1\",\"time\":\"2025-08-20T10:25:39.410Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/pedidos/pedido/creado/1.0.0.json\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"3.4.1\",\"dataclassification\":\"internal\",\"signkeyid\":\"pedidos-api-1\",\"data\":{\"a\":12345678901234567890,\"b\":9007199254740993}}",
+      "expect": "ok",
+      "why": "Un entero que no cabe en un `double` pierde sus últimas cifras al reescribirlo."
+    },
+    {
+      "id": "verify-texto-claves-numericas",
+      "spec": "07-signing.md §5.1, 01-envelope.md §2.5",
+      "firmarTexto": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/pedidos-api\",\"type\":\"com.flux.pedidos.pedido.creado.v1\",\"time\":\"2025-08-20T10:25:39.410Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/pedidos/pedido/creado/1.0.0.json\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"3.4.1\",\"dataclassification\":\"internal\",\"signkeyid\":\"pedidos-api-1\",\"data\":{\"b\":1,\"10\":2,\"2\":3,\"a\":{\"7\":true,\"1\":null}}}",
+      "expect": "ok",
+      "why": "JavaScript pone delante, y en orden, las claves que son números enteros; PHP las convierte en enteros."
+    },
+    {
+      "id": "verify-texto-no-canonico",
+      "spec": "07-signing.md §5.1, 01-envelope.md §2.5",
+      "firmarTexto": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/pedidos-api\",\"type\":\"com.flux.pedidos.pedido.creado.v1\",\"time\":\"2025-08-20T10:25:39.410Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/pedidos/pedido/creado/1.0.0.json\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"3.4.1\",\"dataclassification\":\"internal\",\"signkeyid\":\"pedidos-api-1\",\"data\":{\"a\":\"\\u00e1 \\/ \\u2028\",\"b\" : [ 1 , 2 ],\"b\":3,\"c\":{}}}",
+      "expect": "ok",
+      "why": "Un productor que no escribe la forma canónica (01-envelope.md §4.1) también firma lo que envía: con escapes, espacios y una clave repetida."
+    },
+    {
+      "id": "verify-texto-numero-cambiado",
+      "spec": "07-signing.md §5.1, 01-envelope.md §2.5",
+      "firmarTexto": "{\"specversion\":\"1.0\",\"id\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"source\":\"/produccion/pedidos-api\",\"type\":\"com.flux.pedidos.pedido.creado.v1\",\"time\":\"2025-08-20T10:25:39.410Z\",\"datacontenttype\":\"application/json\",\"dataschema\":\"https://schemas.internal/pedidos/pedido/creado/1.0.0.json\",\"correlationid\":\"01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55\",\"tenantid\":\"acme\",\"producerversion\":\"3.4.1\",\"dataclassification\":\"internal\",\"signkeyid\":\"pedidos-api-1\",\"data\":{\"pesoKg\":2.0}}",
+      "enviarData": "{\"pesoKg\":2}",
+      "expect": "INVALID_SIGNATURE",
+      "why": "Al revés: cambiar `2.0` por `2` después de firmar ya no son los bytes firmados."
     }
   ],
   "$commentVerify": "Los vectores de verify cruzan de verdad: el runner FIRMA con el SDK de referencia y pide a cada uno de los demas que VERIFIQUE esa firma. Es la unica prueba que demuestra interoperabilidad; que cada SDK verifique su propia firma solo demuestra consistencia consigo mismo.",

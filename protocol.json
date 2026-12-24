@@ -1426,7 +1426,7 @@
       }
     },
     "signedPayload": "serialize(evento sin `signature` y sin extensiones dlq*)",
-    "$commentPayload": "No hay canonicalizacion aparte para firmar: es el mismo serialize() del productor. Funciona porque 01-envelope.md 1.1 (UTF-8 literal), 2.2 (time con 3 decimales) y 6 (orden de claves, data al final) fijan una unica representacion en bytes. Las tres se escribieron para otros problemas y juntas resultaron ser la canonicalizacion que la firma necesitaba.",
+    "$commentPayload": "No hay canonicalizacion aparte para firmar: es el mismo serialize() del productor. Funciona porque 01-envelope.md 1.1 (UTF-8 literal), 2.2 (time con 3 decimales) y 6 (orden de claves, data al final) fijan una unica representacion en bytes. Las tres se escribieron para otros problemas y juntas resultaron ser la canonicalizacion que la firma necesitaba. Quien verifica usa los bytes de `data` que llegaron, sin reescribirlos (07-signing.md 5.1).",
     "verificationModes": [
       "off",
       "warn",

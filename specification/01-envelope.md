@@ -124,7 +124,7 @@ constructor **normaliza** lo que le dan a la forma canónica o lo **rechaza**:
   `INVALID_RPC_CALL` ([04-errors.md §7](04-errors.md)).
 
 Node copiaba lo que le daban y Rust lo normalizaba: el mismo `time` daba dos secuencias de bytes. Los vectores
-`ajuste-*-time-*` lo fijan para Node y Rust; **pendiente en Python, Go, Java, .NET y PHP** (Fase 6): hoy no los recorren.
+`ajuste-*-time-*` lo fijan. Los ejecutan los SDKs de `ajustesSdks`, en ese mismo fichero.
 
 ### 2.3 Comparación de nombres de atributo: case-sensitive
 
@@ -161,10 +161,11 @@ valor.
 Un SDK **NO DEBE** reescribir los números de `data` al deserializar y volver a
 serializar. `4995.00` **DEBE** volver a salir como `4995.00`.
 
-Go y Python lo cumplen por accidente —guardan el payload como bytes crudos— pero
-Jackson lo normaliza a `4995.0` salvo que se le pida lo contrario
-(`USE_BIG_DECIMAL_FOR_FLOATS` sin recorte de ceros). El replay verbatim depende de
-esto tanto como del orden de claves (§6).
+Los analizadores de JSON lo hacen por defecto: `JSON.parse` convierte `2.0` en `2`, un entero de 20 cifras pierde las
+últimas, y JavaScript y PHP cambian además las claves que son números (`{"b":1,"10":2}`). La forma segura es **guardar
+el texto de `data` que llegó** y escribir ese. El replay verbatim depende de esto tanto como del orden de claves (§6), y
+la firma también: verificar sobre un `data` reescrito rechaza eventos legítimos de otro lenguaje
+([07-signing.md §5.1](07-signing.md)).
 
 > La forma más simple de no tener este problema: **no metas decimales en `data`.** Los
 > importes van como entero en la unidad mínima (§4), y ahí no hay nada que normalizar.
@@ -362,9 +363,8 @@ literal:
   sustituto escapado es el carácter; `"`, `\` y U+0000–U+001F siguen escapados.
 - Los **números**, como los escribe cada lenguaje, **sin tocarlos** (§2.5): `4995` sale `4995`.
 
-Un constructor reescribe lo que recibe a esta forma; un SDK que consume y reenvía conserva los bytes (§2.5). Node y Rust la
-cumplen y la fijan los vectores `ajuste-data-*`; **pendiente en Python, Go, Java, .NET y PHP** (Fase 6): no se han medido contra
-esos vectores y no se garantiza que escriban esta forma.
+Un constructor reescribe lo que recibe a esta forma; un SDK que consume y reenvía conserva los bytes (§2.5). La fijan los
+vectores `ajuste-data-*`, que ejecutan los SDKs de `ajustesSdks`; de uno que no figure ahí no se garantiza que la escriba.
 
 **Qué NO se admite en `data`** porque no tiene forma común entre lenguajes —no hay vector que lo iguale y **nada** garantiza que
 dos SDKs coincidan—, así que si los bytes importan (firma, replay, dedupe por hash) **no lo uses**:
