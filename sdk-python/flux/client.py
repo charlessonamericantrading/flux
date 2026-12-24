@@ -56,6 +56,7 @@ from .envelope import (
 from .dlq import dlq_limit, dlq_msg_id, fit_dlq_event, store_in_dlq
 from .errors import Classification, ErrorClass, NotProvisionedError, PoisonError
 from .metrics import NO_METRICS, ConnectionState, ConsumeOutcome, MetricsSink
+from .pull import Disposition, PullLoop
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
@@ -317,6 +318,60 @@ def _ttl_not_provisioned(stream: str, classification: str) -> NotProvisionedErro
     )
 
 
+def _only_filter(config: Any, subject: str | None) -> bool:
+    """
+    ¿Es `subject` el único filtro? Con varios, o con ninguno, el broker no escribe `filter_subject`
+    y un durable que no dijera nada entregaría lo que no se pidió (A-302).
+    """
+    filtros = getattr(config, "filter_subjects", None) or []
+    uno = getattr(config, "filter_subject", None) or (filtros[0] if len(filtros) == 1 else None)
+    return uno == subject and len(filtros) <= 1
+
+
+class _HandlerCancelled(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("el handler terminó con CancelledError")
+
+
+async def _run_handler(handler: Handler, event: FluxEvent[Any], ctx: HandlerContext) -> None:
+    """
+    El handler, en su propia tarea: un `CancelledError` suyo (una subtarea cancelada) es un fallo del
+    handler y no la parada del SDK. Sin separarlos, mataba el bucle de consumo en silencio.
+    """
+    try:
+        result = handler(event, ctx)
+    except asyncio.CancelledError:
+        raise _HandlerCancelled() from None
+    if not inspect.isawaitable(result):
+        return
+    tarea = asyncio.ensure_future(result)
+    try:
+        await asyncio.wait({tarea})
+    except asyncio.CancelledError:
+        tarea.cancel()
+        raise
+    if tarea.cancelled():
+        raise _HandlerCancelled()
+    tarea.result()
+
+
+class _SafeMetrics:
+    """El sumidero del usuario, sin poder romper nada."""
+
+    def __init__(self, sink: MetricsSink, log: Callable[..., None]) -> None:
+        self._sink = sink
+        self._log = log
+
+    def __getattr__(self, name: str) -> Callable[..., None]:
+        def llamar(*args: Any) -> None:
+            try:
+                getattr(self._sink, name)(*args)
+            except Exception as e:
+                self._log("warning", "[flux] la métrica %s falló: %s", name, e)
+
+        return llamar
+
+
 # ─── Cliente ─────────────────────────────────────────────────────────────────
 
 
@@ -330,12 +385,14 @@ class FluxBus:
         self._opts = options
         self._classify = create_classifier(options.classifier)
         self._source = source_uri(options.environment, options.service)
-        self._pumps: set[asyncio.Task[None]] = set()
+        self._loops: set[PullLoop] = set()
         # Durable → etiqueta de métricas (sin el tenant), y lo pendiente de cada uno.
         self._labels: dict[str, str] = {}
         self._pending: dict[tuple[str, str], int] = {}
         self._ensured: set[str] = set()
-        self._metrics = options.metrics
+        self._polls: set[asyncio.Task[None]] = set()
+        # Envueltas: un sumidero que lanza no puede romper un `publish()` ni un consumo (A-287).
+        self._metrics: MetricsSink = _SafeMetrics(options.metrics, self._log)
         # Se construyen aquí y no por evento: parsear un PEM en la ruta caliente sería
         # tirar el throughput por comodidad de escritura.
         signing = options.signing or SigningOptions()
@@ -522,9 +579,10 @@ class FluxBus:
             previo = (await self._js.consumer_info(stream, durable)).config
         except NotFoundError:
             previo = None
-        if previo is not None and previo.filter_subject != subject:
+        if previo is not None and not _only_filter(previo, subject):
             raise ConsumerConfigMismatchError(
-                durable, [("filter_subject", subject, previo.filter_subject)]
+                durable,
+                [("filter_subject", subject, previo.filter_subject or previo.filter_subjects)],
             )
 
         try:
@@ -538,15 +596,20 @@ class FluxBus:
         self._assert_config_honored(durable, requested, effective)
         self._labels[durable] = etiqueta
 
-        psub = await self._js.pull_subscribe_bind(durable=durable, stream=stream)
-
-        stopped = asyncio.Event()
-        tareas = [
-            asyncio.create_task(
-                self._pump(psub, stopped, subject, durable, handler, tenant_filter),
-                name=f"flux-pump:{durable}",
-            )
-        ]
+        loop = PullLoop(
+            nc=self._nc,
+            js=self._js,
+            stream=stream,
+            durable=durable,
+            subject=subject,
+            dispatch=lambda m, stopped: self._dispatch(
+                m, stopped, subject, durable, handler, tenant_filter
+            ),
+            verify=lambda config: self._assert_config_honored(durable, requested, config),
+            log=self._log,
+        )
+        self._loops.add(loop)
+        loop.start()
 
         # Sondeo de num_pending. Sin él, `flux_consumer_pending` solo se alimenta de los
         # metadatos de los mensajes entregados — y si el bucle muere dejan de llegar
@@ -554,33 +617,22 @@ class FluxBus:
         # una línea horizontal, indistinguible de "no pasa nada" (08-observability.md §2.3
         # y §4). No se lanza con el sumidero nulo: sería una petición cada 15 s por
         # consumidor para tirar el resultado.
+        sondeo: asyncio.Task[None] | None = None
         intervalo = self._pending_poll_seconds()
         if intervalo is not None:
-            tareas.append(
-                asyncio.create_task(
-                    self._poll_pending(stream, durable, subject, stopped, intervalo),
-                    name=f"flux-pending:{durable}",
-                )
+            sondeo = asyncio.create_task(
+                self._poll_pending(stream, durable, subject, loop.stopped, intervalo),
+                name=f"flux-pending:{durable}",
             )
-
-        self._pumps.update(tareas)
+            self._polls.add(sondeo)
+            sondeo.add_done_callback(self._polls.discard)
 
         async def stop() -> None:
-            stopped.set()
+            await loop.stop()
+            self._loops.discard(loop)
             self._pending.pop((subject, durable), None)
-            await asyncio.wait(tareas[:1], timeout=25)
-            for tarea in tareas:
-                tarea.cancel()
-            for tarea in tareas:
-                self._pumps.discard(tarea)
-                try:
-                    await tarea
-                except asyncio.CancelledError:
-                    pass
-            try:
-                await psub.unsubscribe()
-            except Exception:  # la conexión puede estar ya cerrada
-                pass
+            if sondeo is not None:
+                sondeo.cancel()
 
         return Subscription(subject, durable, stop)
 
@@ -595,8 +647,8 @@ class FluxBus:
 
         # Un `durable` reutilizado para otro subject entrega los eventos del primero al
         # handler del segundo, y los suyos no llegan nunca (A-262).
-        filtro = getattr(effective, "filter_subject", None)
-        if filtro != requested.filter_subject:
+        if not _only_filter(effective, requested.filter_subject):
+            filtro = effective.filter_subject or getattr(effective, "filter_subjects", None)
             diffs.append(("filter_subject", requested.filter_subject, filtro))
 
         if effective.ack_wait is not None and not _same_duration(
@@ -620,51 +672,7 @@ class FluxBus:
         if diffs:
             raise ConsumerConfigMismatchError(durable, diffs)
 
-    # ─── bucle de consumo ─────────────────────────────────────────────────────
-
-    async def _pump(
-        self,
-        psub: JetStreamContext.PullSubscription,
-        stopped: asyncio.Event,
-        subject: str,
-        durable: str,
-        handler: Handler,
-        tenant_filter: str | None,
-    ) -> None:
-        while not stopped.is_set():
-            try:
-                # batch=1 no es una limitación: es la consecuencia de procesar los
-                # mensajes en serie. Con batch=N, los N-1 mensajes que esperan turno
-                # gastan su ack_wait sin que nadie emita WIP por ellos y JetStream los
-                # reentrega mientras el primero sigue en el handler — justo la ejecución
-                # concurrente que 03-delivery.md §2.1 obliga a evitar.
-                msgs = await psub.fetch(batch=1, timeout=5)
-            except (nats.errors.TimeoutError, asyncio.TimeoutError):
-                continue  # no había nada que entregar; se vuelve a pedir
-            except asyncio.CancelledError:
-                raise
-            except nats.errors.ConnectionClosedError:
-                return
-            except Exception as e:  # error transitorio del broker o de la conexión
-                self._log("warning", "[flux] fallo al recibir de %s: %s", subject, e)
-                await asyncio.sleep(1)
-                continue
-
-            for m in msgs:
-                if stopped.is_set():
-                    break
-                try:
-                    await self._dispatch(
-                        m, subject, durable, handler, tenant_filter, stopped
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    # Un fallo del propio despacho (no del handler: eso ya está
-                    # clasificado) no puede matar el bucle. Un consumidor muerto en
-                    # silencio parece vivo en el healthcheck y no consume nada.
-                    # Sin ack ni term: el mensaje se reentrega, que es correcto.
-                    self._log("error", "[flux] fallo despachando %s: %s", subject, e)
+    # ─── consumo ──────────────────────────────────────────────────────────────
 
     def _pending_poll_seconds(self) -> float | None:
         """
@@ -675,7 +683,7 @@ class FluxBus:
         resultado.
         """
         ms = self._opts.pending_poll_ms
-        if ms <= 0 or self._metrics is NO_METRICS:
+        if ms <= 0 or self._opts.metrics is NO_METRICS:
             return None
         return ms / 1000
 
@@ -734,12 +742,12 @@ class FluxBus:
     async def _dispatch(
         self,
         m: Msg,
+        stopped: asyncio.Event,
         subject: str,
         durable: str,
         handler: Handler,
         tenant_filter: str | None,
-        stopped: asyncio.Event,
-    ) -> None:
+    ) -> Disposition:
         attempt, pending = self._delivery_info(m)
         seq = m.metadata.sequence.stream
         max_attempts = CONSUMER_DEFAULTS.max_deliver
@@ -757,38 +765,17 @@ class FluxBus:
         try:
             event = parse_event(m.data)
         except Exception as e:
-            err = e if isinstance(e, PoisonError) else PoisonError(str(e), cause=e)
-            if self._opts.on_poison is not None:
-                self._opts.on_poison(PoisonInfo(subject=subject, error=err, raw=m.data))
-            self._metrics.event_consumed(subject, self._label(durable), "poison")
-            self._metrics.event_dlq(subject, self._label(durable), "poison", err.code or "POISON")
-            self._log("error", "[flux] POISON en %s: %s", subject, err)
-            wip = asyncio.create_task(self._keep_alive(m))
-            try:
-                guardado = await store_in_dlq(
-                    lambda: self._send_raw_to_dlq(subject, m.data, durable, seq, attempt, str(err)),
-                    que=f"el POISON de {subject} (secuencia {seq})",
-                    attempt=attempt,
-                    stopped=stopped,
-                    log=self._log,
-                )
-            finally:
-                wip.cancel()
-            if guardado:
-                await m.term()
-            return
+            return await self._poison(m, stopped, subject, durable, attempt, seq, e)
 
         # Filtrar ANTES del handler: un evento de otro tenant no es un fallo, no es para
         # nosotros. Se confirma y se descarta — 09-multitenancy.md §3.
         if tenant_filter is not None and event.tenantid != tenant_filter:
-            await m.ack()
-            return
+            return Disposition("ack")
 
-        # WIP mientras el handler vive: extiende ack_wait y evita que el mismo evento se
-        # ejecute en concurrencia consigo mismo — 03-delivery.md §2.1.
-        wip = asyncio.create_task(self._keep_alive(m))
         inicio = time.monotonic()
         aviso_firma: str | None = None
+        # ⚠️ Este `try` clasifica errores: dentro va SOLO firma, esquema y handler. El ack y las
+        # métricas van en la `Disposition` — 04-errors.md §3.2.
         try:
             # La firma se comprueba ANTES de invocar al handler: si el evento fue
             # manipulado, su payload puede ser perfectamente válido y aun así no venir
@@ -805,15 +792,7 @@ class FluxBus:
             if self._validation.on_consume and self._validate is not None:
                 self._validate(event, subject)
             with use_context(context_from_event(event)):
-                result = handler(event, HandlerContext(attempt, max_attempts, subject))
-                if inspect.isawaitable(result):
-                    await result
-            await m.ack()
-            # Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
-            self._metrics.event_consumed(
-                subject, self._label(durable), "invalid_signature" if aviso_firma else "ok"
-            )
-            self._metrics.handler_duration(subject, self._label(durable), time.monotonic() - inicio)
+                await _run_handler(handler, event, HandlerContext(attempt, max_attempts, subject))
         except asyncio.CancelledError:
             # El SDK se está cerrando: ni ack ni term. El mensaje se reentregará, que es
             # exactamente el caso que cubre la idempotencia del consumidor.
@@ -821,57 +800,72 @@ class FluxBus:
         except Exception as e:
             c = self._classify(e)
             message = str(e) or type(e).__name__
+        else:
 
-            # El presupuesto efectivo es el menor entre el del consumidor y el que la
-            # clasificación imponga para ESTE error. Así un error desconocido agota su
-            # presupuesto acotado sin recortar los 6 intentos de un ECONNRESET
-            # reconocido — 04-errors.md §2.1.
-            budget = min(max_attempts, c.max_attempts or max_attempts)
-
-            if c.error_class is ErrorClass.RETRYABLE and attempt < budget:
-                # Retraso explícito según el backoff canónico, en vez de dejar expirar
-                # ack_wait: no retiene la ranura de ack_pending 30 s de más.
-                delay_ms = c.retry_after_ms
-                if delay_ms is None:
-                    backoff = CONSUMER_DEFAULTS.backoff_ms
-                    delay_ms = backoff[min(attempt - 1, len(backoff) - 1)]
-                self._log(
-                    "warning",
-                    "[flux] RETRYABLE %s en %s (intento %d/%d), reintento en %dms",
-                    c.code,
-                    subject,
-                    attempt,
-                    budget,
-                    delay_ms,
+            def contar() -> None:
+                # Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
+                self._metrics.event_consumed(
+                    subject, self._label(durable), "invalid_signature" if aviso_firma else "ok"
                 )
-                self._metrics.event_retried(subject, self._label(durable), attempt)
-                # ⚠️ El delay solo se honra en la PRIMERA reentrega: con `backoff`
-                # configurado —y flux lo configura siempre— JetStream manda el array a
-                # partir de la segunda y lo ignora sin avisar (03-delivery.md §2.2).
-                await m.nak(delay=delay_ms / 1000)
-                return
+                self._metrics.handler_duration(subject, self._label(durable), duracion)
 
-            if c.error_class is ErrorClass.POISON:
-                reason: DlqReason = "poison"
-            elif c.error_class is ErrorClass.RETRYABLE:
-                reason = "retryable"  # agotó los reintentos
-            else:
-                reason = "permanent"
+            duracion = time.monotonic() - inicio
+            return Disposition("ack", after=contar)
 
-            # Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún
-            # sitio — 04-errors.md §3.1.
-            guardado = await store_in_dlq(
-                lambda: self._send_to_dlq(
-                    subject, event, durable, seq, attempt, reason, f"{c.code}: {message}"
-                ),
-                que=f"para {subject} (evento {event.id})",
-                attempt=attempt,
-                stopped=stopped,
-                log=self._log,
+        duracion = time.monotonic() - inicio
+        # El presupuesto efectivo es el menor entre el del consumidor y el que la
+        # clasificación imponga para ESTE error. Así un error desconocido agota su
+        # presupuesto acotado sin recortar los 6 intentos de un ECONNRESET
+        # reconocido — 04-errors.md §2.1.
+        budget = min(max_attempts, c.max_attempts or max_attempts)
+
+        if c.error_class is ErrorClass.RETRYABLE and attempt < budget:
+            # Retraso explícito según el backoff canónico, en vez de dejar expirar
+            # ack_wait: no retiene la ranura de ack_pending 30 s de más.
+            delay_ms = c.retry_after_ms
+            if delay_ms is None:
+                backoff = CONSUMER_DEFAULTS.backoff_ms
+                delay_ms = backoff[min(attempt - 1, len(backoff) - 1)]
+            self._log(
+                "warning",
+                "[flux] RETRYABLE %s en %s (intento %d/%d), reintento en %dms",
+                c.code,
+                subject,
+                attempt,
+                budget,
+                delay_ms,
             )
-            if not guardado:
-                return
+            # ⚠️ El delay solo se honra en la PRIMERA reentrega: con `backoff`
+            # configurado —y flux lo configura siempre— JetStream manda el array a
+            # partir de la segunda y lo ignora sin avisar (03-delivery.md §2.2).
+            return Disposition(
+                "nak",
+                delay_s=delay_ms / 1000,
+                after=lambda: self._metrics.event_retried(subject, self._label(durable), attempt),
+            )
 
+        if c.error_class is ErrorClass.POISON:
+            reason: DlqReason = "poison"
+        elif c.error_class is ErrorClass.RETRYABLE:
+            reason = "retryable"  # agotó los reintentos
+        else:
+            reason = "permanent"
+
+        # Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún
+        # sitio — 04-errors.md §3.1.
+        guardado = await store_in_dlq(
+            lambda: self._send_to_dlq(
+                subject, event, durable, seq, attempt, reason, f"{c.code}: {message}"
+            ),
+            que=f"para {subject} (evento {event.id})",
+            attempt=attempt,
+            stopped=stopped,
+            log=self._log,
+        )
+        if not guardado:
+            return Disposition("leave")
+
+        def contar_muerto() -> None:
             # `outcome` distingue la firma inválida del POISON común: son dos incidentes
             # distintos —basura frente a suplantación— y la etiqueta existe para eso
             # (08-observability.md §2.1). El `reason` de la DLQ sigue siendo `poison`,
@@ -883,10 +877,7 @@ class FluxBus:
                 outcome = "invalid_schema"
             self._metrics.event_consumed(subject, self._label(durable), outcome)
             self._metrics.event_dlq(subject, self._label(durable), reason, c.code)
-            self._metrics.handler_duration(subject, self._label(durable), time.monotonic() - inicio)
-
-            if self._opts.on_dlq is not None:
-                self._opts.on_dlq(DlqInfo(subject=subject, event=event, classification=c))
+            self._metrics.handler_duration(subject, self._label(durable), duracion)
             self._log(
                 "error",
                 "[flux] DLQ (%s) %s en %s tras %d intento(s): %s",
@@ -896,9 +887,44 @@ class FluxBus:
                 attempt,
                 message,
             )
-            await m.term()
-        finally:
-            wip.cancel()
+            if self._opts.on_dlq is not None:
+                self._opts.on_dlq(DlqInfo(subject=subject, event=event, classification=c))
+
+        return Disposition("term", after=contar_muerto)
+
+    async def _poison(
+        self,
+        m: Msg,
+        stopped: asyncio.Event,
+        subject: str,
+        durable: str,
+        attempt: int,
+        seq: int,
+        e: Exception,
+    ) -> Disposition:
+        err = e if isinstance(e, PoisonError) else PoisonError(str(e), cause=e)
+        self._log("error", "[flux] POISON en %s: %s", subject, err)
+        # El aviso va antes de la DLQ: si la DLQ no contesta, alguien tiene que enterarse igual.
+        if self._opts.on_poison is not None:
+            try:
+                self._opts.on_poison(PoisonInfo(subject=subject, error=err, raw=m.data))
+            except Exception as aviso:
+                self._log("warning", "[flux] on_poison falló en %s: %s", subject, aviso)
+        guardado = await store_in_dlq(
+            lambda: self._send_raw_to_dlq(subject, m.data, durable, seq, attempt, str(err)),
+            que=f"el POISON de {subject} (secuencia {seq})",
+            attempt=attempt,
+            stopped=stopped,
+            log=self._log,
+        )
+        if not guardado:
+            return Disposition("leave")
+
+        def contar() -> None:
+            self._metrics.event_consumed(subject, self._label(durable), "poison")
+            self._metrics.event_dlq(subject, self._label(durable), "poison", err.code or "POISON")
+
+        return Disposition("term", after=contar)
 
     @staticmethod
     def _delivery_info(m: Msg) -> tuple[int, int | None]:
@@ -915,16 +941,6 @@ class FluxBus:
             return 1, None
         pending = meta.num_pending
         return (meta.num_delivered or 1), (pending if isinstance(pending, int) else None)
-
-    async def _keep_alive(self, m: Msg) -> None:
-        """Emite WIP cada ack_wait/2 mientras el handler siga vivo — 03-delivery.md §2.1."""
-        interval = seconds(CONSUMER_DEFAULTS.ack_wait_ms) / 2
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await m.in_progress()
-            except Exception:
-                return  # el mensaje ya está resuelto
 
     # ─── DLQ ──────────────────────────────────────────────────────────────────
 
@@ -1055,16 +1071,10 @@ class FluxBus:
         return not self._nc.is_closed
 
     async def close(self) -> None:
-        for task in list(self._pumps):
+        await asyncio.gather(*(loop.stop() for loop in list(self._loops)))
+        self._loops.clear()
+        for task in list(self._polls):
             task.cancel()
-        for task in list(self._pumps):
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                self._log("warning", "[flux] error al parar un consumidor: %s", e)
-        self._pumps.clear()
         self._metrics.connection_state(ConnectionState.DISCONNECTED)
         # drain, no close: vacía lo pendiente antes de cortar. Los acks que no lleguen
         # provocan reentrega, y eso es correcto — 03-delivery.md §6.
