@@ -81,6 +81,9 @@ class PararIntegrationTest {
         }
     }
 
+    /** Lo peor para ver un corte que no se nota al instante: tres PING de 10 s (A-293), y margen. */
+    private static final long CORTE_MILLIS = 35_000;
+
     @Test
     void laCaidaYLaVueltaSeVenYCloseTerminaSinBroker() throws Exception {
         try (Broker b = Broker.start();
@@ -90,7 +93,7 @@ class PararIntegrationTest {
             bus.subscribe(CREADO, (ctx, e, d) -> { });
             assertEquals(1, estado(m));
             proxy.down();
-            await("reconectando", 10_000, () -> estado(m) == 2);
+            await("reconectando", CORTE_MILLIS, () -> estado(m) == 2);
             assertTrue(!bus.isConnected());
             proxy.up();
             await("conectado", 15_000, () -> estado(m) == 1);
@@ -98,7 +101,7 @@ class PararIntegrationTest {
             // Un corte a los pocos ms de reconectar no lo ve jnats hasta el siguiente PING (A-293): aqui se prueba otra cosa.
             Thread.sleep(500);
             proxy.down();
-            await("reconectando", 10_000, () -> estado(m) == 2);
+            await("reconectando", CORTE_MILLIS, () -> estado(m) == 2);
             long inicio = System.nanoTime();
             bus.close();
             assertTrue(System.nanoTime() - inicio < 6_000_000_000L, "close() con el broker caido");

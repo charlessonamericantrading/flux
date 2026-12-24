@@ -86,22 +86,33 @@ class EntregaIntegrationTest {
             for (int i = 0; i < 40; i++) {
                 dueno.publish(CREADO, Map.of("n", i));
             }
-            Map<String, AtomicInteger> vistos = new ConcurrentHashMap<>();
+            // Ejecuciones por evento, entre las DOS copias: cuantos se lleva cada una depende de la maquina.
+            Map<String, AtomicInteger> ejecuciones = new ConcurrentHashMap<>();
+            AtomicInteger deUno = new AtomicInteger();
             CountDownLatch lento = new CountDownLatch(1);
-            AtomicInteger enElOtro = new AtomicInteger();
             uno.subscribe(CREADO, (ctx, e, d) -> {
-                vistos.computeIfAbsent(e.id(), k -> new AtomicInteger()).incrementAndGet();
-                if (vistos.size() == 11) {
+                ejecuciones.computeIfAbsent(e.id(), k -> new AtomicInteger()).incrementAndGet();
+                if (deUno.incrementAndGet() == 11) {
                     lento.countDown();
-                    Thread.sleep(36_000); // mas que ack_wait (30 s), con 29 ya entregados esperando detras
+                    Thread.sleep(36_000); // mas que ack_wait (30 s), con lo ya entregado esperando detras
                 }
             });
-            assertTrue(lento.await(10, TimeUnit.SECONDS));
-            assertEquals(30, b.consumer(STREAM, DURABLE).getNumAckPending(), "la premisa: hay 29 sin empezar en la mano");
-            otro.subscribe(CREADO, (ctx, e, d) -> enElOtro.incrementAndGet());
-            await("los 40", 60_000, () -> vistos.size() == 40);
-            assertEquals(0, enElOtro.get(), "a la otra copia no le llega nada de lo que la primera tiene en la mano");
-            assertTrue(vistos.values().stream().allMatch(v -> v.get() == 1), "sin repeticiones");
+            assertTrue(lento.await(20, TimeUnit.SECONDS));
+            sleep(1_000); // que el broker apunte los ack de los diez primeros
+            long enLaMano = b.consumer(STREAM, DURABLE).getNumAckPending();
+            assertTrue(enLaMano >= 2, "la premisa: hay alguno sin empezar en la mano, y hay " + enLaMano);
+            otro.subscribe(CREADO, (ctx, e, d) ->
+                    ejecuciones.computeIfAbsent(e.id(), k -> new AtomicInteger()).incrementAndGet());
+            await("todo confirmado", 90_000, () -> {
+                try {
+                    ConsumerInfo info = b.consumer(STREAM, DURABLE);
+                    return info.getNumPending() == 0 && info.getNumAckPending() == 0;
+                } catch (Exception e) {
+                    return false;
+                }
+            });
+            assertEquals(40, ejecuciones.size(), "se procesan los 40");
+            assertTrue(ejecuciones.values().stream().allMatch(v -> v.get() == 1), "ninguno dos veces: " + ejecuciones);
         }
     }
 

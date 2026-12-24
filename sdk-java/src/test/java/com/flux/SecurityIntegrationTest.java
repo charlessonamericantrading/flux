@@ -218,6 +218,7 @@ class SecurityIntegrationTest {
             assertTrue(e.getMessage().contains("credenciales de operacion"), e.getMessage());
         } finally {
             // lo vuelve a crear `flux provision`: aqui, con ops, para no romper a los demas tests
+            Thread.sleep(100); // recreado en el acto, a veces trae los mensajes del borrado (A-279)
             jsm.addStream(io.nats.client.api.StreamConfiguration.builder().name("EVT_LOGISTICA").subjects("logistica.>")
                     .storageType(io.nats.client.api.StorageType.File).build());
         }
