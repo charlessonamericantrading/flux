@@ -5,6 +5,7 @@
 
 import { CONSUMER_DEFAULTS, MAX_MESSAGE_BYTES } from "./protocol.js";
 import type { FluxEvent } from "./envelope.js";
+import { aJson } from "./raw.js";
 import { dormirSinRetener } from "./pull.js";
 
 const RETRY_MIN_MS = 250;
@@ -36,7 +37,7 @@ export function fitDlqEvent(
   maxPayload: number | undefined,
 ): FluxEvent {
   const limite = Math.min(MAX_MESSAGE_BYTES, maxPayload ?? MAX_MESSAGE_BYTES) - HEADER_ROOM - Buffer.byteLength(msgID);
-  if (Buffer.byteLength(JSON.stringify(event)) <= limite) return event;
+  if (Buffer.byteLength(aJson(event)) <= limite) return event;
   return {
     ...event, // `data` conserva su sitio, que es el último
     data: { omitido: "data", stream: from.stream, seq: from.seq, bytes: Buffer.byteLength(JSON.stringify(event.data)) },

@@ -15,7 +15,8 @@
  *   --nkeys       mapa `{ "<servicio>": "<clave PÚBLICA de usuario>" }`. Sin él, cada
  *                 usuario lleva el placeholder `<NKEY_DE_…>`. Con él, TODO servicio debe
  *                 tener clave, y se rechazan las semillas (son secretos) y las claves
- *                 repetidas (credencial compartida — 06-security.md §2).
+ *                 repetidas (credencial compartida — 06-security.md §2). Para rotar sin
+ *                 parar, `["<la de ahora>", "<la nueva>"]`: valen las dos a la vez.
  *   --check       valida el manifiesto (y el mapa de claves, si se da) y no genera nada.
  *   --tenants     Modelo B: una account por tenant (09-multitenancy.md §2). Las claves de
  *                 `--nkeys` son `<servicio>@<tenant>`: NATS rechaza la misma nkey en dos
@@ -238,11 +239,21 @@ async function cargarClaves(ruta, necesarias) {
     }
   }
   const dueño = new Map();
-  for (const [id, k] of Object.entries(mapa)) {
+  const claves = {};
+  for (const [id, valor] of Object.entries(mapa)) {
     if (!necesarias.includes(id)) {
       console.error(`aviso: --nkeys tiene una clave para "${id}", que no es ninguna identidad del manifiesto`);
       continue;
     }
+    claves[id] = Array.isArray(valor) ? valor : [valor];
+    if (claves[id].length < 1 || claves[id].length > 2) {
+      p.push({
+        m: `"${id}" tiene ${claves[id].length} claves`,
+        hint: "Una, o dos mientras se rota: la de ahora y la nueva. Más son claves que nadie retiró — 06-security.md §2",
+      });
+    }
+  }
+  for (const [id, k] of Object.entries(claves).flatMap(([id, ks]) => ks.map((k) => [id, k]))) {
     if (typeof k !== "string" || !NKEY_USER_RE.test(k)) {
       p.push({
         m: `la clave de "${id}" no es una clave pública de usuario de NATS`,
@@ -255,14 +266,14 @@ async function cargarClaves(ruta, necesarias) {
     }
     if (dueño.has(k)) {
       p.push({
-        m: `"${id}" y "${dueño.get(k)}" comparten la misma clave`,
-        hint: "Una credencial compartida entre servicios hace imposible saber quién publicó y rotar sin coordinación global — 06-security.md §2",
+        m: dueño.get(k) === id ? `"${id}" tiene la misma clave dos veces` : `"${id}" y "${dueño.get(k)}" comparten la misma clave`,
+        hint: dueño.get(k) === id ? "Para rotar hacen falta dos distintas: la de ahora y la nueva" : "Una credencial compartida entre servicios hace imposible saber quién publicó y rotar sin coordinación global — 06-security.md §2",
       });
     }
     dueño.set(k, id);
   }
   if (p.length) informar("en --nkeys", p);
-  return mapa;
+  return claves;
 }
 
 if (args.check) {
@@ -277,7 +288,7 @@ if (args.check) {
       (conEstado.size ? `, ${conEstado.size} dominio(s) con estado y ${observaciones} observación(es) de estado` : "") +
       (llamadas + atendidas ? `, ${atendidas} operación(es) atendida(s) y ${llamadas} llamada(s) entre servicios` : "") +
       (args.tenants ? `, ${tenants.length} tenant(s)` : "") +
-      (claves ? `, ${identidades.length} clave(s) públicas` : ""),
+      (claves ? `, ${Object.values(claves).flat().length} clave(s) públicas` : ""),
   );
   process.exit(0);
 }
@@ -315,10 +326,6 @@ console.log(args.tenants ? renderTenantAccounts() : renderAccount());
 
 // ─── Render de la config de nats-server ──────────────────────────────────────
 
-/** La línea `nkey:` de un usuario: la clave pública del mapa, o el placeholder. */
-function lineaNkey(id, placeholder) {
-  return `        nkey: "${claves ? claves[id] : `<NKEY_DE_${placeholder}>`}"`;
-}
 
 /** Un usuario: sus comentarios, su nkey y sus permisos, con cada grupo comentado. */
 function renderUsuario(svc, { id, placeholder, titulo }) {
@@ -342,8 +349,10 @@ function renderUsuario(svc, { id, placeholder, titulo }) {
         svc.watches.map((w) => `${w.contract} (${w.tenants ? `tenant ${w.tenants.join(", ")}` : "todos los tenants"}${w.replicas ? `; ${w.replicas} copias, cada una con su réplica` : ""})`).join("; "),
     );
   }
+  const [clave, nueva] = claves ? claves[id] : [`<NKEY_DE_${placeholder}>`];
+  const usuario = l.length;
   l.push(`      {`);
-  l.push(lineaNkey(id, placeholder));
+  l.push(`        nkey: "${clave}"`);
   l.push(`        permissions: {`);
   l.push(`          publish: { allow: [`);
   perm.grupos.forEach((g, i) => {
@@ -360,6 +369,11 @@ function renderUsuario(svc, { id, placeholder, titulo }) {
   }
   l.push(`        }`);
   l.push(`      },`);
+  if (nueva) {
+    const otro = l.slice(usuario);
+    otro[1] = `        nkey: "${nueva}"`;
+    l.push(`      # ${titulo}: su segunda clave mientras se rota, con los mismos permisos (06-security.md §2)`, ...otro);
+  }
   return l;
 }
 

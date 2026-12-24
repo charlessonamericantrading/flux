@@ -31,7 +31,9 @@ Account DEV          eventos de desarrollo
 - Las credenciales **DEBEN** inyectarse desde un gestor de secretos en tiempo de
   ejecución. **NO DEBEN** aparecer en imágenes, repos, variables de entorno de CI ni
   ficheros de config versionados.
-- Rotación **DEBERÍA** ser ≤ 90 días, automatizada.
+- Rotación **DEBERÍA** ser ≤ 90 días, automatizada, y **sin parar el servicio**: con nkeys, el mapa de claves lleva la de ahora y la
+  nueva (`"pedidos-api": ["U…", "U…"]`), se recarga el broker, se despliega el servicio con la nueva y se retira la vieja. Dos como
+  máximo: una tercera es una que nadie retiró.
 - TLS **DEBE** ser obligatorio en el listener. Sin `allow_non_tls`.
 - Un SDK **DEBE** poder cumplir lo anterior, y eso se comprueba en su API, no en su
   README:
@@ -175,7 +177,7 @@ El generador rechaza los manifiestos que rompen el modelo, no solo los mal forma
 | Nombre de servicio fuera de `[a-z0-9-]`, o repetido | Alimenta los nombres de durable consumer y el prefijo del inbox — [02-naming.md §4](02-naming.md) |
 | Dos subjects que dan el mismo durable | Los puntos y los guiones del subject pasan a `_`: el segundo `consumers.add` reutilizaría el durable del primero con otro filtro, sin error |
 | Una clave desconocida en un servicio, o ser dueño (o consumir, observar, llamar o atender) un dominio reservado (`dlq`, `state`, `rpc`, `system`) | Una errata no puede ser «un servicio sin permisos», y el «dueño» de `state` recibiría `state.>` — y las reglas de `watches`, en [§3.8](#38-estado-replicado-watches-y-sus-permisos), y las de `calls` y `serves`, en [§3.9](#39-peticiónrespuesta-calls-serves-y-sus-permisos) |
-| Con `--nkeys`: un servicio sin clave, una clave repetida, o una semilla | Sin clave no hay identidad; repetida es una credencial compartida (§2); una semilla es un secreto y nunca va a una config |
+| Con `--nkeys`: un servicio sin clave, con más de dos, una clave repetida, o una semilla | Sin clave no hay identidad; repetida es una credencial compartida (§2); una semilla es un secreto y nunca va a una config |
 
 Con `--tenants` (Modelo B, [09-multitenancy.md](09-multitenancy.md)) los permisos de cada
 servicio son **los mismos**: cambia que cada tenant es una account con sus propios streams

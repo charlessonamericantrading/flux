@@ -21,7 +21,7 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, sign } from "node:crypto";
 import { spawn } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -302,6 +302,20 @@ for (const p of vectores.poisonVectors) {
 // único que demuestra interoperabilidad.
 const refHarness = registro.harnesses.find((h) => h.reference) ?? registro.harnesses[0];
 for (const v of vectores.verifyVectors ?? []) {
+  const comunes = {
+    id: v.id, spec: v.spec, why: v.why, tipo: v.expect === "ok" ? "verifyOk" : "codigo", esperado: v.expect,
+  };
+  const entradaDe = (bytes) => ({ op: "verify", bytes, publicKeys: { [claves.keyId]: claves.publicKeyPem }, mode: "require" });
+
+  // Con `firmarTexto` firma el runner, y no un SDK: ninguno escribe todas las variantes de un número (07-signing.md §5.1).
+  if (v.firmarTexto) {
+    const firma = sign(null, Buffer.from(v.firmarTexto, "utf8"), claves.privateKeyPem).toString("base64url");
+    const [sobre, data] = v.firmarTexto.split(/,"data":(.*)}$/s);
+    const texto = `${sobre},"signature":"${firma}","data":${v.enviarData ?? data}}`;
+    operaciones.push({ ...comunes, entrada: entradaDe(Buffer.from(texto, "utf8").toString("base64")), sdks: vectores.verifyTextoSdks });
+    continue;
+  }
+
   const fuente = v.signVector
     ? vectores.vectors.find((x) => x.id === v.signVector)
     : vectores.vectors.find((x) => x.id === v.buildVector);
@@ -329,16 +343,7 @@ for (const v of vectores.verifyVectors ?? []) {
     bytes = Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
   }
 
-  operaciones.push({
-    id: v.id, spec: v.spec, why: v.why,
-    entrada: {
-      op: "verify", bytes,
-      publicKeys: { [claves.keyId]: claves.publicKeyPem },
-      mode: "require",
-    },
-    tipo: v.expect === "ok" ? "verifyOk" : "codigo",
-    esperado: v.expect,
-  });
+  operaciones.push({ ...comunes, entrada: entradaDe(bytes) });
 }
 
 
@@ -719,7 +724,7 @@ for (const op of operaciones) {
   }
 
   // Solo se ejecuta donde aplica: una capacidad que el SDK no declara no se le exige…
-  const aplican = activos.filter((h) => !op.capacidad || declara(h.sdk, op.capacidad));
+  const aplican = activos.filter((h) => (!op.capacidad || declara(h.sdk, op.capacidad)) && (!op.sdks || op.sdks.includes(h.sdk)));
   const resultados = new Map();
   for (const h of aplican) resultados.set(h.sdk, await ejecutarEn(h, op));
   porOp.set(op.id, resultados);
