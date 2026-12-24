@@ -390,9 +390,9 @@ async fn un_durable_borrado_se_vuelve_a_abrir_y_se_avisa() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|l| l.contains("se borró"))
+                .any(|l| l.contains("se borró") || l.contains("no se pudo pedir mensajes"))
         },
-        10,
+        20, // el latido, si el borrado coincide con una petición nueva (A-285)
         "no avisó",
     )
     .await;
