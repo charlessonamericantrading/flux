@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -361,10 +362,10 @@ type jetStreamFalso struct {
 	publicados [][]byte
 }
 
-func (j *jetStreamFalso) Publish(
-	_ context.Context, _ string, payload []byte, _ ...jetstream.PublishOpt,
+func (j *jetStreamFalso) PublishMsg(
+	_ context.Context, m *nats.Msg, _ ...jetstream.PublishOpt,
 ) (*jetstream.PubAck, error) {
-	j.publicados = append(j.publicados, payload)
+	j.publicados = append(j.publicados, m.Data)
 	return &jetstream.PubAck{Stream: StreamName("pedidos"), Sequence: uint64(len(j.publicados))}, nil
 }
 
