@@ -16,6 +16,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 class EntregaIntegrationTest {
 
@@ -70,6 +71,7 @@ class EntregaIntegrationTest {
     }
 
     @Test
+    @Timeout(120) // el handler lento dura mas que `ack_wait`
     void elWipCubreTodoLoQueSeTieneEnLaMano() throws Exception {
         try (Broker b = Broker.start();
              FluxBus dueno = FluxBus.connect(b.options("pedidos-api"));
