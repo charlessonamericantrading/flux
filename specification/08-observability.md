@@ -68,6 +68,9 @@ sirve al desarrollador que la provoca; la métrica, a quien opera el ecosistema.
 - **NUNCA** se etiqueta con `tenantid`, `id` ni `correlationid`. Un tenant nuevo no
   debe crear series temporales nuevas; para eso están las trazas.
 
+- **La etiqueta `consumer` es el durable sin el sufijo de tenant ni el de réplica**, también en los eventos, y `flux_consumer_pending` es la
+  suma de los durables de la serie (§2.4).
+
 > La cardinalidad no avisa: el sistema funciona en desarrollo con tres tenants y muere
 > en producción con diez mil. Y el fallo se manifiesta como "Prometheus se ha quedado
 > sin memoria", no como "alguien etiquetó por tenant".

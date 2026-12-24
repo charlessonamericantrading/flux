@@ -42,8 +42,10 @@ import {
 } from "./envelope.js";
 import { externalEventId } from "./external-id.js";
 import { ErrorClass, PoisonError, type Classification } from "./errors.js";
-import { ConsumerConfigMismatchError, TenantIsolationError } from "./client-errors.js";
-import { StateClient } from "./state.js";
+import { ConsumerConfigMismatchError, InvalidReplicaError, TenantIsolationError } from "./client-errors.js";
+import { dlqMsgId, fitDlqEvent, storeInDlq } from "./dlq.js";
+import { PullLoop, assertConfigHonored } from "./pull.js";
+import { PendingSum, StateClient } from "./state.js";
 import {
   RpcClient,
   type RequestOptions,
@@ -76,6 +78,8 @@ import {
 } from "./context.js";
 import {
   CONSUMER_DEFAULTS,
+  MAX_EVENT_BYTES,
+  RETENTION_SECONDS,
   STREAM_DEFAULTS,
   dlqStreamName,
   dlqSubject,
@@ -220,15 +224,28 @@ export interface PublishOptions {
 }
 
 export interface SubscribeOptions {
-  /** Nombre de durable explícito. Por defecto se deriva del servicio y el subject. */
+  /**
+   * Nombre de durable explícito. Por defecto se deriva del servicio, el subject y el tenant del filtro. Quien lo da decide
+   * también quién lo comparte: un durable compartido REPARTE los mensajes (02-naming.md §4).
+   */
   durable?: string;
   maxAckPending?: number;
-  /** Filtra por tenant antes de invocar el handler — 06-security.md §4. */
+  /** Filtra por tenant antes de invocar el handler, con su propio durable — 09-multitenancy.md §3. */
   tenantId?: string;
+  /**
+   * Desde dónde empieza el durable **si hay que crearlo**: `"all"` (el default), toda la historia que guarda el stream —lo
+   * que quiere una proyección—, o `"new"`, solo lo que se publique a partir de ahora —lo que quiere quien envía correos o
+   * cobra—. En producción lo fija `consumes[].from` del manifiesto; si aquí se pide otra cosa, `subscribe()` falla
+   * (03-delivery.md §2.4).
+   */
+  from?: "all" | "new";
 }
 
 export interface HandlerContext {
-  /** Confirma el evento. Devolver normalmente del handler hace lo mismo. */
+  /**
+   * No hace nada: **el evento se confirma cuando el handler devuelve sin lanzar**, no al llamar a esto. Existe para poder
+   * escribir `return ctx.ack()`. Lanzar después de llamarlo reintenta el evento igual.
+   */
   ack(): void;
   /** Nº de entrega, empezando en 1. */
   readonly attempt: number;
@@ -249,9 +266,39 @@ export interface Subscription {
 
 // ─── Errores del cliente ─────────────────────────────────────────────────────
 // Definidos en client-errors.ts (los usa también state.ts, sin ciclo) y re-exportados aquí.
-export { ConsumerConfigMismatchError, TenantIsolationError };
+export { ConsumerConfigMismatchError, InvalidReplicaError, TenantIsolationError };
 
 // ─── Cliente ─────────────────────────────────────────────────────────────────
+
+/** Lo que `#dispatch` necesita saber de una suscripción. */
+interface SubscriptionState {
+  readonly subject: string;
+  readonly stream: string;
+  readonly durable: string;
+  /** La etiqueta `consumer` de las métricas: el durable sin el tenant. */
+  readonly label: string;
+  readonly handler: Handler;
+  readonly tenantFilter: string | undefined;
+}
+
+/** `Nats-TTL` según la clasificación: es lo que hace cumplir la retención de 06-security.md §5. */
+function ttlOf(event: FluxEvent): { ttl?: string } {
+  const segundos = RETENTION_SECONDS[event.dataclassification];
+  return segundos === undefined ? {} : { ttl: String(segundos) };
+}
+
+/** 10166: el stream no tiene `allow_msg_ttl` y el broker rechaza el mensaje (A-260). */
+const esTtlDesactivado = (e: unknown) => (e as { code?: unknown } | null)?.code === 10166;
+
+/** La clasificación que declara un cuerpo que no es un evento válido, si se puede leer y es una de las cuatro. */
+function declaredClassification(raw: Uint8Array): DataClassification | undefined {
+  try {
+    const c = (JSON.parse(new TextDecoder().decode(raw)) as { dataclassification?: unknown } | null)?.dataclassification;
+    return c === "public" || c === "internal" || c === "confidential" || c === "restricted" ? c : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export class FluxBus {
   readonly #nc: NatsConnection;
@@ -262,8 +309,13 @@ export class FluxBus {
   readonly #classifyDetailed: (e: unknown) => { classification: Classification; recognized: boolean };
   readonly #source: string;
   readonly #metrics: MetricsSink;
-  readonly #subscriptions = new Set<{ stop: () => void }>();
+  readonly #subscriptions = new Set<{ stop: () => void | Promise<void> }>();
   readonly #ensured = new Set<string>();
+  /** `flux_consumer_pending` por serie: un durable por tenant publican las mismas etiquetas. */
+  readonly #pending = new PendingSum();
+  /** Si la conexión está viva AHORA. `nc.isClosed()` no lo dice: con reconexión indefinida no se cierra nunca. */
+  #up = true;
+  #closing = false;
   #validate: Validator | null = null;
   #signer: Signer | null = null;
   #verifier: Verifier | null = null;
@@ -308,7 +360,7 @@ export class FluxBus {
     this.#source = sourceUri(opts.environment, opts.service);
     this.#metrics = opts.metrics ?? NO_METRICS;
     this.#metrics.connectionState(1);
-    this.#watchPermissionViolations();
+    this.#watchStatus();
     this.state = new StateClient({
       nc,
       js,
@@ -365,11 +417,18 @@ export class FluxBus {
    * se REENTREGA cada `ack_wait` para siempre, sin ningún error; sin permiso de pull, el
    * consumidor no recibe nada y parece sano. Dos fallos de configuración que se
    * manifiestan como «no pasa nada».
+   *
+   * Por el mismo iterador llegan las caídas y las vueltas de la conexión: `connected`, `flux_connection_state` y el log
+   * las siguen (03-delivery.md §6). Con el broker muerto, los tres decían que todo iba bien (A-266).
    */
-  #watchPermissionViolations(): void {
+  #watchStatus(): void {
     void (async () => {
       try {
         for await (const s of this.#nc.status()) {
+          if (s.type === "disconnect" || s.type === "reconnecting" || s.type === "reconnect") {
+            this.#connectionChanged(s.type);
+            continue;
+          }
           if (s.type !== "error") continue;
           const v = permissionViolation(s.error);
           if (!v) continue;
@@ -398,6 +457,20 @@ export class FluxBus {
         // El iterador termina con la conexión; no hay nada que vigilar después.
       }
     })();
+  }
+
+  #connectionChanged(type: "disconnect" | "reconnecting" | "reconnect"): void {
+    if (this.#closing) return;
+    const antes = this.#up;
+    this.#up = type === "reconnect";
+    // 1 conectado · 0 desconectado · 2 reconectando — 08-observability.md §2.1.
+    this.#metrics.connectionState(type === "reconnect" ? 1 : type === "disconnect" ? 0 : 2);
+    if (antes === this.#up) return; // un aviso por caída, no uno por intento
+    this.#opts.logger?.warn(
+      this.#up
+        ? `[flux] conexión con el broker recuperada`
+        : `[flux] conexión con el broker perdida: se reintenta sin límite. Hasta entonces no se publica ni se consume nada.`,
+    );
   }
 
   /**
@@ -544,8 +617,9 @@ export class FluxBus {
     // msgID pone la cabecera Nats-Msg-Id: deduplica reintentos de PUBLICACIÓN dentro
     // de duplicate_window. NO deduplica reentregas de consumo — 03-delivery.md §3.
     try {
-      await this.#js.publish(subject, serialize(publicado), { msgID: publicado.id });
+      await this.#js.publish(subject, serialize(publicado, MAX_EVENT_BYTES), { msgID: publicado.id, ...ttlOf(publicado) });
     } catch (e) {
+      if (esTtlDesactivado(e)) throw this.#ttlNotProvisioned(streamName(domain), publicado, e);
       // Un publish a un dominio ajeno lo deniega el broker, no este código — 06-security.md
       // §3. Sin envolverlo llegaría como un `RequestError` genérico, que el clasificador
       // trata como DESCONOCIDO y reintenta; una denegación es PERMANENT, como un 403.
@@ -558,6 +632,17 @@ export class FluxBus {
   async #traceparent(): Promise<{ traceparent?: string }> {
     const tp = await activeTraceparent();
     return tp ? { traceparent: tp } : {};
+  }
+
+  /** El stream no admite `Nats-TTL` (10166). No se publica sin él: sería guardar 30 días lo que se prometió guardar 7. */
+  #ttlNotProvisioned(stream: string, event: FluxEvent, cause: unknown): NotProvisionedError {
+    return new NotProvisionedError({ kind: "stream", name: stream }, this.#opts.service, `$JS.API.STREAM.UPDATE.${stream}`, {
+      cause,
+      detail:
+        `el stream "${stream}" no admite caducidad por mensaje (\`allow_msg_ttl\`), y un evento \`${event.dataclassification}\` debe ` +
+        `borrarse a las ${RETENTION_SECONDS[event.dataclassification] / 3600} h (06-security.md §5). No se ha publicado. ` +
+        `Actualízalo con \`flux provision <services.json>\`, con credenciales de operación; no toca los mensajes que ya tiene.`,
+    });
   }
 
   /** El tenant de la conexión, salvo "system", que no es un tenant sino su ausencia. */
@@ -607,11 +692,13 @@ export class FluxBus {
         "no hay tenantId ni en connect() ni en subscribe()",
       );
     }
+    const durable = options.durable ?? durableName(this.#opts.service, subject, tenantFilter);
+    // La etiqueta `consumer` va SIN el tenant: con él, cada cliente nuevo crearía series nuevas (08-observability.md §2.2).
+    const label = options.durable ?? durableName(this.#opts.service, subject);
     await this.#ensureStream(domain);
     await this.#ensureDlqStream(domain);
 
     const stream = streamName(domain);
-    const durable = options.durable ?? durableName(this.#opts.service, subject);
 
     const requested = {
       durable_name: durable,
@@ -623,23 +710,30 @@ export class FluxBus {
       max_deliver: CONSUMER_DEFAULTS.maxDeliver,
       backoff: CONSUMER_DEFAULTS.backoffMs.map(nanos),
       max_ack_pending: options.maxAckPending ?? CONSUMER_DEFAULTS.maxAckPending,
-      deliver_policy: DeliverPolicy.All,
+      deliver_policy: options.from === "new" ? DeliverPolicy.New : DeliverPolicy.All,
       replay_policy: ReplayPolicy.Instant,
     };
 
     const effective = await this.#ensureConsumer(stream, durable, requested);
 
-    this.#assertConfigHonored(
-      durable,
-      requested as unknown as Record<string, unknown>,
-      effective as unknown as Record<string, unknown>,
-    );
+    const verify = (config: ConsumerConfig) =>
+      assertConfigHonored(durable, requested, config, { deliverPolicy: options.from !== undefined });
+    verify(effective);
 
-    const consumer = await this.#js.consumers.get(stream, durable);
     // Una denegación de un intento anterior sobre este durable no debe condenar a este.
     const pull = `$JS.API.CONSUMER.MSG.NEXT.${stream}.${durable}`;
     this.#denied.delete(pull);
-    const messages = await consumer.consume();
+    const sub: SubscriptionState = { subject, stream, durable, label, handler: handler as Handler, tenantFilter };
+    const loop: PullLoop = new PullLoop({
+      nc: this.#nc,
+      js: this.#js,
+      stream,
+      durable,
+      que: `la suscripción a ${subject}`,
+      logger: this.#opts.logger,
+      dispatch: (m) => this.#dispatch(m, sub, () => loop.stopped),
+      verify,
+    });
 
     // Sondeo de num_pending. Sin esto, `flux_consumer_pending` nunca se emite y el
     // panel muestra "sin datos", que es indistinguible de "consumidor sano" — 08 §4.
@@ -651,41 +745,29 @@ export class FluxBus {
         ? setInterval(() => {
             void this.#jsm.consumers
               .info(stream, durable)
-              .then((i) => this.#metrics.consumerPending(subject, durable, i.num_pending))
+              .then((i) => this.#notePending(sub, i.num_pending))
               // Un fallo del sondeo NO debe afectar al consumo: es telemetría.
               .catch(() => {});
           }, pollMs)
         : null;
     if (poll?.unref) poll.unref();
 
-    let stopped = false;
     const entry = {
       stop: () => {
-        stopped = true;
         if (poll) clearInterval(poll);
-        messages.stop();
+        const suma = this.#pending.drop(`${subject}|${label}`, durable);
+        if (suma !== undefined) this.#metrics.consumerPending(subject, label, suma);
+        return loop.stop();
       },
     };
     this.#subscriptions.add(entry);
-
-    void (async () => {
-      for await (const m of messages) {
-        if (stopped) break;
-        try {
-          await this.#dispatch(m, subject, durable, handler as Handler, tenantFilter);
-        } catch (e) {
-          // Sin este catch, un fallo inesperado de #dispatch —por ejemplo que la
-          // publicación en la DLQ falle— rompe el `for await` y el consumidor deja
-          // de consumir EN SILENCIO: sin log, y con connected === true, así que el
-          // healthcheck sigue diciendo que todo va bien. Un consumidor muerto que
-          // parece vivo es peor que uno que se cae.
-          this.#opts.logger?.error(
-            `[flux] fallo inesperado despachando ${subject}: ${e instanceof Error ? e.message : String(e)}. ` +
-              `El mensaje no se confirma y será reentregado.`,
-          );
-        }
-      }
-    })();
+    try {
+      await loop.start();
+    } catch (e) {
+      this.#subscriptions.delete(entry);
+      void entry.stop();
+      throw this.#asPermissionDenied(e) ?? e;
+    }
 
     // La petición de mensajes es un publish sin respuesta: si el broker la deniega, no
     // hay excepción y el consumidor se queda inerte, aparentemente sano. Es mejor fallar
@@ -701,7 +783,7 @@ export class FluxBus {
     // unos microturnos para anotarlo, y un turno más de event loop los agota todos.
     await new Promise<void>((r) => setImmediate(r));
     if (this.#denied.has(pull)) {
-      entry.stop();
+      void entry.stop();
       this.#subscriptions.delete(entry);
       throw new PermissionDeniedError(this.#opts.service, "publish", pull);
     }
@@ -709,8 +791,9 @@ export class FluxBus {
     return {
       subject,
       durable,
+      // Espera al handler en curso y a su `ack`, y devuelve lo que tenía pedido sin empezar.
       unsubscribe: async () => {
-        entry.stop();
+        await entry.stop();
         this.#subscriptions.delete(entry);
       },
     };
@@ -769,38 +852,16 @@ export class FluxBus {
       : undefined;
   }
 
-  /**
-   * Requisito L2: verificar que el servidor aplicó lo que se le pidió.
-   * Es la única defensa contra sobrescrituras silenciosas — 03-delivery.md §2.1.
-   */
-  #assertConfigHonored(
-    durable: string,
-    requested: Record<string, unknown>,
-    effective: Record<string, unknown>,
-  ): void {
-    type Diff = { field: string; requested: unknown; effective: unknown };
-    const check = ["ack_wait", "max_deliver", "max_ack_pending"];
-    const diffs: Diff[] = check
-      .filter((f) => effective[f] !== undefined && effective[f] !== requested[f])
-      .map((f) => ({ field: f, requested: requested[f], effective: effective[f] }));
-
-    const reqB = requested.backoff as number[];
-    const effB = (effective.backoff as number[] | undefined) ?? [];
-    if (effB.length !== reqB.length || effB.some((v, i) => v !== reqB[i])) {
-      diffs.push({ field: "backoff", requested: reqB, effective: effB });
-    }
-    if (diffs.length > 0) throw new ConsumerConfigMismatchError(durable, diffs);
+  /** `flux_consumer_pending` es la SUMA de los durables de esta serie: uno por tenant publican las mismas etiquetas. */
+  #notePending(sub: SubscriptionState, pending: number): void {
+    const suma = this.#pending.note(`${sub.subject}|${sub.label}`, sub.durable, pending);
+    this.#metrics.consumerPending(sub.subject, sub.label, suma);
   }
 
   // ─── despacho ──────────────────────────────────────────────────────────────
 
-  async #dispatch(
-    m: JsMsg,
-    subject: string,
-    durable: string,
-    handler: Handler,
-    tenantFilter: string | undefined,
-  ): Promise<void> {
+  async #dispatch(m: JsMsg, sub: SubscriptionState, stopped: () => boolean): Promise<void> {
+    const { subject, durable, label, handler, tenantFilter } = sub;
     // `deliveryCount` empieza en 1 en la primera entrega, no en 0.
     const attempt = m.info.deliveryCount;
 
@@ -809,7 +870,7 @@ export class FluxBus {
     // mensajes y el gauge se quedaría plano en vez de crecer, que es exactamente lo
     // contrario de la señal que hace falta (08-observability.md §2.3).
     if (typeof m.info.pending === "number") {
-      this.#metrics.consumerPending(subject, durable, m.info.pending);
+      this.#notePending(sub, m.info.pending);
     }
     const maxAttempts = CONSUMER_DEFAULTS.maxDeliver;
 
@@ -821,18 +882,16 @@ export class FluxBus {
     } catch (e) {
       const err = e instanceof PoisonError ? e : new PoisonError(String(e));
       this.#opts.onPoison?.({ subject, error: err, raw: m.data });
-      this.#metrics.eventConsumed(subject, durable, "poison");
-      this.#metrics.eventDlq(subject, durable, "poison", err.opts.code ?? "POISON");
       this.#opts.logger?.error(`[flux] POISON en ${subject}: ${err.message}`);
-      try {
-        await this.#sendRawToDlq(subject, m.data, durable, err.message);
-      } catch {
-        // Igual que arriba: no se termina lo que no se ha llegado a guardar.
-        this.#opts.logger?.error(
-          `[flux] no se pudo guardar el POISON de ${subject} en la DLQ; se reentregará`,
-        );
-        return;
-      }
+      const guardado = await storeInDlq(() => this.#sendRawToDlq(subject, m, durable, err.message), {
+        que: `el POISON de ${subject} (secuencia ${m.info.streamSequence})`,
+        attempt,
+        stopped,
+        logger: this.#opts.logger,
+      });
+      if (!guardado) return; // no se termina lo que no se ha llegado a guardar
+      this.#metrics.eventConsumed(subject, label, "poison");
+      this.#metrics.eventDlq(subject, label, "poison", err.opts.code ?? "POISON");
       m.term();
       return;
     }
@@ -844,16 +903,8 @@ export class FluxBus {
       return;
     }
 
-    // WIP mientras el handler vive: extiende ack_wait y evita que el mismo evento se
-    // ejecute en concurrencia consigo mismo — 03-delivery.md §2.1.
+    // El `WIP` que extiende ack_wait lo envía el bucle, por este mensaje y por los que esperan detrás (pull.ts).
     const inicio = Date.now();
-    const wip = setInterval(() => {
-      try {
-        m.working();
-      } catch {
-        /* el mensaje ya está resuelto */
-      }
-    }, CONSUMER_DEFAULTS.ackWaitMs / 2);
 
     try {
       // L3 en consumo: el evento es sintácticamente válido pero incumple su
@@ -865,10 +916,10 @@ export class FluxBus {
       this.#verifier?.check(event);
       if (this.#pendingSignatureFailure) {
         // Modo `warn`: check() no lanzó, pero el evento habría muerto en `require`.
-        this.#metrics.eventConsumed(subject, durable, "invalid_signature");
+        this.#metrics.eventConsumed(subject, label, "invalid_signature");
         this.#pendingSignatureFailure = null;
       }
-      if (this.#opts.validation?.onConsume) this.#validate?.(event, subject);
+      if (this.#opts.validation?.onConsume) this.#validate?.(event, subject, "read");
       await runWithContext(contextFromEvent(event), async () =>
         handler(event, {
           ack: () => {},
@@ -878,8 +929,8 @@ export class FluxBus {
         }),
       );
       m.ack();
-      this.#metrics.eventConsumed(subject, durable, "ok");
-      this.#metrics.handlerDuration(subject, durable, (Date.now() - inicio) / 1000);
+      this.#metrics.eventConsumed(subject, label, "ok");
+      this.#metrics.handlerDuration(subject, label, (Date.now() - inicio) / 1000);
     } catch (e) {
       const c = this.#classify(e);
       const message = e instanceof Error ? e.message : String(e);
@@ -900,7 +951,7 @@ export class FluxBus {
         this.#opts.logger?.warn(
           `[flux] RETRYABLE ${c.code} en ${subject} (intento ${attempt}/${budget}), reintento en ${delay}ms`,
         );
-        this.#metrics.eventRetried(subject, durable, attempt);
+        this.#metrics.eventRetried(subject, label, attempt);
         m.nak(delay);
         return;
       }
@@ -927,30 +978,21 @@ export class FluxBus {
           : reason;
       this.#pendingSignatureFailure = null;
 
-      try {
-        await this.#sendToDlq(subject, event, durable, attempt, reason, `${c.code}: ${message}`);
-      } catch (dlqError) {
-        // NO se hace term(): terminar aquí borraría el evento sin haberlo guardado en
-        // ningún sitio. Se deja reentregar — es preferible reprocesar un evento que
-        // perderlo sin rastro. La causa suele ser un problema del broker, no del evento.
-        this.#opts.logger?.error(
-          `[flux] no se pudo publicar en la DLQ para ${subject} (evento ${event.id}): ` +
-            `${dlqError instanceof Error ? dlqError.message : String(dlqError)}. ` +
-            `El mensaje NO se termina; se reentregará.`,
-        );
-        return;
-      }
+      // Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún sitio — 04-errors.md §3.1.
+      const guardado = await storeInDlq(
+        () => this.#sendToDlq(subject, event, durable, m.info.streamSequence, attempt, reason, `${c.code}: ${message}`),
+        { que: `para ${subject} (evento ${event.id})`, attempt, stopped, logger: this.#opts.logger },
+      );
+      if (!guardado) return;
 
-      this.#metrics.eventConsumed(subject, durable, outcome);
-      this.#metrics.eventDlq(subject, durable, reason, c.code);
-      this.#metrics.handlerDuration(subject, durable, (Date.now() - inicio) / 1000);
+      this.#metrics.eventConsumed(subject, label, outcome);
+      this.#metrics.eventDlq(subject, label, reason, c.code);
+      this.#metrics.handlerDuration(subject, label, (Date.now() - inicio) / 1000);
       this.#opts.onDlq?.({ subject, event, classification: c });
       this.#opts.logger?.error(
         `[flux] DLQ (${reason}) ${c.code} en ${subject} tras ${attempt} intento(s): ${message}`,
       );
       m.term();
-    } finally {
-      clearInterval(wip);
     }
   }
 
@@ -958,24 +1000,23 @@ export class FluxBus {
     subject: string,
     event: FluxEvent,
     consumer: string,
+    seq: number,
     attempts: number,
     reason: "retryable" | "permanent" | "poison",
     error: string,
   ): Promise<void> {
-    const dlqEvent = toDlqEvent(event, { reason, attempts, consumer, error });
-    await this.#js.publish(dlqSubject(subject), serialize(dlqEvent), {
-      msgID: `dlq-${event.id}-${consumer}`,
+    const { domain } = parseSubject(subject);
+    const dlqEvent = fitDlqEvent(toDlqEvent(event, { reason, attempts, consumer, error }), {
+      stream: streamName(domain),
+      seq,
     });
+    await this.#publishDlq(subject, dlqEvent, dlqMsgId(event.id, consumer, seq));
   }
 
   /** Un POISON no tiene CloudEvent que preservar; se guarda el cuerpo crudo. */
-  async #sendRawToDlq(
-    subject: string,
-    raw: Uint8Array,
-    consumer: string,
-    error: string,
-  ): Promise<void> {
-    const envelope = {
+  async #sendRawToDlq(subject: string, m: JsMsg, consumer: string, error: string): Promise<void> {
+    const seq = m.info.streamSequence;
+    const envelope: FluxEvent = {
       specversion: "1.0",
       id: uuidv7(),
       source: this.#source,
@@ -986,23 +1027,31 @@ export class FluxBus {
       correlationid: uuidv7(),
       tenantid: "system",
       producerversion: this.#opts.version,
-      dataclassification: "internal" as const,
-      dlqreason: "poison" as const,
-      dlqattempts: 1,
+      // Lleva el cuerpo entero, así que hereda lo que diga de sí mismo; si no lo dice, puede ser cualquier cosa, también PII.
+      dataclassification: declaredClassification(m.data) ?? "confidential",
+      dlqreason: "poison",
+      dlqattempts: m.info.deliveryCount,
       dlqconsumer: consumer,
       dlqerror: truncateUtf8Bytes(error, 1024),
       dlqtime: new Date().toISOString(),
       data: {
         originalSubject: subject,
-        rawBase64: Buffer.from(raw).toString("base64").slice(0, 700_000),
-        rawBytes: raw.byteLength,
+        rawBase64: Buffer.from(m.data).toString("base64").slice(0, 700_000),
+        rawBytes: m.data.byteLength,
       },
     };
-    await this.#js.publish(
-      dlqSubject(subject),
-      new TextEncoder().encode(JSON.stringify(envelope)),
-      { msgID: `poison-${envelope.id}` },
-    );
+    // El `id` es nuevo en cada intento: la identidad del mensaje es su secuencia, y con ella un reintento no lo duplica.
+    await this.#publishDlq(subject, envelope, `poison-${streamName(parseSubject(subject).domain)}-${consumer}-${seq}`);
+  }
+
+  /** La copia de la DLQ caduca como el evento: 90 días de un dato que se prometió borrar a los 7 es la misma fuga. */
+  async #publishDlq(subject: string, event: FluxEvent, msgID: string): Promise<void> {
+    try {
+      await this.#js.publish(dlqSubject(subject), serialize(event), { msgID, ...ttlOf(event) });
+    } catch (e) {
+      if (esTtlDesactivado(e)) throw this.#ttlNotProvisioned(dlqStreamName(parseSubject(subject).domain), event, e);
+      throw this.#asPermissionDenied(e) ?? e;
+    }
   }
 
   // ─── provisión de streams ──────────────────────────────────────────────────
@@ -1052,6 +1101,7 @@ export class FluxBus {
         retention: RetentionPolicy.Limits,
         discard: DiscardPolicy.Old,
         num_replicas: this.#opts.streamReplicas ?? 1,
+        allow_msg_ttl: true, // sin esto el broker rechaza un evento `confidential` — 06-security.md §5
         ...extra,
       });
     } catch (addError) {
@@ -1087,16 +1137,23 @@ export class FluxBus {
 
   // ─── ciclo de vida ─────────────────────────────────────────────────────────
 
+  /** Si hay conexión con el broker **ahora**: `false` mientras se reintenta. Sirve para un healthcheck. */
   get connected(): boolean {
-    return !this.#nc.isClosed();
+    return this.#up && !this.#nc.isClosed();
   }
 
+  /**
+   * Para de forma ordenada — 03-delivery.md §2.5: deja de pedir, espera a los handlers en curso y a su `ack` (25 s como
+   * máximo), devuelve lo que tenía pedido sin empezar y cierra.
+   */
   async close(): Promise<void> {
     // Primero los responders: dejar de escuchar, esperar a lo que está en vuelo y SOLO entonces cerrar. Un `drain()` de la
     // conexión con un handler en vuelo pierde su respuesta (la publicación lanza `closed connection`: A-62, A-83).
     await this.#rpc.stopAll();
-    for (const s of this.#subscriptions) s.stop();
+    await Promise.all([...this.#subscriptions].map((s) => s.stop()));
     this.#subscriptions.clear();
+    this.#closing = true;
+    this.#up = false;
     this.#metrics.connectionState(0);
     await this.#nc.drain();
   }

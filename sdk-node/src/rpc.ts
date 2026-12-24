@@ -54,6 +54,7 @@ import {
   SchemaNotFoundError,
   SchemaValidationError,
   rpcSchemaUriFor,
+  sameSchemaFamily,
   type Validator,
 } from "./validation.js";
 
@@ -822,10 +823,13 @@ export class RpcClient {
     // 5. Una respuesta: con L3, `data` contra el esquema de la respuesta; se devuelve el `data`.
     const v = h.validator();
     if (v) {
-      const fallo = v.check({ ...event, dataschema: p.replyUri }, p.operation);
+      // El esquema que declara la respuesta, si es de esta operación: quien responde puede ir un MINOR por delante, y un campo
+      // opcional nuevo no es una respuesta inválida (05-compatibility.md §2). Si declara otra cosa, el que se espera.
+      const leida = { ...event, dataschema: sameSchemaFamily(event.dataschema, p.replyUri) ? event.dataschema : p.replyUri };
+      const fallo = v.check(leida, p.operation, "read");
       if (fallo) {
         if (v.mode === "strict") throw this.#asRpcSchemaError(fallo, "respuesta", p.operation);
-        v({ ...event, dataschema: p.replyUri }, p.operation);
+        v(leida, p.operation, "read");
         h.metrics.rpcClientRequest?.(p.operation, "invalid_schema");
       }
     }

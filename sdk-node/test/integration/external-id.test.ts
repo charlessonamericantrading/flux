@@ -64,9 +64,14 @@ accounts { PROD: { jetstream: enabled, users: [ { user: "ops", password: "pw" },
   test("fuera de la ventana se guardan los dos y un consumidor idempotente por id aplica UN efecto (A-157)", async () => {
     const cfg = (await ops.jsm.streams.info("EVT_PAGOS")).config;
     await ops.jsm.streams.update("EVT_PAGOS", { ...cfg, duplicate_window: 1e9 });
-    await dormir(1500);
-    await bus.publish("pagos.cobro.v1.recibido", { n: 3 }, { externalKey: "pasarela:evt_1", time: T });
-    assert.equal((await ops.jsm.streams.info("EVT_PAGOS")).state.messages, 2, "pasada la ventana, JetStream ya no deduplica");
+    // El servidor purga la ventana con un temporizador suyo, no en el instante exacto: con la máquina cargada, 1,5 s fijos no
+    // bastaban. Se reenvía hasta que lo acepta; los reenvíos descartados no cuentan ni alargan la ventana.
+    const reenvia = async () => {
+      await bus.publish("pagos.cobro.v1.recibido", { n: 3 }, { externalKey: "pasarela:evt_1", time: T });
+      return (await ops.jsm.streams.info("EVT_PAGOS")).state.messages === 2;
+    };
+    await dormir(1100);
+    assert.ok(await esperarHasta(reenvia, 8000, 300), "pasada la ventana, JetStream ya no deduplica");
 
     const vistos = new Set<string>();
     let entregas = 0;

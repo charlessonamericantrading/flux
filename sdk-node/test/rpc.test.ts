@@ -1682,6 +1682,22 @@ describe("L3 — la operación se resuelve en el índice `rpc` del bundle (sin r
     assert.equal(metricas.snapshot().counters.get(`flux_rpc_client_requests_total{operation="${OP}",outcome="invalid_schema"}`), 1);
   });
 
+  test("quien responde va un MINOR por delante: su campo opcional nuevo NO es una respuesta inválida; un dato roto, sí (A-271)", async () => {
+    const red = new RedEnMemoria();
+    const uri = `${bundle.rpc![OP].reply}`.replace(/\/1\.\d+\.\d+\.json$/, "/1.99.0.json");
+    let respuesta: object = { descuentoCents: 500, moneda: "EUR", nuevoCampo: "x" };
+    const esquema = structuredClone(bundle.schemas[bundle.rpc![OP].reply]) as { $id: string; properties: Record<string, object> };
+    esquema.$id = uri;
+    esquema.properties.nuevoCampo = { type: "string" };
+    const posterior = { ...bundle, rpc: { ...bundle.rpc, [OP]: { ...bundle.rpc![OP], reply: uri } }, schemas: { ...bundle.schemas, [uri]: esquema } };
+    const crm = await servicio(red, { ...CRM, validation: { mode: "off", bundle: posterior }, schemaBaseUrl: undefined });
+    await crm.bus.respond(OP, () => respuesta as never);
+    const { bus } = await servicio(red, L3);
+    assert.deepEqual(await bus.request(OP, PETICION), respuesta);
+    respuesta = { descuentoCents: -5, moneda: "EUR", nuevoCampo: "x" };
+    await assert.rejects(bus.request(OP, PETICION), RpcSchemaError);
+  });
+
   test("SDK ↔ SDK con L3 a los dos lados: lo válido pasa; el error de esquema del que responde llega como PermanentError INVALID_SCHEMA", async () => {
     const red = new RedEnMemoria();
     const crm = await servicio(red, { ...CRM, ...L3 });

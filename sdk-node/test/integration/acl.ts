@@ -19,8 +19,8 @@
  */
 
 const streamName = (dominio: string) => `EVT_${dominio.replace(/-/g, "_").toUpperCase()}`;
-const durableName = (service: string, subject: string) =>
-  `${service}__${subject.replace(/[.-]/g, "_")}`;
+const durableName = (service: string, subject: string, tenant?: string) =>
+  `${service}__${subject.replace(/[.-]/g, "_")}${tenant ? `__${tenant.replace(/-/g, "_")}` : ""}`;
 
 export interface ServicioAcl {
   service: string;
@@ -28,6 +28,8 @@ export interface ServicioAcl {
   owns?: string[];
   /** Subjects exactos que consume. */
   consumes?: string[];
+  /** Con filtro de tenant, el durable lleva su sufijo (02-naming.md §4). */
+  tenant?: string;
   /** Conceder `CONSUMER.CREATE` (el plan lo concede; con consumidores aprovisionados sobra). */
   crearConsumidor?: boolean;
 }
@@ -49,7 +51,7 @@ export function permisosExactos(s: ServicioAcl): Permisos {
   for (const subject of s.consumes ?? []) {
     const d = dominioDe(subject);
     const evt = streamName(d);
-    const durable = durableName(s.service, subject);
+    const durable = durableName(s.service, subject, s.tenant);
     publish.add(`dlq.${subject}`);
     publish.add(`$JS.API.STREAM.INFO.${evt}`);
     publish.add(`$JS.API.STREAM.INFO.${dlqStream(d)}`);

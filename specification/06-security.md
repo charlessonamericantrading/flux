@@ -677,7 +677,9 @@ broker lo borra al cumplirse el plazo (A-260). Dos consecuencias:
 - Un consumidor parado más de 7 días no verá los eventos `confidential` anteriores. Si eso no es aceptable, el dato no es un evento: es
   estado ([10-state.md §7](10-state.md)), que no caduca y se puede borrar.
 
-El **estado** no lleva `Nats-TTL`: guarda el valor actual hasta que el dueño lo cambia o lo borra.
+El **estado** no lleva `Nats-TTL`: guarda el valor actual hasta que el dueño lo cambia o lo borra. Tampoco su entrada en la DLQ, que no
+contiene el dato ([10-state.md §6](10-state.md)). Un mensaje **POISON** se guarda con el cuerpo entero, así que lleva la clasificación que declare su
+propio cuerpo si se puede leer, y `confidential` si no: no se sabe qué hay dentro.
 
 ### 5.1 Derecho de supresión
 

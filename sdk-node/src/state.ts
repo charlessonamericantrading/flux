@@ -28,14 +28,13 @@ import {
   StorageType,
   type ConsumerConfig,
   type JetStreamClient,
-  type ConsumerMessages,
   type JetStreamManager,
   type JsMsg,
 } from "@nats-io/jetstream";
 import { v7 as uuidv7 } from "uuid";
 
 import type { ConnectOptions } from "./client.js";
-import { ConsumerConfigMismatchError, TenantIsolationError } from "./client-errors.js";
+import { InvalidReplicaError, TenantIsolationError } from "./client-errors.js";
 import { contextFromEvent, currentContext, runWithContext, activeTraceparent } from "./context.js";
 import {
   InvalidEnvelopeInputError,
@@ -46,6 +45,8 @@ import {
   type DataClassification,
   type FluxEvent,
 } from "./envelope.js";
+import { dlqMsgId, storeInDlq } from "./dlq.js";
+import { PullLoop, assertConfigHonored } from "./pull.js";
 import { truncateUtf8Bytes } from "./text.js";
 import { ErrorClass, PoisonError, isClassifiedError, type Classification } from "./errors.js";
 import type { MetricsSink } from "./metrics.js";
@@ -54,6 +55,7 @@ import {
   STREAM_DEFAULTS,
   InvalidServiceNameError,
   SERVICE_PATTERN,
+  TENANT_PATTERN,
   assertNotReservedDomain,
   dlqStreamName,
   nanos,
@@ -76,7 +78,7 @@ import {
   StateConflictError,
   StateSubjectMismatchError,
 } from "./state-errors.js";
-import { SchemaNotFoundError, SchemaValidationError, stateSchemaUriFor } from "./validation.js";
+import { SchemaNotFoundError, SchemaValidationError, stateSchemaUriFor, type ValidationUse } from "./validation.js";
 
 // ═════════════════════════════════════════════════════════════════════════════════════════
 // 1. Constantes y reglas del protocolo — protocol.json → `state`
@@ -89,7 +91,9 @@ import { SchemaNotFoundError, SchemaValidationError, stateSchemaUriFor } from ".
  */
 export const STATE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** `^[a-z0-9]+(-[a-z0-9]+)*$` y, aparte (un patrón puro, sin lookahead), 64 como máximo. */
-export const STATE_TENANT_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+export const STATE_TENANT_PATTERN = TENANT_PATTERN;
+/** El mayor número de réplica de un `watch` — 02-naming.md §4.1. */
+export const STATE_REPLICA_MAX = 999;
 /** NATS limita los nombres de consumidor a 255 y el durable de un observador lleva el tenant (A-42). */
 export const STATE_TENANT_MAX_LENGTH = 64;
 /** `<dominio>.<agregado>.v<major>`: el subject sin `state.`, sin tenant y sin clave. */
@@ -255,15 +259,22 @@ export function stateDataschema(contract: string, base: string = STATE_SCHEMA_BA
  * puntos y los guiones pasan a `_`. El tenant va en el nombre porque **un durable compartido
  * reparte los mensajes entre quienes lo usan** (A-47): dos instancias del mismo servicio, una
  * por tenant, con un durable sin sufijo, se quitarían la mitad de la foto cada una.
+ *
+ * Con `replica`, el sufijo `__R<n>`: por la misma razón, las copias que guardan cada una su propia réplica necesitan un
+ * durable cada una (A-263). En mayúscula para que no se confunda con un tenant.
  */
-export function stateDurableName(service: string, contract: string, tenantId?: string): string {
+export function stateDurableName(service: string, contract: string, tenantId?: string, replica?: number): string {
   if (!SERVICE_PATTERN.test(service)) throw new InvalidServiceNameError(service);
   const { domain, aggregate, major } = parseStateContract(contract);
   // El servicio conserva sus guiones (`tienda-web__…`); lo que viene después, no.
   const base = `${service}__state_${domain.replace(/-/g, "_")}_${aggregate.replace(/-/g, "_")}_v${major}`;
-  if (tenantId === undefined) return base;
+  if (replica !== undefined && !(Number.isInteger(replica) && replica >= 0 && replica <= STATE_REPLICA_MAX)) {
+    throw new InvalidReplicaError(replica);
+  }
+  const copia = replica === undefined ? "" : `__R${replica}`;
+  if (tenantId === undefined) return `${base}${copia}`;
   assertStateTenant(tenantId);
-  return `${base}__${tenantId.replace(/-/g, "_")}`;
+  return `${base}__${tenantId.replace(/-/g, "_")}${copia}`;
 }
 
 /** `state.<dom>.<agr>.v<M>.<tenant>.*`, o `….*.*` sin tenant. */
@@ -550,6 +561,13 @@ export interface StateWatchOptions {
    */
   tenantId?: string;
   /**
+   * El número de ESTA copia del servicio, de 0 a 999 (el ordinal del orquestador), **si cada copia guarda su propia
+   * réplica** —en memoria, en un fichero local—. Sin él, las copias comparten el durable y se **reparten** las claves: cada
+   * una vería solo una parte (A-263). Si todas escriben en la misma base de datos, no lo pongas: repartirse el trabajo es lo
+   * que quieres. En producción, `watches[].replicas` del manifiesto aprovisiona un durable por copia (10-state.md §5.2).
+   */
+  replica?: number;
+  /**
    * Se invoca UNA vez por `watch()` —no una por reconexión, ni de nuevo tras un `flux state
    * resync`— cuando el handler ya ha procesado todo lo que había pendiente al abrirlo: la señal
    * de «mi réplica local ya puede contestar lecturas». Con el contrato vacío (o el durable al
@@ -608,7 +626,7 @@ export interface StateHost {
   readonly metrics: MetricsSink;
   classify(e: unknown): Classification;
   /** L3 si está configurada. Se resuelve en `connect()`, de ahí que sea una función. */
-  validator(): ((event: FluxEvent, subject: string) => void) | null;
+  validator(): ((event: FluxEvent, subject: string, use?: ValidationUse) => void) | null;
   signer(): Signer | null;
   /** Verifica la firma. Lanza (`require`) o devuelve el código del fallo (`warn`), o `null`. */
   verify(event: FluxEvent): string | null;
@@ -616,7 +634,7 @@ export interface StateHost {
   isDenied(subject: string): boolean;
   clearDenied(subject: string): void;
   /** Registra algo que `bus.close()` debe parar. Devuelve cómo quitarlo. */
-  track(stop: () => void): () => void;
+  track(stop: () => void | Promise<void>): () => void;
 }
 
 interface StoredState {
@@ -634,6 +652,8 @@ const DECODER = new TextDecoder();
 /** Códigos de `signing.poisonCodes`: la métrica de consumo los llama `invalid_signature`. */
 const SIGNATURE_CODES = new Set(["MISSING_SIGNATURE", "UNKNOWN_SIGNING_KEY", "INVALID_SIGNATURE"]);
 const DIRECT_GET_TIMEOUT_MS = 5_000;
+/** Cada cuánto se vuelve a preguntar si un `watch` está al día, hasta que lo está. */
+const SYNC_POLL_MS = 2_000;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const toIso = (t: Date | string | undefined): string =>
@@ -704,8 +724,15 @@ class SyncTracker {
   #inflight = 0;
   #sawLast = false;
   constructor(private readonly fire: () => void) {}
-  /** Al abrir: nada pendiente. */
-  immediate(): void {
+  get done(): boolean {
+    return this.#done;
+  }
+  /**
+   * El broker dice que no queda nada: ni por entregar ni entregado y sin confirmar. Al abrir, o al volver a preguntar
+   * porque lo pendiente lo tenía otra copia. No cuenta mientras haya una entrega propia en marcha.
+   */
+  nothingPending(): void {
+    if (this.#done || this.#inflight > 0) return;
     this.#done = true;
     this.fire();
   }
@@ -987,7 +1014,7 @@ export class StateClient {
       );
     }
     const stream = stateStreamName(c.domain);
-    const durable = stateDurableName(opts.service, c.contract, tenant);
+    const durable = stateDurableName(opts.service, c.contract, tenant, options.replica);
     const w: WatchState<T> = {
       contract: c.contract,
       tenant,
@@ -1015,14 +1042,23 @@ export class StateClient {
       replay_policy: ReplayPolicy.Instant,
     };
     const found = await this.#ensureConsumer(stream, durable, requested);
-    this.#assertConfigHonored(durable, requested as unknown as Record<string, unknown>, found.config as unknown as Record<string, unknown>);
+    // Un durable aprovisionado con otro filtro entregaría un conjunto distinto del pedido (otro tenant, todos) sin error.
+    const verify = (config: ConsumerConfig) => assertConfigHonored(durable, requested, config, { deliverPolicy: true });
+    verify(found.config);
 
-    const consumer = await this.#h.js.consumers.get(stream, durable);
     // Una denegación de un intento anterior sobre este durable no debe condenar a este.
     const pull = `$JS.API.CONSUMER.MSG.NEXT.${stream}.${durable}`;
     this.#h.clearDenied(pull);
-    // `let`: si el durable se borra mientras el watch vive (`flux state resync`), se reabre (#consume).
-    let messages = await consumer.consume();
+    const loop: PullLoop = new PullLoop({
+      nc: this.#h.nc,
+      js: this.#h.js,
+      stream,
+      durable,
+      que: `el watch de ${w.subjectLabel}`,
+      logger: opts.logger,
+      dispatch: (m) => this.#dispatch(m, w, () => loop.stopped),
+      verify,
+    });
 
     const configurado = opts.pendingPollMs ?? 0;
     const pollMs = configurado === 0 ? 15_000 : configurado; // 0 → default; negativo → desactivado (08 §2.3)
@@ -1037,33 +1073,47 @@ export class StateClient {
         : null;
     if (poll?.unref) poll.unref();
 
-    let stopped = false;
+    // `num_pending` solo no basta: lo entregado y sin confirmar —también a OTRA copia— sigue pendiente de procesar.
+    const alDia = (i: { numPending: number; numAckPending: number }) => i.numPending === 0 && i.numAckPending === 0;
+    // Si lo pendiente al abrir lo termina otra copia, a esta no le llegará ninguna entrega con `pending == 0`: se vuelve a
+    // preguntar hasta estar al día (10-state.md §5.5, punto 4).
+    const resync = options.onSynced
+      ? setInterval(() => {
+          if (w.sync.done) return clearInterval(resync);
+          void this.#h.jsm.consumers
+            .info(stream, durable)
+            .then((i) => {
+              if (alDia({ numPending: i.num_pending, numAckPending: i.num_ack_pending })) w.sync.nothingPending();
+            })
+            .catch(() => {});
+        }, SYNC_POLL_MS)
+      : undefined;
+    resync?.unref();
+
     const stop = () => {
-      stopped = true;
       if (poll) clearInterval(poll);
-      messages.stop();
+      clearInterval(resync);
       this.#dropPending(w);
+      return loop.stop();
     };
     const untrack = this.#h.track(stop);
 
     // Stream vacío, o durable al día: `onSynced` de INMEDIATO, antes de entregar nada y aunque no
     // llegue ninguna entrada después. Esperar a una que quizá no llegue nunca dejaría al servicio
-    // «sincronizando» para siempre (10-state.md §5.5, punto 2). `num_ack_pending` también: lo
-    // entregado y sin confirmar sigue pendiente de procesar.
-    if (found.numPending === 0 && found.numAckPending === 0) w.sync.immediate();
-
-    void this.#consume(w, requested as unknown as Record<string, unknown>, messages, (m) => (messages = m), () => stopped);
+    // «sincronizando» para siempre (10-state.md §5.5, punto 2).
+    if (alDia(found)) w.sync.nothingPending();
 
     // La petición de mensajes es un publish sin respuesta: si el broker la deniega no hay
     // excepción y el watch queda inerte, aparentemente sano (A-20). Como en subscribe().
     try {
+      await loop.start();
       await new Promise<void>((r) => setImmediate(r));
       await this.#h.nc.flush();
       await new Promise<void>((r) => setImmediate(r));
       if (this.#h.isDenied(pull)) throw new PermissionDeniedError(opts.service, "publish", pull);
     } catch (e) {
       // Un watch que no llega a abrirse no debe quedarse consumiendo a espaldas de quien recibe el error.
-      stop();
+      void stop();
       untrack();
       throw e;
     }
@@ -1072,132 +1122,27 @@ export class StateClient {
       contract: c.contract,
       durable,
       ...(tenant !== undefined && { tenantId: tenant }),
+      // Espera al handler en curso y a su `ack`, y devuelve lo que tenía pedido sin empezar.
       unsubscribe: async () => {
-        stop();
+        await stop();
         untrack();
       },
     };
   }
 
-  // ─── el bucle de consumo, y su reapertura ──────────────────────────────────
-
-  /**
-   * El bucle de un `watch`: entrega cada mensaje a `#dispatch` y, si el durable se **borra** mientras
-   * el watch vive (`flux state resync`: borrar y recrear), **reabre el consumo**.
-   *
-   * Por qué hace falta. Al borrar el durable, el broker contesta al pull pendiente `409 Consumer
-   * Deleted` y nats.js lo notifica (`consumer_deleted`)… y **no vuelve a pedir** hasta que detecta la
-   * falta de latidos (`heartbeats_missed`: dos latidos de 15 s, más el reintento). Medido con
-   * nats-server 2.14.5 y nats.js 3.4.0: **43 s** entre recrear el durable y la primera entrada de la
-   * foto nueva (10-state.md §5.2). Aquí se repite el pull al recibir `consumer_deleted`: se vuelve a
-   * consultar el durable por su nombre —`CONSUMER.INFO`, que el observador ya tiene; **no** hace falta
-   * `CONSUMER.CREATE`— y se vuelve a consumir. `onSynced` no se invoca de nuevo.
-   */
-  async #consume<T>(
-    w: WatchState<T>,
-    requested: Record<string, unknown>,
-    first: ConsumerMessages,
-    swap: (m: ConsumerMessages) => void,
-    isStopped: () => boolean,
-  ): Promise<void> {
-    let messages = first;
-    while (!isStopped()) {
-      let deleted = false;
-      const current = messages;
-      void (async () => {
-        try {
-          for await (const s of current.status()) {
-            if (s.type === "consumer_deleted") {
-              deleted = true;
-              current.stop(); // termina el `for await` de abajo: se reabre
-              return;
-            }
-          }
-        } catch {
-          /* el iterador de estado termina con el consumo */
-        }
-      })();
-      for await (const m of current) {
-        if (isStopped()) break;
-        try {
-          await this.#dispatch(m, w);
-        } catch (e) {
-          // Un fallo inesperado de #dispatch rompería el `for await` y el watch dejaría de
-          // consumir EN SILENCIO, con la conexión viva: un consumidor muerto que parece vivo.
-          this.#h.options.logger?.error(
-            `[flux] fallo inesperado despachando el estado ${w.subjectLabel}: ${e instanceof Error ? e.message : String(e)}. ` +
-              `El mensaje no se confirma y será reentregado.`,
-          );
-        }
-      }
-      if (isStopped() || !deleted) return;
-      const reopened = await this.#reopen(w, requested, isStopped);
-      if (!reopened) return;
-      messages = reopened;
-      swap(reopened);
-    }
-  }
-
-  /**
-   * Vuelve a abrir el consumo de un durable que se borró bajo el watch. Reintenta con backoff
-   * (100 ms … 5 s) hasta que el durable exista —`flux state resync` lo recrea a continuación— o el
-   * watch pare. Comprueba la configuración como al abrir: un durable recreado con otro filtro
-   * entregaría las claves de otro tenant sin ningún error, y ese no se consume.
-   */
-  async #reopen<T>(
-    w: WatchState<T>,
-    requested: Record<string, unknown>,
-    isStopped: () => boolean,
-  ): Promise<ConsumerMessages | null> {
-    const logger = this.#h.options.logger;
-    logger?.warn(
-      `[flux] el durable ${w.durable} se borró con el watch de ${w.subjectLabel} abierto (¿\`flux state resync\`?): ` +
-        `se vuelve a abrir el consumo cuando exista de nuevo.`,
-    );
-    let ultimo = "";
-    for (let intento = 1; !isStopped(); intento++) {
-      try {
-        const consumer = await this.#h.js.consumers.get(w.stream, w.durable); // CONSUMER.INFO
-        const info = await consumer.info(true);
-        this.#assertConfigHonored(w.durable, requested, info.config as unknown as Record<string, unknown>);
-        const messages = await consumer.consume();
-        if (isStopped()) {
-          messages.stop();
-          return null;
-        }
-        logger?.warn(`[flux] consumo de ${w.durable} reabierto (intento ${intento}): se entregará la foto otra vez.`);
-        return messages;
-      } catch (e) {
-        // `consumer not found` (10014): el resync está entre el borrado y la creación. Se espera. Se avisa la primera
-        // vez, cada 10 intentos y SIEMPRE que la causa cambia (un durable recreado con otra configuración no es «aún no existe»).
-        const motivo = e instanceof Error ? e.message : String(e);
-        if (intento === 1 || intento % 10 === 0 || motivo !== ultimo) {
-          logger?.warn(`[flux] no se pudo reabrir el consumo de ${w.durable} (intento ${intento}): ${motivo}. Se reintenta.`);
-          ultimo = motivo;
-        }
-        // `unref`: un servicio que se cierra con el durable aún sin recrear no debe quedarse hasta 5 s por este temporizador.
-        await new Promise<void>((r) => setTimeout(r, Math.min(5_000, 100 * 2 ** Math.min(intento - 1, 6))).unref());
-      }
-    }
-    // Se pidió parar (`close()`, `unsubscribe()`) mientras se esperaba al durable: se dice, para que un reintento
-    // que se detiene no sea indistinguible de uno que sigue colgado.
-    logger?.warn(`[flux] el watch de ${w.subjectLabel} se detuvo sin haber podido reabrir el consumo de ${w.durable}`);
-    return null;
-  }
-
   // ─── despacho de una entrada ───────────────────────────────────────────────
 
-  async #dispatch<T>(m: JsMsg, w: WatchState<T>): Promise<void> {
+  async #dispatch<T>(m: JsMsg, w: WatchState<T>, stopped: () => boolean): Promise<void> {
     if (typeof m.info.pending === "number") this.#notePending(w, m.info.pending);
     w.sync.started(m.info.pending);
     try {
-      await this.#process(m, w);
+      await this.#process(m, w, stopped);
     } finally {
       w.sync.finished();
     }
   }
 
-  async #process<T>(m: JsMsg, w: WatchState<T>): Promise<void> {
+  async #process<T>(m: JsMsg, w: WatchState<T>, stopped: () => boolean): Promise<void> {
     const h = this.#h;
     const attempt = m.info.deliveryCount;
     const maxAttempts = CONSUMER_DEFAULTS.maxDeliver;
@@ -1208,15 +1153,6 @@ export class StateClient {
     const revision = m.info.streamSequence;
     const inicio = Date.now();
     const parsed: { event?: FluxEvent } = {};
-
-    // WIP mientras el handler vive: evita que la misma entrada se ejecute en concurrencia consigo misma.
-    const wip = setInterval(() => {
-      try {
-        m.working();
-      } catch {
-        /* el mensaje ya está resuelto */
-      }
-    }, CONSUMER_DEFAULTS.ackWaitMs / 2);
 
     try {
       const { event, entry, signatureWarning } = this.#decode<T>(
@@ -1282,18 +1218,13 @@ export class StateClient {
             dataschema: this.#schemaForSafe(w.contract),
             dlq: info,
           });
-      try {
-        await h.js.publish(stateDlqSubject(w.contract), serialize(dlqEvent), {
-          msgID: `dlq-${dlqEvent.id}-${w.durable}`,
-        });
-      } catch (dlqError) {
-        // NO se hace term(): terminar aquí borraría la entrada sin haberla guardado en ningún sitio.
-        h.options.logger?.error(
-          `[flux] no se pudo publicar en la DLQ de estado para ${w.subjectLabel} (clave ${key}): ` +
-            `${dlqError instanceof Error ? dlqError.message : String(dlqError)}. El mensaje NO se termina; se reentregará.`,
-        );
-        return;
-      }
+      // Sin guardarla no hay term(): terminar borraría la entrada sin que esté en ningún sitio — 04-errors.md §3.1. No lleva
+      // `Nats-TTL`: a diferencia de un evento muerto, no contiene el dato.
+      const guardada = await storeInDlq(
+        () => h.js.publish(stateDlqSubject(w.contract), serialize(dlqEvent), { msgID: dlqMsgId(dlqEvent.id, w.durable, revision) }),
+        { que: `de estado para ${w.subjectLabel} (clave ${key})`, attempt, stopped, logger: h.options.logger },
+      );
+      if (!guardada) return;
 
       if (c.class === ErrorClass.POISON) {
         // POISON es lo que despierta a alguien: term() + DLQ + ALERTA. `raw` va vacío a propósito:
@@ -1310,8 +1241,6 @@ export class StateClient {
       h.metrics.handlerDuration(w.subjectLabel, w.consumerLabel, (Date.now() - inicio) / 1000);
       h.options.onDlq?.({ subject: m.subject, event: dlqEvent, classification: c });
       m.term();
-    } finally {
-      clearInterval(wip);
     }
   }
 
@@ -1347,7 +1276,7 @@ export class StateClient {
     const signatureWarning = this.#h.verify(event) !== null;
 
     // 5. Si hay L3 al consumir: `data` contra su esquema.
-    if (this.#h.options.validation?.onConsume) this.#h.validator()?.(event, ctx.subject);
+    if (this.#h.options.validation?.onConsume) this.#h.validator()?.(event, ctx.subject, "read");
 
     return {
       event,
@@ -1407,31 +1336,6 @@ export class StateClient {
   }
 
   /**
-   * Como `FluxBus.#assertConfigHonored`, más lo propio del estado: la política de entrega y el
-   * filtro. Un durable aprovisionado con otro filtro entregaría un conjunto distinto del pedido
-   * (otro tenant, todos los tenants) sin ningún error.
-   */
-  #assertConfigHonored(durable: string, requested: Record<string, unknown>, effective: Record<string, unknown>): void {
-    const diffs: Array<{ field: string; requested: unknown; effective: unknown }> = [];
-    for (const f of ["ack_wait", "max_deliver", "max_ack_pending", "deliver_policy"]) {
-      if (effective[f] !== undefined && effective[f] !== requested[f]) {
-        diffs.push({ field: f, requested: requested[f], effective: effective[f] });
-      }
-    }
-    const reqB = requested.backoff as number[];
-    const effB = (effective.backoff as number[] | undefined) ?? [];
-    if (effB.length !== reqB.length || effB.some((v, i) => v !== reqB[i])) {
-      diffs.push({ field: "backoff", requested: reqB, effective: effB });
-    }
-    const filtros = (effective.filter_subjects as string[] | undefined) ?? [];
-    const efectivo = (effective.filter_subject as string | undefined) ?? (filtros.length === 1 ? filtros[0] : undefined);
-    if (efectivo !== requested.filter_subject || filtros.length > 1) {
-      diffs.push({ field: "filter_subject", requested: requested.filter_subject, effective: efectivo ?? filtros });
-    }
-    if (diffs.length > 0) throw new ConsumerConfigMismatchError(durable, diffs);
-  }
-
-  /**
    * `DLQ_<DOM>` debe capturar `dlq.state.<dom>.>`. Un dominio solo de eventos conserva su
    * `DLQ_<DOM>` de la v1.0 sin tocarlo: ampliarlo es posible y no pierde mensajes (A-44), pero no
    * se le pide a quien no usa estado, y NO lo hace el SDK sobre uno existente: lo hace
@@ -1446,8 +1350,8 @@ export class StateClient {
       const info = await this.#h.jsm.streams.info(name);
       if (!(info.config.subjects ?? []).some((s) => subjectMatches(s, muestra))) {
         opts.logger?.warn(
-          `[flux] ${name} no captura "dlq.state.${domain}.>": una entrada de estado que muera no se podrá guardar ` +
-            `y se reentregará. Un dominio con estado lo necesita; lo amplía \`flux provision\` y lo audita \`flux doctor\` (10-state.md §6).`,
+          `[flux] ${name} no captura "dlq.state.${domain}.>": una entrada de estado que muera no se podrá guardar, ` +
+            `y el watch se quedará en ella. Un dominio con estado lo necesita; lo amplía \`flux provision\` y lo audita \`flux doctor\` (10-state.md §6).`,
         );
       }
     } catch (infoError) {
@@ -1462,6 +1366,7 @@ export class StateClient {
           discard: DiscardPolicy.Old,
           num_replicas: opts.streamReplicas ?? 1,
           max_age: nanos(STREAM_DEFAULTS.dlqMaxAgeMs),
+          allow_msg_ttl: true, // la comparten los eventos muertos, y un `confidential` caduca a los 7 días — 06-security.md §5
         });
       } catch (addError) {
         const denied = permissionViolation(addError);

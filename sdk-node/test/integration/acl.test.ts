@@ -90,7 +90,7 @@ const SERVICIOS: Record<string, ServicioAcl> = {
   "fx-fact": { service: "fx-fact", owns: ["facturacion"], consumes: [SUBJECT] },
   // No tiene concedido nada ajeno: es el que intenta espiar.
   "fx-chis": { service: "fx-chis", owns: ["chismes"] },
-  "fx-ten": { service: "fx-ten", consumes: [SUBJECT] },
+  "fx-ten": { service: "fx-ten", consumes: [SUBJECT], tenant: "acme" },
   "fx-tenb": { service: "fx-tenb", consumes: [SUBJECT] },
   // Dueño de `nuevos` (sin aprovisionar) y de `otros` (aprovisionado): sin CREATE de stream.
   "fx-mixto": { service: "fx-mixto", owns: ["nuevos", "otros"], consumes: [SUBJECT] },
