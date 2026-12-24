@@ -792,6 +792,22 @@ func TestE_UnNoDelBrokerEsUnFalloNormal(t *testing.T) {
 	}
 }
 
+func TestE_UnStreamLlenoSeDiceEnElActo(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{
+		Name: "EVT_PEDIDOS", Subjects: []string{"pedidos.>"}, MaxMsgs: 1, Discard: jetstream.DiscardNew}); err != nil {
+		t.Fatal(err)
+	}
+	bus, _ := conecta(t, b.URL, "pedidos-api", nil)
+	publica(t, bus, 1)
+	start := time.Now()
+	_, err := bus.Publish(context.Background(), subjPedido, pedido(2))
+	if err == nil || codigoReintentable(err) != "" || time.Since(start) > 2*time.Second {
+		t.Fatalf("err = %v en %v", err, time.Since(start))
+	}
+}
+
 // ─── F. Parar y estado de la conexión ────────────────────────────────────────
 
 func TestF_CloseEsperaAlHandlerYASuAck(t *testing.T) {

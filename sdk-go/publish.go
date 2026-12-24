@@ -144,6 +144,9 @@ func publishUnknown(subject string, cause error) error {
 		"(01-envelope.md §2.6.1)", subject), WithCode(CodePublishUnknown), WithCause(cause))
 }
 
+// Un stream lleno con `discard: new` llega con 503, pero no es «ahora no puedo»: no se ha guardado (A-295).
+const errStreamFull jetstream.ErrorCode = 10077
+
 // publishUntilKnown repite —con los mismos bytes y el mismo `Nats-Msg-Id`— hasta saber qué ha pasado (A-267).
 //
 // `ctx` viene de `guard`: una denegación lo cancela. La conexión no guarda nada mientras reconecta (ReconnectBufSize
@@ -165,7 +168,7 @@ func (b *Bus) publishUntilKnown(ctx context.Context, m *nats.Msg, msgID string) 
 			return nil
 		case deniedCause(ctx) != nil:
 			return err
-		case errors.As(err, &api) && api.Code != 503: // el broker contestó que NO lo guardó
+		case errors.As(err, &api) && (api.Code != 503 || api.ErrorCode == errStreamFull): // el broker contestó que NO lo guardó
 			return err
 		case errors.Is(err, nats.ErrMaxPayload), errors.Is(err, nats.ErrBadSubject):
 			return err
