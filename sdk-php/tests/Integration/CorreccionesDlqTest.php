@@ -96,6 +96,52 @@ final class CorreccionesDlqTest extends CorreccionesTestCase
         self::assertSame(1, $this->sinConfirmar(), 'sin guardar no hay term');
     }
 
+    public function testElCodigoDelUsuarioQueLanzaNoDecideQuePasaConElEvento(): void
+    {
+        $lanza = static function (): never {
+            throw new \RuntimeException('roto');
+        };
+        $rotas = new class () implements \Flux\Metrics\MetricsSink, \Flux\Metrics\StateRpcMetrics {
+            use MetricasRotas;
+        };
+        $this->crearStream('STATE_CLIENTES', ['state.clientes.>'], ['max_msgs_per_subject' => 1]);
+        $this->crearStream('DLQ_CLIENTES', ['dlq.clientes.>', 'dlq.state.clientes.>']);
+        $this->bus('crm-api', ['tenantId' => 'acme', 'metrics' => $rotas])
+            ->state->put('clientes.cliente.v1', 'cli-1', ['aggregateVersion' => 1]);
+        $bus = $this->bus('facturacion-api', [
+            'tenantId' => 'acme',
+            'metrics' => $rotas,
+            'onPoison' => $lanza,
+            'onDlq' => $lanza,
+            'classifier' => new \Flux\ClassifierOptions(unknownErrorPolicy: 'permanent', rules: [$lanza]),
+        ]);
+        $veces = [];
+        $bus->subscribe(self::SUBJECT, static function (\Flux\FluxEvent $e) use (&$veces): void {
+            $caso = $e->data['caso'];
+            $veces[$caso] = ($veces[$caso] ?? 0) + 1;
+            match (true) {
+                $caso === 'permanente' => throw new PermanentError('no'),
+                $caso === 'desconocido' => throw new \LogicException('sin código'),
+                $caso === 'reintento' && $veces[$caso] === 1 => throw new \Flux\RetryableError('ocupado', retryAfterMs: 500),
+                default => null,
+            };
+        });
+        $bus->state->watch('clientes.cliente.v1', self::rechaza());
+        foreach (['bien', 'permanente', 'desconocido', 'reintento'] as $caso) {
+            $bus->publish(self::SUBJECT, ['caso' => $caso]); // una métrica rota no hace fallar a la publicación
+        }
+        $this->ops->publish(self::SUBJECT, 'esto no es un evento', []);
+
+        $bus->run(maxMessages: 7, maxSeconds: 20, idleTimeoutMs: 300);
+
+        ksort($veces);
+        self::assertSame(['bien' => 1, 'desconocido' => 1, 'permanente' => 1, 'reintento' => 2], $veces);
+        self::assertSame(3, $this->mensajes('DLQ_PEDIDOS'));
+        self::assertSame(1, $this->mensajes('DLQ_CLIENTES'));
+        self::assertSame(0, (int) $this->ops->api('$JS.API.CONSUMER.INFO.EVT_PEDIDOS.' . self::DURABLE . '__acme')['num_ack_pending']);
+        self::assertTrue($this->logger->contains('la regla 0 del clasificador lanzó', 'error'));
+    }
+
     public function testFueraDeLaUltimaSeRindeALosQuinceSegundos(): void
     {
         $t0 = microtime(true);

@@ -89,9 +89,10 @@ final class FluxBus
         private readonly NatsTransport $transport,
         private readonly ConnectOptions $options,
     ) {
-        $this->classifier = new Classifier($options->classifier);
+        $user = new UserCode($options->logger);
+        $this->classifier = new Classifier($options->classifier, $user);
         $this->source = Protocol::sourceUri($options->environment, $options->service);
-        $this->metrics = new TenantLabels($options->metrics ?? new NoMetrics());
+        $this->metrics = new TenantLabels($options->metrics ?? new NoMetrics(), $user);
 
         // El firmante y el verificador se construyen al CONECTAR, no al primer evento: una
         // clave mal configurada es un fallo de arranque. Si se construyeran perezosamente,
@@ -924,14 +925,14 @@ final class FluxBus
                 : new PoisonError($e->getMessage(), 'MALFORMED_MESSAGE', $e);
 
             $code = $poison->errorCode ?? 'POISON';
-            $this->metrics->eventConsumed($subject, $subscription->durable, ConsumeOutcome::Poison);
-            $this->metrics->eventDlq($subject, $subscription->durable, ErrorClass::Poison, $code);
             $this->notifyPoison($subject, $poison, $message->payload);
             $this->log('error', "[flux] POISON en {$subject}: " . $poison->getMessage());
 
             // `term()` SOLO si quedó constancia: un term sin registro en la DLQ borraría la
             // única prueba de que un productor está publicando basura.
             if ($this->sendRawToDlq($subscription, $message, $poison, $attempt)) {
+                $this->metrics->eventConsumed($subject, $subscription->durable, ConsumeOutcome::Poison);
+                $this->metrics->eventDlq($subject, $subscription->durable, ErrorClass::Poison, $code);
                 $this->acknowledge($message, Ack::TERM);
             }
 

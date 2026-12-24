@@ -92,10 +92,13 @@ final class Classifier
     private readonly ErrorClass $timeoutClass;
     private readonly ClassifierOptions $options;
 
-    public function __construct(?ClassifierOptions $options = null)
+    private readonly UserCode $user;
+
+    public function __construct(?ClassifierOptions $options = null, ?UserCode $user = null)
     {
         $options ??= new ClassifierOptions();
         $this->options = $options;
+        $this->user = $user ?? new UserCode(null);
 
         $this->unknownClass = $options->unknownErrorPolicy === 'permanent'
             ? ErrorClass::Permanent
@@ -156,8 +159,8 @@ final class Classifier
         }
 
         // 2. Reglas de la aplicación: solo ella conoce sus dependencias — 04-errors.md §2.
-        foreach ($this->options->rules as $rule) {
-            $result = $rule($e);
+        foreach ($this->options->rules as $i => $rule) {
+            $result = $this->user->run("la regla {$i} del clasificador", static fn () => $rule($e));
             if ($result instanceof Classification) {
                 return $result;
             }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Flux\Metrics;
 
 use Flux\ErrorClass;
+use Flux\UserCode;
 
 /**
  * El sumidero del bus: quita el tenant de la etiqueta `consumer`.
@@ -23,7 +24,7 @@ final class TenantLabels implements MetricsSink, StateRpcMetrics
     /** @var array<string,array<string,int>> etiqueta → durable → pendientes */
     private array $pending = [];
 
-    public function __construct(private readonly MetricsSink $sink)
+    public function __construct(private readonly MetricsSink $sink, private readonly UserCode $user)
     {
     }
 
@@ -45,66 +46,66 @@ final class TenantLabels implements MetricsSink, StateRpcMetrics
 
     public function eventPublished(string $subject, PublishOutcome $outcome): void
     {
-        $this->sink->eventPublished($subject, $outcome);
+        $this->user->run('eventPublished', fn() => $this->sink->eventPublished($subject, $outcome));
     }
 
     public function eventConsumed(string $subject, string $consumer, ConsumeOutcome $outcome): void
     {
-        $this->sink->eventConsumed($subject, $this->label($consumer), $outcome);
+        $this->user->run('eventConsumed', fn() => $this->sink->eventConsumed($subject, $this->label($consumer), $outcome));
     }
 
     public function handlerDuration(string $subject, string $consumer, float $seconds): void
     {
-        $this->sink->handlerDuration($subject, $this->label($consumer), $seconds);
+        $this->user->run('handlerDuration', fn() => $this->sink->handlerDuration($subject, $this->label($consumer), $seconds));
     }
 
     public function eventDlq(string $subject, string $consumer, ErrorClass $reason, string $code): void
     {
-        $this->sink->eventDlq($subject, $this->label($consumer), $reason, $code);
+        $this->user->run('eventDlq', fn() => $this->sink->eventDlq($subject, $this->label($consumer), $reason, $code));
     }
 
     public function eventRetried(string $subject, string $consumer, int $attempt): void
     {
-        $this->sink->eventRetried($subject, $this->label($consumer), $attempt);
+        $this->user->run('eventRetried', fn() => $this->sink->eventRetried($subject, $this->label($consumer), $attempt));
     }
 
     public function consumerPending(string $subject, string $consumer, int $pending): void
     {
         $label = $this->label($consumer);
         $this->pending[$label][$consumer] = $pending;
-        $this->sink->consumerPending($subject, $label, array_sum($this->pending[$label]));
+        $this->user->run('consumerPending', fn() => $this->sink->consumerPending($subject, $label, array_sum($this->pending[$label])));
     }
 
     public function stateWrite(string $contract, string $outcome): void
     {
         if ($this->sink instanceof StateRpcMetrics) {
-            $this->sink->stateWrite($contract, $outcome);
+            $this->user->run('stateWrite', fn() => $this->sink->stateWrite($contract, $outcome));
         }
     }
 
     public function rpcClientRequest(string $operation, string $outcome): void
     {
         if ($this->sink instanceof StateRpcMetrics) {
-            $this->sink->rpcClientRequest($operation, $outcome);
+            $this->user->run('rpcClientRequest', fn() => $this->sink->rpcClientRequest($operation, $outcome));
         }
     }
 
     public function rpcServerRequest(string $operation, string $outcome): void
     {
         if ($this->sink instanceof StateRpcMetrics) {
-            $this->sink->rpcServerRequest($operation, $outcome);
+            $this->user->run('rpcServerRequest', fn() => $this->sink->rpcServerRequest($operation, $outcome));
         }
     }
 
     public function rpcDuration(string $operation, string $role, float $seconds): void
     {
         if ($this->sink instanceof StateRpcMetrics) {
-            $this->sink->rpcDuration($operation, $role, $seconds);
+            $this->user->run('rpcDuration', fn() => $this->sink->rpcDuration($operation, $role, $seconds));
         }
     }
 
     public function connectionState(ConnectionState $state): void
     {
-        $this->sink->connectionState($state);
+        $this->user->run('connectionState', fn() => $this->sink->connectionState($state));
     }
 }
