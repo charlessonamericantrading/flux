@@ -1178,7 +1178,7 @@ export class FluxBus {
     let tope: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([this.#nc.drain().catch(() => {}), new Promise((r) => (tope = setTimeout(r, conectado ? 5_000 : 0)))]);
     clearTimeout(tope);
-    await this.#nc.close();
+    if (!this.#nc.isClosed()) await this.#nc.close();
   }
 }
 
