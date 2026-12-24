@@ -1088,8 +1088,8 @@ async fn broker_un_stream_que_captura_rpc_da_rpc_invalid_reply_con_la_pista_del_
     assert!(msg.contains("rpc.>"), "{msg}");
     assert!(msg.contains(OBTENER), "{msg}");
 
-    // Con un responder real, es una carrera (A-67: entre 18 y 20 de 20 «respuestas» son el acuse): jamás
-    // es una respuesta de OTRO tipo, y el que responde ejecuta todas igualmente.
+    // Con un responder real es una carrera (A-67). El que responde tarda 100 ms para que la gane siempre el acuse:
+    // las 20 son RPC_INVALID_REPLY, y aun así se ejecutan todas.
     let crm = bus(&broker.url(), "crm").await;
     let ejecutadas = Arc::new(AtomicUsize::new(0));
     let e2 = Arc::clone(&ejecutadas);
@@ -1097,32 +1097,23 @@ async fn broker_un_stream_que_captura_rpc_da_rpc_invalid_reply_con_la_pista_del_
         let e2 = Arc::clone(&e2);
         async move {
             e2.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(100)).await;
             Ok::<Value, flux::HandlerError>(json!({ "descuentoCents": 1, "moneda": "EUR" }))
         }
     })
     .await
     .unwrap();
-    let mut invalidas = 0;
     for _ in 0..20 {
-        match llama
+        let e = llama
             .request_with(
                 DESCUENTO,
                 &peticion_basica(),
                 RequestOptions::default().with_timeout_ms(2_000),
             )
             .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                assert_eq!(code(&e), "RPC_INVALID_REPLY", "{e}");
-                invalidas += 1;
-            }
-        }
+            .unwrap_err();
+        assert_eq!(code(&e), "RPC_INVALID_REPLY", "{e}");
     }
-    assert!(
-        invalidas >= 10,
-        "el acuse gana casi siempre: {invalidas} de 20"
-    );
     espera(
         || ejecutadas.load(Ordering::SeqCst) == 20,
         Duration::from_secs(2),
