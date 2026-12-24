@@ -361,8 +361,8 @@ await bus.state.watch("clientes.cliente.v1", async (entrada) => {         // fot
 ### Petición/respuesta — [11-request-reply.md](specification/11-request-reply.md)
 
 Una **orden o un cálculo con respuesta inmediata** entre dos servicios, por core NATS: no se persiste, no tiene stream ni
-DLQ. **La declaran Node y Rust** (columna *Capacidades* del [`README.md`](README.md)); los otros cinco SDKs no la tienen
-y el arnés cruzado los marca `N/A: no declara rpc`.
+DLQ. **No la tienen todos los SDKs**: mira la columna *Capacidades* del [`README.md`](README.md); a uno que no la tiene
+el arnés cruzado lo marca `N/A: no declara rpc`.
 
 ```ts
 const r = await bus.request("clientes.cliente.v1.calcular-descuento",
@@ -392,6 +392,8 @@ await bus.respond("clientes.cliente.v1.calcular-descuento", async (peticion, ctx
 - Se firma `serialize(evento sin `signature` y sin extensiones `dlq*`)`. **No hay
   canonicalización aparte**: es el mismo `serialize()` del productor, y funciona porque
   el orden de claves, el UTF-8 literal y el formato de `time` están fijados.
+- Al **verificar**, y al copiar a la DLQ, `data` va **con los bytes que llegaron**. `JSON.parse` y vuelta a escribir
+  convierte `2.0` en `2` y rechaza un evento legítimo de otro lenguaje.
 - `signkeyid` **va dentro de lo firmado**. Fuera, un atacante lo cambiaría para que la
   verificación buscara otra clave.
 - `signkeyid` es `<servicio>-<n>` y ese servicio **es el del `source`**. Si no, `SIGNING_KEY_MISMATCH`

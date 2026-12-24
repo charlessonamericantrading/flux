@@ -10,6 +10,7 @@
 import { setTimeout as esperar } from "node:timers/promises";
 import { createInterface } from "node:readline/promises";
 import { c, OK, FAIL, WARN, fmtAge, reasonColor, table } from "./ui.mjs";
+import { conDataOriginal } from "./raw.mjs";
 import { canon, resumenDlqEstado } from "./state-model.mjs";
 import { dataOmitido, destino, entradaDeRescate, leerAviso, msgIdReplay, sinExtensiones, ttlDe } from "./dlq-modelo.mjs";
 
@@ -48,7 +49,8 @@ async function readDlq(js, jsm, stream, { limit = 500, subject } = {}) {
     const batch = await c2.fetch({ max_messages: hay, expires: 5000 });
     for await (const m of batch) {
       try {
-        events.push({ seq: m.seq, subject: m.subject, event: JSON.parse(dec.decode(m.data)) });
+        const json = dec.decode(m.data);
+        events.push({ seq: m.seq, subject: m.subject, event: JSON.parse(json), json });
       } catch {
         events.push({ seq: m.seq, subject: m.subject, event: null, raw: dec.decode(m.data) });
       }
@@ -243,10 +245,10 @@ export async function dlqReplay(js, jsm, domain, { subject, limit, confirm, yes 
   const poison = events.filter((e) => !e.event || e.event.dlqreason === "poison").length;
   const reproducibles = [];
   const fallos = [];
-  for (const { seq, event, subject: s } of events) {
+  for (const { seq, event, json, subject: s } of events) {
     if (!event || event.dlqreason === "poison" || esDeEstado(event, s)) continue;
     try {
-      reproducibles.push({ seq, event, dest: destino(event) });
+      reproducibles.push({ seq, event, json, dest: destino(event) });
     } catch (e) {
       fallos.push({ id: event.id, error: e.message }); // uno ilegible no impide reproducir los demás
     }
@@ -293,12 +295,12 @@ export async function dlqReplay(js, jsm, domain, { subject, limit, confirm, yes 
 
   let ok = 0;
   const enc = new TextEncoder();
-  for (const { seq, event, dest } of reproducibles) {
+  for (const { seq, event, json, dest } of reproducibles) {
     try {
       const bytes = await originalOmitido(jsm, event);
       // El `id` del sobre es el ORIGINAL: regenerarlo rompería la idempotencia de todos los consumidores aguas abajo y
       // convertiría una recuperación en un incidente nuevo. El `Nats-Msg-Id` no puede serlo — 04-errors.md §4.1.
-      const acuse = await js.publish(dest, bytes ?? enc.encode(JSON.stringify(sinExtensiones(event))), {
+      const acuse = await js.publish(dest, bytes ?? enc.encode(conDataOriginal(sinExtensiones(event), json)), {
         msgID: msgIdReplay(seq, event.id),
         ...ttlDe(event),
       });
@@ -414,8 +416,8 @@ async function rescatar(js, jsm, aviso, dryRun) {
       ? { icono: OK, texto: "un valor más nuevo lo sustituyó: el observador ya lo recibirá" }
       : { icono: FAIL, texto: "el evento ya no existe (caducó o se borró): PERDIDO" };
   }
-  const { subject, msgID, event } = entradaDeRescate(aviso, m);
+  const { subject, msgID, event, texto } = entradaDeRescate(aviso, m);
   if (dryRun) return { icono: c.cyan("·"), texto: `se copiaría a ${subject}` };
-  const acuse = await js.publish(subject, new TextEncoder().encode(JSON.stringify(event)), { msgID, ...(estado ? {} : ttlDe(event)) });
+  const acuse = await js.publish(subject, new TextEncoder().encode(texto ?? JSON.stringify(event)), { msgID, ...(estado ? {} : ttlDe(event)) });
   return { icono: OK, texto: acuse.duplicate ? `ya estaba en ${subject}` : `→ ${subject}` };
 }

@@ -91,6 +91,16 @@ describe("flux dlq contra NATS real", { skip: !hay.ok }, () => {
       assert.equal(m.cabecera("Nats-TTL"), "604800");
     });
 
+    test("`data` sale con los mismos bytes: un `2.0` no se convierte en `2`, y la firma sigue valiendo (A-296)", async () => {
+      const data = '{"pesoKg":2.0,"b":1,"10":1E5,"x":12345678901234567890,"dlqtime":"es del dato"}';
+      const con = (e) => JSON.stringify(e).replace(/"data":.*$/, `"data":${data}}`);
+      const e = evento();
+      await conn.js.publish(`dlq.${SUBJECT}`, enc.encode(con({ ...e, data: undefined, ...MUERTO, data: 0 })));
+      const r = await replay();
+      assert.equal(r.code, 0, r.out + r.err);
+      assert.equal((await mensaje("EVT_PEDIDOS", 1)).texto, con(e));
+    });
+
     test("lo que el broker descarta por duplicado NO se cuenta como republicado, y sale con 1", async () => {
       const e = evento();
       await publica(`dlq.${SUBJECT}`, { ...e, data: undefined, ...MUERTO, data: e.data });
@@ -146,6 +156,14 @@ describe("flux dlq contra NATS real", { skip: !hay.ok }, () => {
       assert.equal(await cuantos("EVT_PEDIDOS"), 0);
       assert.equal((await cli("dlq", "ls", "pedidos")).code, 0);
     });
+  });
+
+  test("un rescate guarda `data` como estaba, byte a byte (A-296)", () => {
+    const data = '{ "pesoKg":2.0,"b":1,"10":1E5 }';
+    const aviso = { stream: "EVT_PEDIDOS", consumidor: DURABLE, seq: 7, entregas: 6 };
+    const { texto, event } = entradaDeRescate(aviso, { subject: SUBJECT, data: enc.encode(JSON.stringify(evento({ data: 0 })).replace(/0}$/, `${data}}`)) });
+    assert.ok(texto.endsWith(`,"data":${data}}`), texto);
+    assert.deepEqual(JSON.parse(texto), event);
   });
 
   describe("rescue", () => {

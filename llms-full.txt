@@ -381,8 +381,8 @@ await bus.state.watch("clientes.cliente.v1", async (entrada) => {         // fot
 ### Petición/respuesta — [11-request-reply.md](specification/11-request-reply.md)
 
 Una **orden o un cálculo con respuesta inmediata** entre dos servicios, por core NATS: no se persiste, no tiene stream ni
-DLQ. **La declaran Node y Rust** (columna *Capacidades* del [`README.md`](README.md)); los otros cinco SDKs no la tienen
-y el arnés cruzado los marca `N/A: no declara rpc`.
+DLQ. **No la tienen todos los SDKs**: mira la columna *Capacidades* del [`README.md`](README.md); a uno que no la tiene
+el arnés cruzado lo marca `N/A: no declara rpc`.
 
 ```ts
 const r = await bus.request("clientes.cliente.v1.calcular-descuento",
@@ -412,6 +412,8 @@ await bus.respond("clientes.cliente.v1.calcular-descuento", async (peticion, ctx
 - Se firma `serialize(evento sin `signature` y sin extensiones `dlq*`)`. **No hay
   canonicalización aparte**: es el mismo `serialize()` del productor, y funciona porque
   el orden de claves, el UTF-8 literal y el formato de `time` están fijados.
+- Al **verificar**, y al copiar a la DLQ, `data` va **con los bytes que llegaron**. `JSON.parse` y vuelta a escribir
+  convierte `2.0` en `2` y rechaza un evento legítimo de otro lenguaje.
 - `signkeyid` **va dentro de lo firmado**. Fuera, un atacante lo cambiaría para que la
   verificación buscara otra clave.
 - `signkeyid` es `<servicio>-<n>` y ese servicio **es el del `source`**. Si no, `SIGNING_KEY_MISMATCH`
@@ -898,7 +900,7 @@ constructor **normaliza** lo que le dan a la forma canónica o lo **rechaza**:
   `INVALID_RPC_CALL` ([04-errors.md §7](04-errors.md)).
 
 Node copiaba lo que le daban y Rust lo normalizaba: el mismo `time` daba dos secuencias de bytes. Los vectores
-`ajuste-*-time-*` lo fijan para Node y Rust; **pendiente en Python, Go, Java, .NET y PHP** (Fase 6): hoy no los recorren.
+`ajuste-*-time-*` lo fijan. Los ejecutan los SDKs de `ajustesSdks`, en ese mismo fichero.
 
 ### 2.3 Comparación de nombres de atributo: case-sensitive
 
@@ -935,10 +937,11 @@ valor.
 Un SDK **NO DEBE** reescribir los números de `data` al deserializar y volver a
 serializar. `4995.00` **DEBE** volver a salir como `4995.00`.
 
-Go y Python lo cumplen por accidente —guardan el payload como bytes crudos— pero
-Jackson lo normaliza a `4995.0` salvo que se le pida lo contrario
-(`USE_BIG_DECIMAL_FOR_FLOATS` sin recorte de ceros). El replay verbatim depende de
-esto tanto como del orden de claves (§6).
+Los analizadores de JSON lo hacen por defecto: `JSON.parse` convierte `2.0` en `2`, un entero de 20 cifras pierde las
+últimas, y JavaScript y PHP cambian además las claves que son números (`{"b":1,"10":2}`). La forma segura es **guardar
+el texto de `data` que llegó** y escribir ese. El replay verbatim depende de esto tanto como del orden de claves (§6), y
+la firma también: verificar sobre un `data` reescrito rechaza eventos legítimos de otro lenguaje
+([07-signing.md §5.1](07-signing.md)).
 
 > La forma más simple de no tener este problema: **no metas decimales en `data`.** Los
 > importes van como entero en la unidad mínima (§4), y ahí no hay nada que normalizar.
@@ -1136,9 +1139,8 @@ literal:
   sustituto escapado es el carácter; `"`, `\` y U+0000–U+001F siguen escapados.
 - Los **números**, como los escribe cada lenguaje, **sin tocarlos** (§2.5): `4995` sale `4995`.
 
-Un constructor reescribe lo que recibe a esta forma; un SDK que consume y reenvía conserva los bytes (§2.5). Node y Rust la
-cumplen y la fijan los vectores `ajuste-data-*`; **pendiente en Python, Go, Java, .NET y PHP** (Fase 6): no se han medido contra
-esos vectores y no se garantiza que escriban esta forma.
+Un constructor reescribe lo que recibe a esta forma; un SDK que consume y reenvía conserva los bytes (§2.5). La fijan los
+vectores `ajuste-data-*`, que ejecutan los SDKs de `ajustesSdks`; de uno que no figure ahí no se garantiza que la escriba.
 
 **Qué NO se admite en `data`** porque no tiene forma común entre lenguajes —no hay vector que lo iguale y **nada** garantiza que
 dos SDKs coincidan—, así que si los bytes importan (firma, replay, dedupe por hash) **no lo uses**:
@@ -2136,8 +2138,7 @@ principio y es lo que agrupa el panel. Sin esta regla, tres SDKs daban tres cort
 contaba 1024 unidades UTF-16 —2693 bytes con 1500 `é`—, Rust 1024 bytes, Python puntos de código y Go runas), y el
 **mismo** evento muerto no tenía los mismos bytes en la DLQ, que es de lo que depende el replay verbatim
 ([01-envelope.md §6](01-envelope.md)). Los vectores `ajuste-dlqerror-*` de
-[`conformance/harness/vectors.json`](../conformance/harness/vectors.json) lo fijan para Node y Rust; **pendiente en
-Python, Go, Java, .NET y PHP** (Fase 6), que deben alinearse con ellos.
+[`conformance/harness/vectors.json`](../conformance/harness/vectors.json) lo fijan; los ejecutan los SDKs de `ajustesSdks`.
 
 `dlqattempts` es el número de entrega en que el evento murió, **no** una propiedad de
 su clase. Un PERMANENT suele registrar `1` porque no gasta reintentos, pero si el
@@ -2718,7 +2719,9 @@ Account DEV          eventos de desarrollo
 - Las credenciales **DEBEN** inyectarse desde un gestor de secretos en tiempo de
   ejecución. **NO DEBEN** aparecer en imágenes, repos, variables de entorno de CI ni
   ficheros de config versionados.
-- Rotación **DEBERÍA** ser ≤ 90 días, automatizada.
+- Rotación **DEBERÍA** ser ≤ 90 días, automatizada, y **sin parar el servicio**: con nkeys, el mapa de claves lleva la de ahora y la
+  nueva (`"pedidos-api": ["U…", "U…"]`), se recarga el broker, se despliega el servicio con la nueva y se retira la vieja. Dos como
+  máximo: una tercera es una que nadie retiró.
 - TLS **DEBE** ser obligatorio en el listener. Sin `allow_non_tls`.
 - Un SDK **DEBE** poder cumplir lo anterior, y eso se comprueba en su API, no en su
   README:
@@ -2862,7 +2865,7 @@ El generador rechaza los manifiestos que rompen el modelo, no solo los mal forma
 | Nombre de servicio fuera de `[a-z0-9-]`, o repetido | Alimenta los nombres de durable consumer y el prefijo del inbox — [02-naming.md §4](02-naming.md) |
 | Dos subjects que dan el mismo durable | Los puntos y los guiones del subject pasan a `_`: el segundo `consumers.add` reutilizaría el durable del primero con otro filtro, sin error |
 | Una clave desconocida en un servicio, o ser dueño (o consumir, observar, llamar o atender) un dominio reservado (`dlq`, `state`, `rpc`, `system`) | Una errata no puede ser «un servicio sin permisos», y el «dueño» de `state` recibiría `state.>` — y las reglas de `watches`, en [§3.8](#38-estado-replicado-watches-y-sus-permisos), y las de `calls` y `serves`, en [§3.9](#39-peticiónrespuesta-calls-serves-y-sus-permisos) |
-| Con `--nkeys`: un servicio sin clave, una clave repetida, o una semilla | Sin clave no hay identidad; repetida es una credencial compartida (§2); una semilla es un secreto y nunca va a una config |
+| Con `--nkeys`: un servicio sin clave, con más de dos, una clave repetida, o una semilla | Sin clave no hay identidad; repetida es una credencial compartida (§2); una semilla es un secreto y nunca va a una config |
 
 Con `--tenants` (Modelo B, [09-multitenancy.md](09-multitenancy.md)) los permisos de cada
 servicio son **los mismos**: cambia que cada tenant es una account con sus propios streams
@@ -3557,7 +3560,7 @@ firma = Ed25519(clave_privada, serialize(evento SIN el atributo `signature`))
 1. Si no hay `signature`, el evento no está firmado. Aplicar la política de §7.
 2. Quitar las extensiones `dlq*` (si las hay).
 3. Quitar el atributo `signature`.
-4. Serializar según 01-envelope.md §6.
+4. Serializar según 01-envelope.md §6, con `data` **tal como llegó, byte a byte**.
 5. Resolver `signkeyid` a una clave pública.
 6. Verificar Ed25519.
 7. Comprobar que la clave es del servicio que figura en `source` (§5.2).
@@ -3566,6 +3569,11 @@ firma = Ed25519(clave_privada, serialize(evento SIN el atributo `signature`))
 Los pasos 2 y 3 son exactamente lo que hace el replay desde la DLQ, así que **un
 evento reproducido conserva su firma válida** — que es lo correcto: el replay
 redistribuye un hecho ya emitido, no crea uno nuevo.
+
+**Paso 4: `data` no se reescribe.** Un SDK que lo pasa por su analizador de JSON y lo vuelve a escribir firma otra cosa:
+`2.0` sale `2` en Node y en PHP, `1E5` sale distinto en cada lenguaje, y un evento legítimo se rechaza con
+`INVALID_SIGNATURE` (A-296). Los bytes que se comprueban son los que llegaron ([01-envelope.md §2.5](01-envelope.md)); lo fijan
+los vectores `verify-texto-*`.
 
 ### 5.2 La clave DEBE ser del servicio que figura en `source`
 

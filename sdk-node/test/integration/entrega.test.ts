@@ -8,6 +8,7 @@
 
 import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { sign } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { connect as abrir, createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -19,6 +20,7 @@ import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jet
 import {
   connect,
   ConsumerConfigMismatchError,
+  generateKeyPair,
   InvalidReplicaError,
   InvalidTenantFilterError,
   MAX_EVENT_BYTES,
@@ -442,6 +444,36 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
     await jetstream(nc).publish(SUBJECT, JSON.stringify(justo));
     assert.ok(await esperarHasta(() => muertos.length === 2, 10_000), "la copia que roza el límite no llega a la DLQ");
     assert.equal((await mensajesDe(jsm, "DLQ_PEDIDOS"))[1].data.omitido, "data");
+  });
+
+  test("un evento firmado por otro lenguaje se verifica y llega a la DLQ con los mismos bytes de `data` (A-296)", { timeout: 30_000 }, async () => {
+    const { privateKeyPem, publicKeyPem } = generateKeyPair();
+    const sobre = (id: string) =>
+      `{"specversion":"1.0","id":"019f0000-0000-7000-8000-00000000000${id}","source":"/produccion/pedidos-api","type":"com.flux.pedidos.pedido.creado.v1",` +
+      `"time":"2026-08-20T10:25:39.412Z","datacontenttype":"application/json","dataschema":"https://schemas.internal/pedidos/pedido/creado/1.0.0.json",` +
+      `"correlationid":"c","tenantid":"system","producerversion":"1.0.0","dataclassification":"internal","signkeyid":"pedidos-api-1"`;
+    const data = '{"pesoKg":2.0,"b":1,"10":1E5,"largo":12345678901234567890}';
+    const firmado = (id: string, enviado = data) => {
+      const firma = sign(null, Buffer.from(`${sobre(id)},"data":${data}}`), privateKeyPem).toString("base64url");
+      return `${sobre(id)},"signature":"${firma}","data":${enviado}}`;
+    };
+    const muertos: string[] = [];
+    const bus = await abrir("facturacion-api", {
+      signing: { publicKeys: { "pedidos-api-1": publicKeyPem }, verify: "require" },
+      onDlq: (d) => void muertos.push(d.classification.code),
+    });
+    await bus.subscribe<Record<string, unknown>>(SUBJECT, async (e) => {
+      e.data.pesoKg = 99; // lo que el handler le haga a su copia no llega a la DLQ
+      throw new PermanentError("no", { code: "DEL_HANDLER" });
+    });
+    await jetstream(nc).publish(SUBJECT, firmado("1"));
+    await jetstream(nc).publish(SUBJECT, firmado("2", data.replace("2.0", "2")));
+    assert.ok(await esperarHasta(() => muertos.length === 2, 10_000));
+    assert.deepEqual(muertos, ["DEL_HANDLER", "INVALID_SIGNATURE"]);
+    const m = await jsm.streams.getMessage("DLQ_PEDIDOS", { seq: 1 });
+    const texto = new TextDecoder().decode(m!.data);
+    assert.ok(texto.endsWith(`,"data":${data}}`), texto);
+    assert.equal(texto.replace(/"dlqreason".*?"dlqtime":"[^"]*",/, ""), firmado("1"), "sin las dlq*, el original byte a byte");
   });
 
   test("un evento reproducido que vuelve a morir deja su segunda entrada en la DLQ", { timeout: 30_000 }, async () => {

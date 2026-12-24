@@ -127,7 +127,7 @@ firma = Ed25519(clave_privada, serialize(evento SIN el atributo `signature`))
 1. Si no hay `signature`, el evento no está firmado. Aplicar la política de §7.
 2. Quitar las extensiones `dlq*` (si las hay).
 3. Quitar el atributo `signature`.
-4. Serializar según 01-envelope.md §6.
+4. Serializar según 01-envelope.md §6, con `data` **tal como llegó, byte a byte**.
 5. Resolver `signkeyid` a una clave pública.
 6. Verificar Ed25519.
 7. Comprobar que la clave es del servicio que figura en `source` (§5.2).
@@ -136,6 +136,11 @@ firma = Ed25519(clave_privada, serialize(evento SIN el atributo `signature`))
 Los pasos 2 y 3 son exactamente lo que hace el replay desde la DLQ, así que **un
 evento reproducido conserva su firma válida** — que es lo correcto: el replay
 redistribuye un hecho ya emitido, no crea uno nuevo.
+
+**Paso 4: `data` no se reescribe.** Un SDK que lo pasa por su analizador de JSON y lo vuelve a escribir firma otra cosa:
+`2.0` sale `2` en Node y en PHP, `1E5` sale distinto en cada lenguaje, y un evento legítimo se rechaza con
+`INVALID_SIGNATURE` (A-296). Los bytes que se comprueban son los que llegaron ([01-envelope.md §2.5](01-envelope.md)); lo fijan
+los vectores `verify-texto-*`.
 
 ### 5.2 La clave DEBE ser del servicio que figura en `source`
 
