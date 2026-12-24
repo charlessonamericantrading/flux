@@ -699,8 +699,9 @@ conBroker("flux tail entiende el estado y no filtra PII", (ctx) => {
     const t = fluxVivo(ctx.url, ["tail", ...args]);
     try {
       assert.ok(await t.hasta((o) => /Ctrl\+C para salir/.test(o.err)), `el tail no arrancó:\n${t.salida.err}`);
-      await escribe();
-      assert.ok(await t.hasta((o) => espera.test(o.out)), `no apareció ${espera}:\n${t.salida.out}\n${t.salida.err}`);
+      const ver = async (re) => assert.ok(await t.hasta((o) => re.test(o.out)), `no apareció ${re}:\n${t.salida.out}\n${t.salida.err}`);
+      await escribe(ver);
+      await ver(espera);
       return t.salida.out;
     } finally {
       await t.parar();
@@ -708,8 +709,9 @@ conBroker("flux tail entiende el estado y no filtra PII", (ctx) => {
   }
 
   test("`tail state.<dom>.>` muestra tenant, clave, revisión, versión y LÁPIDA, y OCULTA el confidential", async () => {
-    const out = sinColor(await conTail(["state.clientes.>"], async () => {
+    const out = sinColor(await conTail(["state.clientes.>"], async (ver) => {
       await escribeEstado(ctx.conn, { contrato: C, tenant: "acme", clave: "cli-1", version: 1 });
+      await ver(/rev 1 /); // el stream guarda UN valor por clave: la lápida de esta borraría el v1 antes de que el tail lo leyera
       await escribeEstado(ctx.conn, { contrato: C, tenant: "globex", clave: "cli-1", version: 4 });
       await escribeEstado(ctx.conn, { tipo: "delete", contrato: C, tenant: "acme", clave: "cli-1", version: 2 });
     }, /LÁPIDA/));

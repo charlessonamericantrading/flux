@@ -618,7 +618,23 @@ async fn un_evento_que_no_cabe_en_la_dlq_se_guarda_sin_su_data() {
         json!({ "omitido": "data", "stream": "EVT_PEDIDOS", "seq": 1, "bytes": lleno.data.get().len() })
     );
     // …y eso no se puede reproducir como si fuera el hecho.
-    assert!(consumidor.replay_from_dlq(guardado).await.is_err());
+    assert!(consumidor.replay_from_dlq(guardado.clone()).await.is_err());
+
+    // El broker cuenta también las cabeceras, y el `Nats-Msg-Id` lleva el `id` y el durable: con uno
+    // largo, una copia que cabe por 300 bytes no cabe (A-278).
+    let copia_sin_data = flux::serialize(&guardado).unwrap().len() - guardado.data.get().len();
+    let id = "i".repeat(300);
+    let relleno = flux::MAX_MESSAGE_BYTES - 300 - (copia_sin_data - guardado.id.len() + id.len());
+    let mut justo = evento_ajeno(
+        &json!({ "x": "a".repeat(relleno - r#"{"x":""}"#.len()) }),
+        "https://schemas.internal/x/1.0.0.json",
+    );
+    justo.id = id;
+    let ack = js.publish(SUBJECT, flux::serialize(&justo).unwrap().into());
+    ack.await.unwrap().await.unwrap();
+    espera_mensajes(&js, "DLQ_PEDIDOS", 2).await;
+    let guardado = evento_guardado(&js, "DLQ_PEDIDOS", 2).await;
+    assert!(guardado.data.get().contains("omitido"));
 }
 
 /// En la sexta entrega no hay séptima. Antes: la DLQ fallaba una vez, el log decía «se

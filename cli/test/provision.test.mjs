@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nanos } from "@nats-io/transport-node";
 
-import { REQUIRE, arrancaBroker, conecta, creaDlq, creaEvt, detectarBroker, flux, vaciaBroker } from "./helpers.mjs";
+import { REQUIRE, arrancaBroker, conecta, creaEvt, detectarBroker, dormir, flux, vaciaBroker } from "./helpers.mjs";
 
 const hay = detectarBroker();
 const SUBJECT = "pedidos.pedido.v1.creado";
@@ -93,7 +93,10 @@ describe("flux provision contra NATS real", { skip: !hay.ok }, () => {
     const i = await conn.jsm.consumers.info("EVT_PEDIDOS", "correo-api__pedidos_pedido_v1_creado");
     assert.deepEqual([i.config.deliver_policy, i.num_pending], ["new", 0]);
     await conn.js.publish(SUBJECT, "{}");
-    assert.equal((await conn.jsm.consumers.info("EVT_PEDIDOS", "correo-api__pedidos_pedido_v1_creado")).num_pending, 1);
+    // El broker confirma la publicación ANTES de sumarla a lo pendiente del durable: se espera, sin aflojar el valor.
+    const pendientes = async () => (await conn.jsm.consumers.info("EVT_PEDIDOS", "correo-api__pedidos_pedido_v1_creado")).num_pending;
+    for (let i = 0; i < 100 && (await pendientes()) === 0; i++) await dormir(20);
+    assert.equal(await pendientes(), 1);
 
     const cambia = await provision([{ name: "correo-api", consumes: [SUBJECT] }]);
     assert.equal(cambia.code, 1, "un durable que ya existe no se toca: se informa");
@@ -101,9 +104,7 @@ describe("flux provision contra NATS real", { skip: !hay.ok }, () => {
   });
 
   test("activa `allow_msg_ttl` en un stream de antes sin perder un mensaje, y lo demás que difiera solo lo informa", async () => {
-    await historia(4);
-    await creaDlq(conn.jsm, "pedidos", ["dlq.pedidos.>"]);
-    for (const n of ["EVT_PEDIDOS", "DLQ_PEDIDOS"]) await conn.jsm.streams.delete(n);
+    // Se crean una sola vez: crear, borrar y volver a crear el mismo nombre sin pausa devuelve a veces los mensajes viejos (A-279).
     const base = { storage: "file", retention: "limits", discard: "old", num_replicas: 1 };
     await conn.jsm.streams.add({ ...base, name: "EVT_PEDIDOS", subjects: ["pedidos.>"], max_age: nanos(7 * 86_400_000), duplicate_window: nanos(120_000) });
     await conn.jsm.streams.add({ ...base, name: "DLQ_PEDIDOS", subjects: ["dlq.pedidos.>"], max_age: nanos(90 * 86_400_000) });

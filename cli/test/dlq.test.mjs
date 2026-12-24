@@ -5,6 +5,7 @@
 
 import { after, before, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { entradaDeRescate } from "../src/dlq-modelo.mjs";
 import { nanos } from "@nats-io/transport-node";
 
 import {
@@ -32,6 +33,22 @@ if (!hay.ok) {
   if (REQUIRE) test("hay un nats-server (FLUX_REQUIRE_BROKER=1)", () => assert.fail(hay.motivo));
   else test("flux dlq contra NATS real", { skip: hay.motivo }, () => {});
 }
+
+test("la entrada de un rescate cabe en el broker CON sus cabeceras, o se guarda sin `data` (A-278)", () => {
+  const MAX = 1_048_576;
+  const aviso = { stream: "EVT_PEDIDOS", consumidor: "facturacion-api__pedidos_pedido_v1_creado", seq: 7, entregas: 6 };
+  const evento = (n) => ({ specversion: "1.0", id: "019f0000-0000-7000-8000-000000000001", type: "com.flux.pedidos.pedido.v1.creado", dataclassification: "confidential", data: { x: "a".repeat(n) } });
+  const rescata = (n) => entradaDeRescate(aviso, { subject: "pedidos.pedido.v1.creado", data: Buffer.from(JSON.stringify(evento(n))) });
+  const mide = (e) => Buffer.byteLength(JSON.stringify(e.event));
+  const fijo = mide(rescata(0));
+
+  const justo = rescata(MAX - fijo); // el cuerpo mide 1 MiB, sin sitio para las cabeceras
+  assert.equal(justo.event.data.omitido, "data");
+  const cabe = rescata(MAX - fijo - 128 - justo.msgID.length);
+  assert.equal(cabe.event.data.omitido, undefined, "si cabe, se guarda entero");
+  const cabeceras = `NATS/1.0\r\nNats-Msg-Id: ${cabe.msgID}\r\nNats-TTL: 604800\r\n\r\n`.length;
+  assert.ok(mide(cabe) + cabeceras <= MAX);
+});
 
 describe("flux dlq contra NATS real", { skip: !hay.ok }, () => {
   let broker, conn;

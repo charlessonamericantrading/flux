@@ -5,7 +5,7 @@
  * test es un proceso— acorta `CONSUMER_DEFAULTS` antes de conectar. Las reglas y el código son los mismos.
  */
 
-import { after, afterEach, before, test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 
 import { connect as natsConnect, type NatsConnection } from "@nats-io/transport-node";
@@ -29,16 +29,14 @@ describeBroker("entrega con los plazos acortados", () => {
     return bus;
   };
 
-  before(async () => {
+  // Un broker por prueba: borrar y recrear el mismo stream sin pausa devuelve a veces los mensajes viejos (A-279).
+  beforeEach(async () => {
     broker = await startBroker(({ port, store }) => `listen: "127.0.0.1:${port}"\njetstream { store_dir: "${store}" }\n`);
     nc = await natsConnect({ servers: broker.url });
     jsm = await jetstreamManager(nc);
   });
   afterEach(async () => {
     await Promise.all(abiertos.splice(0).map((b) => b.close().catch(() => {})));
-    for await (const s of jsm.streams.list()) await jsm.streams.delete(s.config.name);
-  });
-  after(async () => {
     await nc?.close();
     await broker?.stop();
   });

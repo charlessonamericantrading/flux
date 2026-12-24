@@ -193,7 +193,11 @@ export class PullLoop {
     while (consumer && !this.#stopped) {
       let fallo: unknown;
       try {
-        const messages = await consumer.fetch({ max_messages: nextBatch(this.#avgMs), expires: PULL_DEFAULTS.expiresMs });
+        const messages = await consumer.fetch({
+          max_messages: nextBatch(this.#avgMs),
+          expires: PULL_DEFAULTS.expiresMs,
+          idle_heartbeat: PULL_DEFAULTS.heartbeatMs,
+        });
         this.#current = messages;
         if (this.#stopped) {
           messages.stop();
