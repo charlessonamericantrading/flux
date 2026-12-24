@@ -827,7 +827,7 @@ class FluxBus:
             # Va DESPUÉS de la firma a propósito: si el evento fue manipulado, su payload
             # puede validar perfectamente y aun así no ser del productor que dice.
             if self._validation.on_consume and self._validate is not None:
-                self._validate(event, subject)
+                self._validate(event, subject, "read")
             with use_context(context_from_event(event)):
                 await _run_handler(handler, event, HandlerContext(attempt, max_attempts, subject))
         except asyncio.CancelledError:
