@@ -134,6 +134,10 @@ raise PermanentError("pedido ya cancelado", code="PEDIDO_YA_CANCELADO")  # term 
 | `PERMANENT` | Falla el schema, regla de negocio, HTTP 400/403/404/422 | `term()` + DLQ inmediato |
 | `POISON` | JSON malformado, falta un atributo CloudEvents o una extensión obligatoria del perfil flux | `term()` + DLQ + alerta |
 
+Un dato que el SDK no puede poner en el sobre —un `aggregate_id` vacío, una `dataclassification` que no
+existe, un `time` que no es una fecha— falla **al publicar** con `InvalidEnvelopeInputError` y su `.code`:
+nadie recibe un evento que todos los consumidores darían por `POISON`.
+
 **Lo desconocido es RETRYABLE con presupuesto acotado: 2 entregas, no 6**
 ([04-errors.md §2.1](../specification/04-errors.md)).
 

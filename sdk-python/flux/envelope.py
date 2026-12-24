@@ -6,8 +6,9 @@ Contrato normativo: specification/01-envelope.md
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+import re
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Final, Generic, Literal, Mapping, TypeVar
 
 from .errors import PoisonError
@@ -18,6 +19,7 @@ __all__ = [
     "DlqReason",
     "FluxEvent",
     "EnvelopeError",
+    "InvalidEnvelopeInputError",
     "ALLOWED_ROOT_ATTRIBUTES",
     "REQUIRED_ATTRIBUTES",
     "REQUIRED_EXTENSIONS",
@@ -46,14 +48,88 @@ def iso_utc(value: datetime | str) -> str:
     `Z`, así que dos SDKs del mismo ecosistema producirían `time` distintos para el
     mismo instante y cualquier comparación textual entre ellos fallaría.
     """
-    if isinstance(value, str):
-        return value
-    dt = value.astimezone(timezone.utc)
-    return f"{dt:%Y-%m-%dT%H:%M:%S}.{dt.microsecond // 1000:03d}Z"
+    if isinstance(value, datetime):
+        # Sin zona no es un instante: `astimezone` tomaría la del servidor, y un `utcnow()` saldría movido.
+        canonico = None if value.utcoffset() is None else _formato_utc(value.astimezone(timezone.utc))
+    else:
+        canonico = _canonical_time(value) if isinstance(value, str) else None
+    if canonico is None:
+        raise InvalidEnvelopeInputError(
+            "`time` debe ser un instante con zona horaria: un `datetime` con `tzinfo` o un texto RFC 3339 "
+            "(`2026-08-20T10:41:07.318Z`) — 01-envelope.md §2.2",
+            code="WRONG_ATTRIBUTE_TYPE",
+        )
+    return canonico
+
+
+_INSTANTE: Final = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):(\d{2}))",
+    re.ASCII,
+)
+
+
+def _formato_utc(dt: datetime) -> str:
+    # `%Y` no rellena con ceros los años de menos de cuatro cifras en todos los sistemas.
+    return f"{dt.year:04d}-{dt:%m-%dT%H:%M:%S}.{dt.microsecond // 1000:03d}Z"
+
+
+def _canonical_time(texto: str) -> str | None:
+    """
+    `texto` con 3 decimales y `Z`, o `None` si no es un instante — 01-envelope.md §2.2.
+
+    Copiarlo tal cual dejaría salir otros bytes para el mismo instante, o un «ayer».
+    """
+    m = _INSTANTE.fullmatch(texto)
+    if m is None:
+        return None
+    decimales, signo, dh, dm = m.groups()[6:]
+    desfase = timedelta()
+    if signo is not None:
+        if int(dh) > 23 or int(dm) > 59:
+            return None
+        desfase = timedelta(hours=int(dh), minutes=int(dm)) * (-1 if signo == "-" else 1)
+    try:
+        # Los decimales de más de tres se truncan, no se redondean.
+        dt = datetime(*map(int, m.groups()[:6]), int(f"{decimales or ''}000"[:3]) * 1000)
+        return _formato_utc(dt - desfase)
+    except (ValueError, OverflowError):
+        return None
 
 
 def now_iso() -> str:
     return iso_utc(datetime.now(timezone.utc))
+
+
+@dataclass(frozen=True)
+class _Received:
+    """
+    El mensaje del que salió un evento. De ahí se copia `data` al verificar su firma y al guardarlo en la
+    DLQ: `json.loads` + `json.dumps` convierte `4995.00` en `4995.0`, que son otros bytes — 01-envelope.md §2.5.
+    """
+
+    text: str
+    #: El `data` que se leyó de `text`: si el evento lleva ya otro, el texto no vale.
+    data: Any
+
+    def data_text(self) -> str:
+        """El texto del miembro `data`. Si se repite, el último: el mismo que elige `json.loads`."""
+        leer = json.JSONDecoder().raw_decode
+        texto = ""
+        i = _saltar(self.text, self.text.index("{") + 1)
+        while self.text[i] != "}":
+            clave, i = leer(self.text, i)
+            inicio = _saltar(self.text, i)
+            _, i = leer(self.text, inicio)
+            if clave == "data":
+                texto = self.text[inicio:i]
+            i = _saltar(self.text, i)
+        return texto
+
+
+def _saltar(texto: str, i: int) -> int:
+    while texto[i] in " \t\n\r,:":
+        i += 1
+    return i
 
 
 @dataclass(frozen=True)
@@ -108,6 +184,9 @@ class FluxEvent(Generic[T]):
     dlqconsumer: str | None = None
     dlqerror: str | None = None
     dlqtime: str | None = None
+
+    #: Solo en un evento recibido; no es un atributo del sobre.
+    _received: _Received | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -236,6 +315,14 @@ class EnvelopeError(ValueError):
     pass
 
 
+class InvalidEnvelopeInputError(EnvelopeError):
+    """Un atributo del evento que se construye falta, está vacío o no vale; `code` dice cuál de los tres."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 # ─── Construcción ────────────────────────────────────────────────────────────
 
 
@@ -270,13 +357,33 @@ def build_event(
             "añadir campos sin romper el contrato"
         )
 
+    event_type = subject_to_type(subject)
+    # Lo que un consumidor rechazaría como POISON se rechaza aquí, en quien se ha equivocado.
+    if not isinstance(dataclassification, str) or dataclassification not in VALID_CLASSIFICATIONS:
+        raise InvalidEnvelopeInputError(
+            f"`dataclassification` debe ser uno de {', '.join(sorted(VALID_CLASSIFICATIONS))}",
+            code="INVALID_DATACLASSIFICATION",
+        )
+    for nombre, valor, code in (
+        ("id", id, "MISSING_REQUIRED_ATTRIBUTE"),
+        ("source", source, "MISSING_REQUIRED_ATTRIBUTE"),
+        ("dataschema", dataschema, "MISSING_REQUIRED_ATTRIBUTE"),
+        ("correlationid", correlationid, "MISSING_REQUIRED_EXTENSION"),
+        ("tenantid", tenantid, "MISSING_REQUIRED_EXTENSION"),
+        ("producerversion", producerversion, "MISSING_REQUIRED_EXTENSION"),
+    ):
+        if not isinstance(valor, str) or valor == "":
+            raise InvalidEnvelopeInputError(
+                f"`{nombre}` es obligatorio, y debe ser una cadena no vacía (01-envelope.md §5)", code=code
+            )
+
     # Por convención, la clave de partición es el id del agregado — 01-envelope.md §3.2.
     partition = partitionkey if partitionkey is not None else aggregate_id
 
     return FluxEvent(
         id=id,
         source=source,
-        type=subject_to_type(subject),
+        type=event_type,
         time=iso_utc(time) if time is not None else now_iso(),
         dataschema=dataschema,
         subject=aggregate_id,
@@ -292,14 +399,24 @@ def build_event(
     )
 
 
-def serialize(event: FluxEvent[Any], limit: int = MAX_MESSAGE_BYTES) -> bytes:
-    """Serializa el evento y aplica el límite de tamaño — 01-envelope.md §6."""
+def _to_json(event: FluxEvent[Any]) -> str:
     # separators sin espacios y ensure_ascii=False para producir byte a byte lo mismo
     # que `JSON.stringify` del SDK de Node: un envelope con acentos no debe medir
     # distinto según el lenguaje que lo emitió.
-    payload = json.dumps(
-        event.to_dict(), separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    ).encode("utf-8")
+    def dumps(valor: Any) -> str:
+        return json.dumps(valor, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+    sobre = event.to_dict()
+    recibido = event._received
+    if recibido is None or recibido.data is not event.data:
+        return dumps(sobre)
+    del sobre["data"]
+    return f'{dumps(sobre)[:-1]},"data":{recibido.data_text()}}}'
+
+
+def serialize(event: FluxEvent[Any], limit: int = MAX_MESSAGE_BYTES) -> bytes:
+    """Serializa el evento y aplica el límite de tamaño — 01-envelope.md §6."""
+    payload = _to_json(event).encode("utf-8")
 
     if len(payload) > limit:
         # Fallar aquí y no en el broker: el mensaje del broker no dice qué hacer.
@@ -329,8 +446,10 @@ def parse_event(payload: bytes | bytearray | memoryview | str) -> FluxEvent[Any]
     llega al handler (04-errors.md §1.3).
     """
     try:
+        # UTF-8 y nada más: con bytes, `json.loads` adivina UTF-16 y se come una marca de orden de bytes.
+        texto = payload if isinstance(payload, str) else bytes(payload).decode("utf-8")
         # `NaN` e `Infinity` no son JSON: `json.loads` los acepta y luego no se pueden volver a escribir.
-        raw = json.loads(payload, parse_constant=_no_es_json)
+        raw = json.loads(texto, parse_constant=_no_es_json)
     except Exception as cause:
         raise PoisonError(
             "el cuerpo del mensaje no es JSON válido",
@@ -409,7 +528,7 @@ def parse_event(payload: bytes | bytearray | memoryview | str) -> FluxEvent[Any]
             code="UNKNOWN_ROOT_ATTRIBUTE",
         )
 
-    return FluxEvent(**raw)
+    return FluxEvent(**raw, _received=_Received(texto, raw["data"]))
 
 
 # ─── DLQ ─────────────────────────────────────────────────────────────────────

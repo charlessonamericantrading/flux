@@ -29,6 +29,7 @@ from .envelope import (
     DataClassification,
     DlqReason,
     EnvelopeError,
+    InvalidEnvelopeInputError,
     FluxEvent,
     build_event,
     parse_event,
@@ -180,6 +181,7 @@ __all__ = [
     "to_dlq_event",
     "strip_dlq_extensions",
     "EnvelopeError",
+    "InvalidEnvelopeInputError",
     "ALLOWED_ROOT_ATTRIBUTES",
     # protocolo
     "CONSUMER_DEFAULTS",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import replace
 
 import pytest
@@ -180,14 +181,15 @@ def test_un_evento_ajeno_que_no_cabe_se_guarda_sin_data(max_payload, data):
     asyncio.run(caso())
 
 
-def test_un_data_que_no_se_puede_volver_a_escribir_no_atasca_la_dlq():
+def test_un_data_que_no_se_puede_volver_a_escribir_se_guarda_como_llego():
     async def caso():
         async with servidor() as srv, bus(srv) as b, crudo(srv) as nc:
             await b.subscribe(SUBJECT, _falla)
-            await nc.jetstream().publish(SUBJECT, _ajeno("MARCA").replace(b"MARCA", b"\\ud800"))
+            enviado = _ajeno("MARCA").replace(b"MARCA", b"\\ud800")
+            await nc.jetstream().publish(SUBJECT, enviado)
             await espera_mensajes(nc, DLQ_STREAM)
             (copia,) = await mensajes(nc, DLQ_STREAM)
-            assert cuerpo(copia)["data"]["omitido"] == "data"
+            assert copia.data.endswith(b',"data":{"x":"\\ud800"}}') and enviado.endswith(b'{"x":"\\ud800"}}')
 
     asyncio.run(caso())
 
@@ -229,3 +231,46 @@ def test_nan_es_poison():
 )
 def test_dlqerror_se_corta_en_bytes_sin_partir_caracteres(texto, queda):
     assert _truncate_utf8(texto, 1024) == queda
+
+
+def test_un_evento_firmado_por_otro_lenguaje_llega_a_la_dlq_con_los_mismos_bytes():
+    """A-296: otro SDK escribe `4995.00`. Python lo reescribía: firma inválida y otros bytes en la DLQ."""
+    pytest.importorskip("cryptography", reason="necesita flux-sdk[signing]")
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    from flux.signing import SigningOptions, _b64url, generate_key_pair
+
+    par = generate_key_pair()
+    clave = load_pem_private_key(par.private_key_pem.encode(), password=None)
+    data = '{"precio":4995.00,"b":1,"10":1E5,"cero":-0.0,"barra":"\\/"}'
+
+    def firmado(ident: str, enviado: str) -> bytes:
+        sobre = serialize(
+            replace(
+                build_event(
+                    subject=SUBJECT, data={}, id=ident, source="/test/pedidos-api",
+                    producerversion="1.0.0", tenantid="system", dataclassification="internal",
+                    dataschema="https://schemas.internal/x/1.0.0.json", correlationid=ident,
+                ),
+                signkeyid="pedidos-api-1",
+            )
+        ).decode()[: -len(',"data":{}}')]
+        firma = _b64url(clave.sign(f'{sobre},"data":{data}}}'.encode()))
+        return f'{sobre},"signature":"{firma}","data":{enviado}}}'.encode()
+
+    async def caso():
+        opciones = SigningOptions(public_keys={"pedidos-api-1": par.public_key_pem}, verify="require")
+        async with servidor() as srv, bus(srv, signing=opciones) as b, crudo(srv) as nc:
+            await b.subscribe(SUBJECT, _falla)
+            original = firmado("e-1", data)
+            await nc.jetstream().publish(SUBJECT, original)
+            await espera_mensajes(nc, DLQ_STREAM, 1)
+            await nc.jetstream().publish(SUBJECT, firmado("e-2", data.replace("4995.00", "4995.0")))
+            await espera_mensajes(nc, DLQ_STREAM, 2)
+            bueno, malo = await mensajes(nc, DLQ_STREAM)
+            assert cuerpo(bueno)["dlqreason"] == "permanent"
+            assert cuerpo(malo)["dlqreason"] == "poison"
+            sin_dlq = re.sub(r'"dlqreason".*?"dlqtime":"[^"]*",', "", bueno.data.decode())
+            assert sin_dlq.encode() == original, "sin las dlq*, el original byte a byte"
+
+    asyncio.run(caso())
