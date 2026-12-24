@@ -114,6 +114,7 @@ pub mod metrics;
 pub mod protocol;
 mod pull;
 pub mod security;
+mod user_code;
 
 /// Estado replicado — **extensión OPCIONAL** de v1.1 (capacidad `state`): `put`, `delete`,
 /// `get` y `watch` sobre el valor **actual** de un agregado — `specification/10-state.md`.
