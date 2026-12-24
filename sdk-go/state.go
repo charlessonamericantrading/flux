@@ -39,6 +39,7 @@ type stateConfig struct {
 	classification DataClassification
 	when           time.Time
 	onSynced       func()
+	replica        *int
 }
 
 // StateOption ajusta una llamada de `State`. Cada opción vale para unas llamadas y las demás la ignoran.
@@ -62,6 +63,16 @@ func WithStateClassification(c DataClassification) StateOption {
 func WithStateTime(t time.Time) StateOption {
 	return func(c *stateConfig) { c.when = t }
 }
+
+// WithReplica da a ESTA copia del servicio su propio durable (`…__R<n>`, de 0 a 999): la necesita cada copia que guarda
+// su propia réplica, porque las que comparten el nombre se REPARTEN las claves (10-state.md §5.2). Las que escriben en
+// una base de datos común NO lo ponen. Solo `Watch`.
+func WithReplica(n int) StateOption {
+	return func(c *stateConfig) { c.replica = &n }
+}
+
+// Cada cuánto se pregunta por el consumidor mientras no se esté sincronizado.
+const syncPollEvery = 2 * time.Second
 
 // WithOnSynced se invoca UNA vez por `Watch` —no una por reconexión, ni de nuevo tras un `flux state resync`— cuando el
 // handler ya ha procesado todo lo que había pendiente al abrirlo: la señal de «mi réplica local ya puede contestar
@@ -737,6 +748,25 @@ type syncTracker struct {
 	sawLast  bool
 }
 
+func (t *syncTracker) isDone() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.done
+}
+
+// nothingPending: el consumidor no tiene nada pendiente. Con un handler propio en curso todavía no vale.
+func (t *syncTracker) nothingPending() {
+	t.mu.Lock()
+	fire := !t.done && t.inflight == 0
+	if fire {
+		t.done = true
+	}
+	t.mu.Unlock()
+	if fire {
+		t.fire()
+	}
+}
+
 // immediate: al abrir, nada pendiente.
 func (t *syncTracker) immediate() {
 	t.mu.Lock()
@@ -851,6 +881,13 @@ func (s *State) Watch(ctx context.Context, contract string, handler StateHandler
 		return nil, err
 	}
 	label, _ := StateDurableName(o.Service, c.Contract, "")
+	if r := cfg.replica; r != nil {
+		if *r < 0 || *r > StateReplicaMax {
+			return nil, fmt.Errorf("flux: WithReplica(%d): debe ser un entero de 0 a %d, distinto en cada copia del servicio "+
+				"(10-state.md §5.2)", *r, StateReplicaMax)
+		}
+		durable += fmt.Sprintf("__R%d", *r)
+	}
 	filter, _ := StateFilterSubject(c.Contract, tenant)
 	fire := func() {
 		if cfg.onSynced != nil {
@@ -933,6 +970,27 @@ func (s *State) Watch(ctx context.Context, contract string, handler StateHandler
 			},
 			func(n uint64) { s.notePending(w, int(n)) },
 			func(err error) { s.bus.logf(slog.LevelWarn, "no se pudo sondear num_pending de %s: %v", durable, err) })
+	}
+	if cfg.onSynced != nil {
+		// Si lo pendiente lo termina OTRA copia, a esta no le llegará ninguna entrega con `pending == 0` (A-272).
+		go func() {
+			t := time.NewTicker(syncPollEvery)
+			defer t.Stop()
+			for !w.sync.isDone() {
+				select {
+				case <-p.stopped:
+					return
+				case <-t.C:
+				}
+				ictx, icancel := context.WithTimeout(context.Background(), apiTimeout)
+				// Un handle nuevo cada vez: `Info` del compartido lo escribiría mientras el sondeo de métricas lo lee.
+				i, err := s.bus.js.Consumer(ictx, stream, durable)
+				icancel()
+				if err == nil && i.CachedInfo().NumPending == 0 && i.CachedInfo().NumAckPending == 0 {
+					w.sync.nothingPending()
+				}
+			}
+		}()
 	}
 	s.mu.Lock()
 	s.watches[sub] = struct{}{}

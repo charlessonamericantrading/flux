@@ -283,6 +283,9 @@ func StateDurableName(service, contract, tenantID string) (string, error) {
 	return base + "__" + flat(tenantID, "-", "_"), nil
 }
 
+// StateReplicaMax es el mayor número de copia de `WithReplica`.
+const StateReplicaMax = 999
+
 // StateFilterSubject es `state.<dom>.<agr>.v<M>.<tenant>.*`, o `….*.*` sin tenant.
 func StateFilterSubject(contract, tenantID string) (string, error) {
 	c, err := ParseStateContract(contract)

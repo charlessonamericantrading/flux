@@ -837,3 +837,70 @@ func TestF_CloseDevuelveLoPedidoSinEmpezar(t *testing.T) {
 		t.Errorf("la copia que se cerraba empezó %d", primera.Load())
 	}
 }
+
+// ─── G. Copias de estado y foto completa ─────────────────────────────────────
+
+func pon(t *testing.T, bus *Bus, clave string) {
+	t.Helper()
+	if _, err := bus.State().Put(context.Background(), contratoCli, clave, map[string]any{"clienteId": clave, "nombre": "n", "aggregateVersion": 1}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func observa(t *testing.T, bus *Bus, h StateHandler, opts ...StateOption) *StateSubscription {
+	t.Helper()
+	w, err := bus.State().Watch(context.Background(), contratoCli, h, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func TestG_CadaCopiaConReplicaRecibeLaFotoEntera(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	streamDeEstado(t, js)
+	dueno, _ := conecta(t, b.URL, "clientes-api", nil)
+	for i := 0; i < 6; i++ {
+		pon(t, dueno, fmt.Sprintf("cli-%d", i))
+	}
+	var a, z atomic.Int32
+	cuentaEstado := func(n *atomic.Int32) StateHandler {
+		return func(context.Context, StateEntry, StateDelivery) error { n.Add(1); return nil }
+	}
+	copia0, _ := conecta(t, b.URL, "tienda-web", nil)
+	copia1, _ := conecta(t, b.URL, "tienda-web", nil)
+	w0 := observa(t, copia0, cuentaEstado(&a), WithReplica(0))
+	w1 := observa(t, copia1, cuentaEstado(&z), WithReplica(1))
+	if w0.Durable != "tienda-web__state_clientes_cliente_v1__acme__R0" || w1.Durable != "tienda-web__state_clientes_cliente_v1__acme__R1" {
+		t.Fatalf("durables %q y %q", w0.Durable, w1.Durable)
+	}
+	esperaHasta(t, 10*time.Second, "6 en cada copia", func() bool { return a.Load() == 6 && z.Load() == 6 })
+	for _, n := range []int{-1, 1000} {
+		if _, err := copia0.State().Watch(context.Background(), contratoCli, cuentaEstado(&a), WithReplica(n)); err == nil {
+			t.Errorf("WithReplica(%d) aceptado", n)
+		}
+	}
+}
+
+func TestG_OnSyncedCuandoLoPendienteLoTieneOtraCopia(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	streamDeEstado(t, js)
+	dueno, _ := conecta(t, b.URL, "clientes-api", nil)
+	pon(t, dueno, "cli-1")
+	vieja, _ := conecta(t, b.URL, "tienda-web", nil)
+	suelta := make(chan struct{})
+	var dentro, listaVieja, listaNueva atomic.Int32
+	observa(t, vieja, func(context.Context, StateEntry, StateDelivery) error { dentro.Add(1); <-suelta; return nil },
+		WithOnSynced(func() { listaVieja.Add(1) }))
+	esperaHasta(t, 10*time.Second, "la vieja trabaja", func() bool { return dentro.Load() == 1 })
+	nueva, _ := conecta(t, b.URL, "tienda-web", nil)
+	observa(t, nueva, func(context.Context, StateEntry, StateDelivery) error { return nil }, WithOnSynced(func() { listaNueva.Add(1) }))
+	time.Sleep(3 * time.Second)
+	if listaNueva.Load() != 0 || listaVieja.Load() != 0 {
+		t.Fatal("onSynced con un valor aún sin confirmar")
+	}
+	close(suelta)
+	esperaHasta(t, 10*time.Second, "las dos sincronizadas", func() bool { return listaNueva.Load() == 1 && listaVieja.Load() == 1 })
+}
