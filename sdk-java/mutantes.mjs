@@ -94,7 +94,7 @@ const MUTANTES = [
   { id: "rpc-excepcion-ancha", que: "aceptar como «petición ilegible» cualquier error con tenantid system: una respuesta hostil escapa de la comprobación 4",
     archivo: "FluxRpc.java", de: "return isError && \"system\".equals(event.tenantid()) && event.id() != null && event.id().equals(event.correlationid());", a: "return isError && \"system\".equals(event.tenantid());", pruebas: ["StateUnitTest#errorDeUnaPeticionIlegible", "RpcIntegrationTest#laExcepcionEsEstrecha"] },
   { id: "rpc-parada-sin-esperar", que: "no esperar a los handlers en vuelo al parar: se pierde lo que se atiende",
-    archivo: "FluxRpc.java", de: "while (inFlight.get() > 0) {", a: "while (false) {", pruebas: ["RpcIntegrationTest#paradaOrdenada"] },
+    archivo: "FluxRpc.java", de: "while (inFlight.get() > 0) {", a: "while (inFlight.get() < 0) {", pruebas: ["RpcIntegrationTest#paradaOrdenada"] },
   { id: "rpc-ventana-sin-require", que: "aplicar la ventana de 300 s aunque la firma no esté en `require`: rechaza peticiones legítimas de un reloj desajustado",
     archivo: "FluxRpc.java", de: "if (o.signing != null && o.signing.verifyMode() == Signing.VerificationMode.REQUIRE) {", a: "if (true) {", pruebas: ["RpcIntegrationTest#sinRequireNoHayVentana"] },
   { id: "rpc-limpieza-de-la-libreria", que: "dejar la limpieza de peticiones de la librería en 5 s: una llamada de más de 5 s da RPC_UNAVAILABLE (la misma CancellationException que un `no responders`, A-203)",
