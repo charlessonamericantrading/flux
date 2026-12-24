@@ -7,6 +7,7 @@ namespace Flux\State;
 use Flux\Classifier;
 use Flux\ConnectOptions;
 use Flux\ConsumerConfigMismatchException;
+use Flux\ConsumerReopen;
 use Flux\DlqStore;
 use Flux\Envelope;
 use Flux\ErrorClass;
@@ -30,7 +31,6 @@ use Flux\StateSubjectMismatchException;
 use Flux\TenantIsolation;
 use Flux\TenantIsolationException;
 use Flux\Transport\Ack;
-use Flux\Transport\ConsumerGoneException;
 use Flux\Transport\RawMessage;
 use Flux\Transport\StateTransport;
 use Flux\Validation\SchemaNotFoundError;
@@ -60,8 +60,6 @@ final class StateClient
 {
     private const DIRECT_GET_TIMEOUT_MS = 5_000;
     /** Cuánto espera un `watch` entre reintentos de reabrir su durable: 100 ms … 5 s. */
-    private const REOPEN_MIN_MS = 100;
-    private const REOPEN_MAX_MS = 5_000;
 
     /** @var list<StateWatch> */
     private array $watches = [];
@@ -356,6 +354,12 @@ final class StateClient
         $this->t()->assertPullAllowed($stream, $durable);
 
         $sync = new SyncTracker($this->syncedCallback($onSynced));
+        $reopen = new ConsumerReopen($durable, "el watch de state.{$c->name}", function () use ($stream, $durable, $requested): void {
+            $info = $this->t()->consumerInfo($stream, $durable)
+                ?? throw new \RuntimeException("el consumidor {$durable} no existe todavía (`consumer not found`)");
+            $this->assertConfigHonored($durable, $requested, $info['config']);
+            $this->t()->assertPullAllowed($stream, $durable);
+        }, $this->options->logger);
         $w = new StateWatch(
             contract: $c->name,
             tenantId: $tenant,
@@ -366,6 +370,7 @@ final class StateClient
             handler: \Closure::fromCallable($handler),
             sync: $sync,
             requested: $requested,
+            reopen: $reopen,
         );
         // Stream vacío, o durable al día: `onSynced` de INMEDIATO, antes de entregar nada y aunque no llegue ninguna entrada después. Esperar a
         // una que quizá no llegue nunca dejaría al servicio «sincronizando» para siempre (10-state.md §5.5, punto 2). `num_ack_pending`
@@ -390,27 +395,14 @@ final class StateClient
             if (!$w->active) {
                 continue;
             }
-            if ($w->reopening && !$this->reopen($w)) {
+            if (!$w->reopen->ready()) {
                 continue;
             }
             try {
                 $messages = $this->t()->fetch($w->stream, $w->durable, 1, $sliceMs);
-            } catch (ConsumerGoneException) {
-                // El durable se borró bajo el watch (`flux state resync`): es «reabre cuando exista de nuevo», no un fallo ni el final del
-                // watch. Un pull a un consumidor que no existe NO es «no hay mensajes»: tratarlo como ocioso dejaría el watch parado y sano.
-                $w->reopening = true;
-                $w->reopenAttempt = 0;
-                $w->nextReopenAt = 0.0;
-                $this->options->logger?->warning(
-                    "[flux] el durable {$w->durable} se borró con el watch de {$w->subjectLabel} abierto (¿`flux state resync`?): se vuelve a abrir "
-                    . 'el consumo cuando exista de nuevo.'
-                );
-
-                continue;
+                $w->reopen->ok();
             } catch (\Throwable $e) {
-                $this->options->logger?->warning("[flux] fallo al recibir de {$w->subjectLabel}: " . $e->getMessage());
-                // Sin esta pausa, un fallo que no espera (la conexión caída) haría girar el bucle a toda velocidad.
-                usleep(200_000);
+                $w->reopen->lost($e);
 
                 continue;
             }
@@ -457,81 +449,12 @@ final class StateClient
      * que el durable exista —`flux state resync` lo recrea a continuación—. Comprueba la configuración como al abrir: un durable recreado con
      * otro filtro entregaría las claves de otro tenant sin ningún error, y ese no se consume. **No necesita `CONSUMER.CREATE`.**
      */
-    private function reopen(StateWatch $w): bool
-    {
-        if (microtime(true) < $w->nextReopenAt) {
-            usleep(10_000);
-
-            return false;
-        }
-        $w->reopenAttempt++;
-        $failure = $this->checkDurable($w);
-        if ($failure !== null) {
-            // Se avisa la primera vez, cada 10 intentos y SIEMPRE que la causa cambia (un durable recreado con otra configuración no es «aún
-            // no existe»).
-            $reason = $failure->getMessage();
-            if ($w->reopenAttempt === 1 || $w->reopenAttempt % 10 === 0 || $reason !== $w->lastReopenReason) {
-                $this->options->logger?->warning(
-                    "[flux] no se pudo reabrir el consumo de {$w->durable} (intento {$w->reopenAttempt}): {$reason}. Se reintenta."
-                );
-                $w->lastReopenReason = $reason;
-            }
-            $ms = min(self::REOPEN_MAX_MS, self::REOPEN_MIN_MS * (2 ** min($w->reopenAttempt - 1, 6)));
-            $w->nextReopenAt = microtime(true) + $ms / 1000;
-
-            return false;
-        }
-        $this->options->logger?->warning("[flux] consumo de {$w->durable} reabierto (intento {$w->reopenAttempt}): se entregará la foto otra vez.");
-        $w->reopening = false;
-        $w->lastConsumerSeq = null;
-
-        return true;
-    }
-
-    /** ¿Sigue siendo el durable el que se pidió? `null` si sí; el motivo si no existe, tiene otra configuración o ya no se puede pedir de él. */
-    private function checkDurable(StateWatch $w): ?\Throwable
-    {
-        try {
-            $info = $this->t()->consumerInfo($w->stream, $w->durable);
-            if ($info === null) {
-                return new \RuntimeException("el consumidor {$w->durable} no existe todavía (`consumer not found`)");
-            }
-            $this->assertConfigHonored($w->durable, $w->requested, $info['config']);
-            $this->t()->assertPullAllowed($w->stream, $w->durable);
-        } catch (\Throwable $e) {
-            return $e;
-        }
-
-        return null;
-    }
-
     // ─── despacho de una entrada ──────────────────────────────────────────────
 
     private function dispatch(StateWatch $w, RawMessage $m): void
     {
-        // Un durable borrado y recreado entre dos pulls (`flux state resync` rápido) no da ningún error: el siguiente pull encuentra uno nuevo y
-        // entrega su foto. Se nota porque la secuencia del consumidor no crece. Antes de entregar nada de él se comprueba que sigue siendo el
-        // pedido: recreado con otro filtro entregaría las claves de otro tenant sin un solo error, y a ese no se le entrega.
-        $cseq = Ack::consumerSequence($m->replyTo);
-        if ($cseq !== null) {
-            if ($w->lastConsumerSeq !== null && $cseq <= $w->lastConsumerSeq) {
-                $failure = $this->checkDurable($w);
-                if ($failure !== null) {
-                    $w->reopening = true;
-                    $w->reopenAttempt = 1;
-                    $w->nextReopenAt = microtime(true) + self::REOPEN_MIN_MS / 1000;
-                    $w->lastReopenReason = $failure->getMessage();
-                    $w->lastConsumerSeq = null;
-                    $this->options->logger?->warning(
-                        "[flux] no se pudo reabrir el consumo de {$w->durable} (intento 1): el durable se recreó y {$failure->getMessage()}. "
-                        . 'No se entrega nada de él; se reintenta.'
-                    );
-
-                    return; // sin ack ni term: no es de este watch
-                }
-                $this->options->logger?->warning("[flux] el durable {$w->durable} se recreó con el watch abierto: se entrega la foto otra vez.");
-            }
-            $w->lastConsumerSeq = $cseq;
+        if (!$w->reopen->accepts(Ack::consumerSequence($m->replyTo))) {
+            return; // sin ack ni term: no es de este watch
         }
 
         $pending = Ack::pending($m->replyTo);

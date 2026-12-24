@@ -14,17 +14,6 @@ final class StateWatch
 {
     public bool $active = true;
     /** El durable se borró bajo el watch (`flux state resync`): se reabre el consumo cuando exista de nuevo. */
-    public bool $reopening = false;
-    public int $reopenAttempt = 0;
-    public float $nextReopenAt = 0.0;
-    public string $lastReopenReason = '';
-    /** La secuencia de consumidor de la última entrega: si una nueva no es mayor, el durable se recreó (`Ack::consumerSequence`). */
-    public ?int $lastConsumerSeq = null;
-
-    /**
-     * @param \Closure(StateEntry,StateHandlerContext):void $handler
-     * @param array<string,mixed> $requested la configuración pedida del durable, para comprobarla al reabrir
-     */
     public function __construct(
         public readonly string $contract,
         public readonly ?string $tenantId,
@@ -37,6 +26,7 @@ final class StateWatch
         public readonly \Closure $handler,
         public readonly SyncTracker $sync,
         public readonly array $requested,
+        public readonly \Flux\ConsumerReopen $reopen,
     ) {
     }
 

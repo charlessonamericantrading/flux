@@ -515,6 +515,16 @@ final class FluxBus
             // en la mayoría de aplicaciones PHP con inyección de dependencias.
             handler: \Closure::fromCallable($handler),
             tenantId: $tenantFilter,
+            reopen: new ConsumerReopen($durable, "la suscripción a {$subject}", function () use ($stream, $durable, $requested): void {
+                if (!$this->transport instanceof Transport\StateTransport) {
+                    return;
+                }
+                $info = $this->transport->consumerInfo($stream, $durable)
+                    ?? throw new \RuntimeException("el consumidor {$durable} no existe todavía (`consumer not found`)");
+                // Uno recreado con otro filtro entregaría lo que no se pidió, sin ningún error.
+                $this->assertConfigHonored($durable, $requested, $info['config']);
+                $this->transport->assertPullAllowed($stream, $durable);
+            }, $this->options->logger),
         );
 
         $this->subscriptions[] = $subscription;
@@ -679,31 +689,33 @@ final class FluxBus
                 // precisamente cuando esta métrica importa.
                 $this->pollConsumerPending($subscription);
 
+                $reopen = $subscription->reopen;
+                if ($reopen !== null && !$reopen->ready()) {
+                    continue;
+                }
+
                 try {
-                    // batch = 1 no es una limitación: es la consecuencia de procesar los
-                    // mensajes en serie. Con batch = N, los N-1 que esperan turno gastan su
-                    // `ack_wait` sin que nadie emita WIP por ellos y JetStream los reentrega
-                    // mientras el primero sigue en el handler — justo la ejecución
-                    // concurrente que 03-delivery.md §2.1 obliga a evitar. En PHP esto es
-                    // además ineludible: no hay forma de emitir WIP en paralelo.
+                    // UNO: es lo único que cabe (03-delivery.md §2.3). `ack_wait` corre desde que el mensaje sale del
+                    // broker y PHP no puede mandar `WIP` mientras un handler corre: lo que esperase turno detrás de un
+                    // handler de pronto lento se reentregaría y se ejecutaría dos veces (A-264).
                     $messages = $this->transport->fetch(
                         $subscription->stream,
                         $subscription->durable,
                         1,
                         $sliceMs,
                     );
+                    $reopen?->ok();
                 } catch (\Throwable $e) {
-                    // Fallo transitorio del broker o de la conexión. No mata el bucle.
-                    $this->log('warning', "[flux] fallo al recibir de {$subscription->subject}: "
-                        . $e->getMessage());
-                    // Un fallo que no espera (un consumidor borrado, la conexión caída) haría girar el bucle a toda velocidad y llenaría el
-                    // log: una pausa corta, que `shouldStop` ve en la vuelta siguiente.
-                    usleep(200_000);
+                    // Ni mata el bucle ni se calla: se vuelve a abrir, con espera creciente.
+                    $reopen?->lost($e);
                     continue;
                 }
 
                 foreach ($messages as $message) {
                     $gotSomething = true;
+                    if ($reopen !== null && !$reopen->accepts(Ack::consumerSequence($message->replyTo))) {
+                        continue; // sin ack ni term: no es de esta suscripción
+                    }
                     try {
                         $this->dispatch($subscription, $message);
                     } catch (\Throwable $e) {
