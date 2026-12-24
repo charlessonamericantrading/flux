@@ -28,6 +28,7 @@ final class SocketTransport implements StateTransport
 {
     /** Un timeout por defecto para las peticiones de la API de JetStream (el broker contesta en milisegundos o no contesta). */
     private const API_TIMEOUT_MS = 5_000;
+    private const MAX_PULL_MS = 5_000;
     private const STREAM_NOT_FOUND = 10059;
     private const CONSUMER_NOT_FOUND = 10014;
 
@@ -410,7 +411,23 @@ final class SocketTransport implements StateTransport
      * normal. `expires` se fija por debajo de la espera para que sea **el servidor** quien termine el pull (`408`), y no quede una petición
      * viva entregando después a un buzón que ya nadie lee.
      */
+    /**
+     * Un pull que coincide con el borrado del durable no lo contesta nadie: ninguno dura más de `MAX_PULL_MS`, y se vuelve a
+     * pedir hasta agotar `$timeoutMs` (03-delivery.md §2.3, A-285).
+     */
     public function fetch(string $stream, string $durable, int $batch, int $timeoutMs): array
+    {
+        $deadline = microtime(true) + $timeoutMs / 1000;
+        do {
+            $messages = $this->pull($stream, $durable, $batch, min($timeoutMs, self::MAX_PULL_MS));
+            $timeoutMs = (int) (($deadline - microtime(true)) * 1000);
+        } while ($messages === [] && $timeoutMs >= 250);
+
+        return $messages;
+    }
+
+    /** @return list<RawMessage> */
+    private function pull(string $stream, string $durable, int $batch, int $timeoutMs): array
     {
         $subject = '$JS.API.CONSUMER.MSG.NEXT.' . $stream . '.' . $durable;
         $expiresMs = max(100, $timeoutMs - 150);

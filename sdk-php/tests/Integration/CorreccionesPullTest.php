@@ -81,4 +81,23 @@ final class CorreccionesPullTest extends CorreccionesTestCase
 
         self::assertSame(1, $vistos, implode(' | ', $this->logger->messages()));
     }
+
+    /** A-285: un pull sin respuesta se da por perdido pronto, aunque `idleTimeoutMs` sea grande. Se mira en el cable. */
+    public function testNingunPullDuraMasDeCincoSegundos(): void
+    {
+        $bus = $this->bus('facturacion-api');
+        $bus->subscribe(self::SUBJECT, static function (): void {});
+        $cable = $this->ops->connection();
+        $sid = $cable->subscribe('$JS.API.CONSUMER.MSG.NEXT.>');
+        $cable->flush();
+
+        $bus->run(maxSeconds: 1, idleTimeoutMs: 11_000);
+
+        $expires = [];
+        while (($m = $cable->nextMessage($sid, 200)) !== null) {
+            $expires[] = json_decode($m->payload, true)['expires'] / 1e9;
+        }
+        self::assertGreaterThanOrEqual(3, count($expires), 'se vuelve a pedir: ' . json_encode($expires));
+        self::assertLessThanOrEqual(5.0, max($expires), json_encode($expires));
+    }
 }
