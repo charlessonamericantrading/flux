@@ -946,10 +946,6 @@ export class FluxBus {
           subject,
         }),
       );
-      m.ack();
-      // Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
-      this.#metrics.eventConsumed(subject, label, avisoFirma ? "invalid_signature" : "ok");
-      this.#metrics.handlerDuration(subject, label, (Date.now() - inicio) / 1000);
     } catch (e) {
       const c = this.#classify(e);
       const message = e instanceof Error ? e.message : String(e);
@@ -1012,7 +1008,14 @@ export class FluxBus {
         `[flux] DLQ (${reason}) ${c.code} en ${subject} tras ${attempt} intento(s): ${message}`,
       );
       m.term();
+      return;
     }
+    // Fuera del `try`: el handler ya hizo su trabajo, y ni un ACK que no sale ni una métrica que lanza son un fallo suyo.
+    // Tratarlos así mandaría a la DLQ un evento procesado.
+    m.ack();
+    // Una vez por evento, y el aviso de firma gana sobre el `ok` — 07-signing.md §7.1.
+    this.#metrics.eventConsumed(subject, label, avisoFirma ? "invalid_signature" : "ok");
+    this.#metrics.handlerDuration(subject, label, (Date.now() - inicio) / 1000);
   }
 
   async #sendToDlq(

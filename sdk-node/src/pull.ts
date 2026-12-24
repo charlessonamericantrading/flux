@@ -259,7 +259,7 @@ export class PullLoop {
         // Un fallo inesperado del despacho no puede romper el bucle: un consumidor muerto con la conexión viva parece
         // sano, y es peor que uno que se cae.
         this.#o.logger?.error(
-          `[flux] fallo inesperado despachando ${this.#o.que}: ${motivoDe(e)}. El mensaje no se confirma y será reentregado.`,
+          `[flux] fallo inesperado despachando ${this.#o.que}: ${motivoDe(e)}. Si no llegó a confirmarse, será reentregado.`,
         );
       }
     });
