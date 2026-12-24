@@ -291,7 +291,15 @@ public static class Ed25519Signing
             var aviso = $"[flux] {code}: {message}";
             if (_onWarn is not null)
             {
-                _onWarn(aviso);
+                try
+                {
+                    _onWarn(aviso);
+                }
+                catch (Exception e)
+                {
+                    // Un aviso que lanza no convierte en muerto un evento que `Warn` deja pasar — 04-errors.md §3.2.
+                    Console.Error.WriteLine($"{aviso} (y OnWarn lanzó: {e.Message})");
+                }
             }
             else
             {

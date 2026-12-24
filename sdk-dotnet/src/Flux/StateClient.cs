@@ -997,7 +997,7 @@ public sealed class StateClient
             _loop = loop;
             await loop.StartAsync(cancellationToken).ConfigureAwait(false);
             _resync = Task.Run(ResyncAsync, CancellationToken.None);
-            if (FluxBus.PendingPollEnabled(_client._bus.Options.PendingPollInterval, _client._bus.Metrics))
+            if (FluxBus.PendingPollEnabled(_client._bus.Options.PendingPollInterval, _client._bus.Options.Metrics ?? NoMetrics.Instance))
             {
                 _poll = Task.Run(PollPendingAsync, CancellationToken.None);
             }

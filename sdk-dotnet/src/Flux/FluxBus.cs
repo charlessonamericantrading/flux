@@ -402,13 +402,15 @@ public sealed class FluxBus : IAsyncDisposable
         DenialLog denials,
         string inboxPrefix)
     {
+        var user = new UserCode(options.Logger);
+        options = user.Isolate(options);
         _connection = connection;
         _jetStream = jetStream;
         _options = options;
         _denials = denials;
         _inboxPrefix = inboxPrefix;
         _classifier = new Classifier(options.Classifier);
-        _metrics = new TenantLabels(options.Metrics ?? NoMetrics.Instance);
+        _metrics = new TenantLabels(options.Metrics ?? NoMetrics.Instance, user);
         _source = Protocol.SourceUri(options.Environment, options.Service);
         _metrics.ConnectionState(Flux.ConnectionState.Connected);
         _connection.ConnectionDisconnected += OnDisconnected;
