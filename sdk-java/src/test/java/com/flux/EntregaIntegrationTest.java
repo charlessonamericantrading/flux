@@ -92,15 +92,16 @@ class EntregaIntegrationTest {
             CountDownLatch lento = new CountDownLatch(1);
             uno.subscribe(CREADO, (ctx, e, d) -> {
                 ejecuciones.computeIfAbsent(e.id(), k -> new AtomicInteger()).incrementAndGet();
-                if (deUno.incrementAndGet() == 11) {
-                    lento.countDown();
-                    Thread.sleep(36_000); // mas que ack_wait (30 s), con lo ya entregado esperando detras
+                if (deUno.incrementAndGet() > 10 && lento.getCount() > 0) {
+                    Thread.sleep(100); // que el broker apunte los ack anteriores
+                    // Se hace lento cuando tiene otro detras: el ultimo de un lote no tendria ninguno.
+                    if (b.consumer(STREAM, DURABLE).getNumAckPending() >= 2) {
+                        lento.countDown();
+                        Thread.sleep(36_000); // mas que ack_wait (30 s), con lo ya entregado esperando detras
+                    }
                 }
             });
-            assertTrue(lento.await(20, TimeUnit.SECONDS));
-            sleep(1_000); // que el broker apunte los ack de los diez primeros
-            long enLaMano = b.consumer(STREAM, DURABLE).getNumAckPending();
-            assertTrue(enLaMano >= 2, "la premisa: hay alguno sin empezar en la mano, y hay " + enLaMano);
+            assertTrue(lento.await(20, TimeUnit.SECONDS), "la premisa: alguno sin empezar en la mano");
             otro.subscribe(CREADO, (ctx, e, d) ->
                     ejecuciones.computeIfAbsent(e.id(), k -> new AtomicInteger()).incrementAndGet());
             await("todo confirmado", 90_000, () -> {
