@@ -128,6 +128,30 @@ public partial class CorreccionesTests
         Assert.Contains(log.Lines, l => l.Contains("reabierto", StringComparison.Ordinal));
     }
 
+    [BrokerFact]
+    public async Task D_UnaPeticionPerdidaSeNotaEnMenosDe15SegundosYSeVuelveAPedir()
+    {
+        await using var broker = await BrokerAsync();
+        await using var ops = Abrir(broker);
+        var peticiones = new ConcurrentQueue<string>();
+        await using var espia = await ops.Nc.SubscribeCoreAsync<string>("$JS.API.CONSUMER.MSG.NEXT.>");
+        _ = Task.Run(async () =>
+        {
+            await foreach (var m in espia.Msgs.ReadAllAsync())
+            {
+                peticiones.Enqueue(m.Data!);
+            }
+        });
+        await ops.Nc.PingAsync();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        await using var sub = await bus.SubscribeAsync(Subject, Nada);
+        Assert.True(await EsperarAsync(() => peticiones.Count >= 2), "no vuelve a pedir");
+
+        // La petición caduca sola en el broker, y al doble de eso el SDK la da por perdida (A-285).
+        using var doc = System.Text.Json.JsonDocument.Parse(peticiones.First());
+        Assert.InRange(TimeSpan.FromTicks(doc.RootElement.GetProperty("expires").GetInt64() / 100).TotalSeconds, 0.1, 10);
+    }
+
     // ─── C: la DLQ no pierde nada ────────────────────────────────────────────
 
     private static async Task CrearDlqAsync(Ops ops) =>
@@ -242,6 +266,37 @@ public partial class CorreccionesTests
         Assert.Contains($"\"omitido\":\"data\",\"stream\":\"EVT_PEDIDOS\",\"seq\":{seq},\"bytes\":", omitido);
     }
 
+    [BrokerFact]
+    public async Task C_UnaCopiaDeUnMibJustoVaSinDataPorqueLasCabecerasTambienCuentan()
+    {
+        await using var broker = await BrokerAsync();
+        await using var bus = await FluxBus.ConnectAsync(Opciones(broker));
+        await using var sub = await bus.SubscribeAsync(Subject, (_, _, _) => throw new PermanentException("no"));
+        await using var ops = Abrir(broker);
+        var modelo = await bus.PublishAsync(Subject, new { relleno = "" });
+        var texto = Encoding.UTF8.GetString(Envelope.Serialize(modelo));
+
+        // Primero se mide cuánto añaden las extensiones `dlq*`; después se ajusta el relleno para que la copia mida 1 MiB justo.
+        async Task<List<string>> CopiasAsync(int cuantas)
+        {
+            var copias = new List<string>();
+            for (var i = 0; i < 100 && copias.Count < cuantas; i++)
+            {
+                await Task.Delay(100);
+                copias = (await LeerAsync(broker, "DLQ_PEDIDOS")).Select(x => x.Body).ToList();
+            }
+
+            Assert.Equal(cuantas, copias.Count);
+            return copias;
+        }
+
+        var sobrecoste = Encoding.UTF8.GetByteCount((await CopiasAsync(1))[0]) - Encoding.UTF8.GetByteCount(texto);
+
+        var relleno = new string('c', Protocol.MaxMessageBytes - sobrecoste - Encoding.UTF8.GetByteCount(texto));
+        await ops.Js.PublishAsync(Subject, Encoding.UTF8.GetBytes(texto.Replace("\"relleno\":\"\"", $"\"relleno\":\"{relleno}\"")));
+        Assert.Contains("\"omitido\":\"data\"", (await CopiasAsync(2))[1]);
+    }
+
     // ─── F: parar ────────────────────────────────────────────────────────────
 
     [BrokerFact]
@@ -312,8 +367,15 @@ public partial class CorreccionesTests
             publicados += 100;
         }
 
+        await using var ops = Abrir(broker);
+        var antes = await ops.InfoAsync();
         await using var sub = await otro.SubscribeAsync(Subject, anota);
-        Assert.True(await EsperarAsync(() => vistos.Count == publicados, 15), $"{vistos.Count} de {publicados}");
+        var todos = await EsperarAsync(() => vistos.Count == publicados, 15);
+        var despues = await ops.InfoAsync();
+        Assert.True(
+            todos,
+            $"{vistos.Count} de {publicados}; al cerrar: sin confirmar {antes.NumAckPending}, pendientes {antes.NumPending}; " +
+            $"después: {despues.NumAckPending}, {despues.NumPending}, reentregados {despues.NumRedelivered}");
     }
 
     [BrokerFact]
@@ -334,7 +396,7 @@ public partial class CorreccionesTests
         await dentro.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var t = Stopwatch.StartNew();
         await bus.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.InRange(t.ElapsedMilliseconds, 300, 5000);
+        Assert.InRange(t.ElapsedMilliseconds, 250, 5000); // el temporizador puede adelantarse unos ms
         Assert.True(cancelado.Task.IsCompleted);
         Assert.Contains(log.Lines, l => l.Contains("sigue en marcha", StringComparison.Ordinal));
     }

@@ -189,6 +189,8 @@ internal sealed class TestBroker : IAsyncDisposable
         _ownsDir = ownsDir;
     }
 
+    public int Pid => _process.Id;
+
     /// <summary>Puerto del listener de clientes.</summary>
     public int Port { get; }
 

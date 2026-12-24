@@ -245,6 +245,12 @@ public sealed record ConnectOptions
     internal TimeSpan ShutdownWait { get; init; } = TimeSpan.FromSeconds(25);
 
     internal TimeSpan DlqBudget { get; init; } = TimeSpan.FromSeconds(15);
+
+    internal TimeSpan PublishConnectWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    internal TimeSpan PublishRepeatMax { get; init; } = TimeSpan.FromSeconds(60);
+
+    internal TimeSpan PublishAttemptTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>Ajustes de una publicación concreta.</summary>
@@ -384,6 +390,7 @@ public sealed class FluxBus : IAsyncDisposable
     private readonly DenialLog _denials;
     private readonly string _inboxPrefix;
     private readonly ConcurrentDictionary<object, Func<Task>> _tracked = new();
+    private volatile bool _closing;
 
     private FluxBus(
         NatsConnection connection,
@@ -653,6 +660,23 @@ public sealed class FluxBus : IAsyncDisposable
     /// </summary>
     public bool Connected => _connection.ConnectionState == NatsConnectionState.Open;
 
+    private async Task WaitConnectedAsync(string subject, CancellationToken cancellationToken)
+    {
+        var inicio = Stopwatch.GetTimestamp();
+        while (!Connected)
+        {
+            if (_closing || Stopwatch.GetElapsedTime(inicio) >= _options.PublishConnectWait)
+            {
+                _metrics.EventPublished(subject, PublishOutcome.Error);
+                throw new RetryableException(
+                    $"sin conexión con el broker: NO se ha publicado nada en \"{subject}\". Se puede repetir sin riesgo (03-delivery.md §6).",
+                    "NOT_CONNECTED");
+            }
+
+            await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     // ─── publish ─────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -687,6 +711,8 @@ public sealed class FluxBus : IAsyncDisposable
         var parsed = Protocol.ParseSubject(subject); // falla temprano y con un mensaje útil
         var publishOptions = options ?? new PublishOptions();
 
+        // Antes que nada: la librería guarda lo que se le da sin conexión y lo envía al volver, y el error sería falso.
+        await WaitConnectedAsync(subject, cancellationToken).ConfigureAwait(false);
         await EnsureStreamAsync(parsed.Domain, cancellationToken).ConfigureAwait(false);
 
         // UUIDv7: monotónico en el tiempo, así que ordenar por `id` dentro de un mismo
@@ -774,20 +800,25 @@ public sealed class FluxBus : IAsyncDisposable
         // del consumidor — 03-delivery.md §3.
         try
         {
-            // Guardado: un publish denegado NO falla en NATS.Net (espera 10,5 s y lanza un error sin
-            // una palabra de permisos). Se compite con el `-ERR` del broker — Denials.cs.
-            var ack = await GuardAsync(
+            // Guardado: un publish denegado no contesta nunca. Se compite con el `-ERR` del broker — Denials.cs.
+            await GuardAsync(
                 new[] { subject },
-                token => _jetStream.PublishAsync(
-                    subject: subject,
-                    data: payload,
-                    opts: new NatsJSPubOpts { MsgId = evento.Id },
-                    headers: TtlHeaders(evento.DataClassification),
-                    cancellationToken: token).AsTask(),
+                async token =>
+                {
+                    await Publisher.UntilKnownAsync(
+                        limite => Publisher.SendAsync(
+                            _connection, subject, payload, evento.Id, TtlHeaders(evento.DataClassification), limite, token),
+                        subject,
+                        () => Connected,
+                        () => _closing,
+                        _options.PublishRepeatMax,
+                        _options.PublishAttemptTimeout,
+                        _options.Logger,
+                        token).ConfigureAwait(false);
+                    return true;
+                },
                 "publicar el evento",
                 cancellationToken).ConfigureAwait(false);
-
-            ack.EnsureSuccess();
         }
         catch (NatsJSApiException e) when (e.Error.ErrCode == TtlDisabled)
         {
@@ -1175,7 +1206,7 @@ public sealed class FluxBus : IAsyncDisposable
         var guardado = await DlqStore.StoreAsync(
             () => PublishToDlqAsync(
                 subject,
-                FitDlqEvent(dlqEvent, subject, seq),
+                FitDlqEvent(dlqEvent, subject, seq, DlqMsgId(evento.Id, durable, seq), _connection.ServerInfo?.MaxPayload),
                 DlqMsgId(evento.Id, durable, seq),
                 caduca: true,
                 CancellationToken.None),
@@ -1248,9 +1279,13 @@ public sealed class FluxBus : IAsyncDisposable
     /// Uno que con sus extensiones <c>dlq*</c> ya no cabe se guarda sin su <c>data</c>, con la referencia a dónde está el original.
     /// <c>PublishAsync</c> deja sitio para ellas: solo ocurre con un productor que no lo hace.
     /// </summary>
-    private static FluxEvent FitDlqEvent(FluxEvent evento, string subject, ulong seq)
+    /// <remarks>El broker cuenta las cabeceras en su <c>max_payload</c>: se les deja sitio (A-278).</remarks>
+    private static FluxEvent FitDlqEvent(FluxEvent evento, string subject, ulong seq, string msgId, int? maxPayload)
     {
-        if (Envelope.SerializeUnbounded(evento).Length <= Protocol.MaxMessageBytes)
+        // 128: la línea de versión, los nombres de las cabeceras y `Nats-TTL`.
+        var limite = Math.Min(Protocol.MaxMessageBytes, maxPayload ?? Protocol.MaxMessageBytes) -
+                     128 - System.Text.Encoding.UTF8.GetByteCount(msgId);
+        if (Envelope.SerializeUnbounded(evento).Length <= limite)
         {
             return evento;
         }
@@ -1279,25 +1314,17 @@ public sealed class FluxBus : IAsyncDisposable
         var dlqSubject = Protocol.DlqSubject(subject);
         try
         {
-            var ack = await GuardAsync(
+            // Un «duplicado» es que ya estaba guardado: SendAsync vuelve sin error.
+            await GuardAsync(
                 new[] { dlqSubject },
-                token => _jetStream.PublishAsync(
-                    subject: dlqSubject,
-                    data: payload,
-                    // El msgID incluye el consumidor: dos consumidores distintos del mismo evento
-                    // producen dos entradas de DLQ, y son dos hechos distintos.
-                    opts: new NatsJSPubOpts { MsgId = msgId },
-                    headers: headers,
-                    cancellationToken: token).AsTask(),
+                async token =>
+                {
+                    await Publisher.SendAsync(
+                        _connection, dlqSubject, payload, msgId, headers, _options.PublishAttemptTimeout, token).ConfigureAwait(false);
+                    return true;
+                },
                 "enrutar el evento a la DLQ",
                 cancellationToken).ConfigureAwait(false);
-            ack.EnsureSuccess();
-        }
-        catch (NatsJSDuplicateMessageException)
-        {
-            // NATS.Net lanza donde Node y Rust devuelven `duplicate: true`. Un duplicado aquí NO es un fallo: es la reentrega de un mensaje
-            // cuya entrada de DLQ ya se guardó y cuyo `term()` no llegó a confirmarse. Tratarlo como error lo dejaría sin terminar
-            // y se reentregaría hasta `max_deliver` con la DLQ ya escrita.
         }
         catch (NatsJSApiException e) when (e.Error.ErrCode == TtlDisabled)
         {
@@ -1762,6 +1789,7 @@ public sealed class FluxBus : IAsyncDisposable
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
+        _closing = true;
         // A la vez: el tope de la parada es uno, no uno por suscripción.
         await Task.WhenAll(
                 _subscriptions.Keys.Select(x => x.UnsubscribeAsync())

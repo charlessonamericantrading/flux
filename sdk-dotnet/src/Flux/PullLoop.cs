@@ -120,7 +120,10 @@ internal sealed class PullLoop
 
         public int Received { get; set; }
 
-        public bool Expired => Stopwatch.GetElapsedTime(Sent) > Expires + TimeSpan.FromSeconds(1);
+        public long LastSeen { get; set; }
+
+        // Con la máquina cargada el lector va por detrás: mientras sigan llegando sus mensajes no se da por perdida.
+        public bool Expired => Stopwatch.GetElapsedTime(Math.Max(Sent, LastSeen)) > Expires + TimeSpan.FromSeconds(1);
     }
 
     internal PullLoop(
@@ -226,6 +229,19 @@ internal sealed class PullLoop
         }
 
         await ReturnHeldAsync().ConfigureAwait(false);
+        if (Connected)
+        {
+            // Quien cierra la conexión a continuación tiraría los `ack` y `nak` que aún no han salido; el viaje de ida y vuelta lo asegura.
+            try
+            {
+                using var plazo = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _connection.PingAsync(plazo.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is NatsException or OperationCanceledException)
+            {
+            }
+        }
+
         await _closed.CancelAsync().ConfigureAwait(false);
         await Task.WhenAll(_reader, _wip).ConfigureAwait(false);
         if (_sub is not null)
@@ -292,6 +308,11 @@ internal sealed class PullLoop
                     {
                         _interruptions = 0;
                         _held.Enqueue(new PulledMessage(_connection, m));
+                        if (_request is not null)
+                        {
+                            _request.LastSeen = Stopwatch.GetTimestamp();
+                        }
+
                         if (_request is not null && ++_request.Received >= _request.Batch)
                         {
                             _request = null;
