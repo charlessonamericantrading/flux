@@ -3893,6 +3893,8 @@ exactamente siete, y una capacidad opcional no puede cambiar esa cuenta (la de e
 | `stale_request` | `STALE_REQUEST`: `time` a más de 300 s |
 
 **`invalid_schema` se emite también cuando la llamada lanza**, por la misma razón que en [§2.1](#21-valores-de-las-etiquetas).
+Con la validación en `warn` la llamada sigue, y entonces `invalid_schema` **ocupa el sitio del `ok`**: una cuenta por
+llamada y por petición, nunca dos (A-289). Si después falla, gana la clase del fallo.
 Los errores de programación —`INVALID_RPC_CALL`, `RESERVED_DOMAIN`— **no** se cuentan.
 
 **`flux_rpc_duration_seconds`**: en el cliente, desde que sale la petición hasta que llega la respuesta **o falla**
