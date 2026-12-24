@@ -118,7 +118,7 @@ public class TenantIsolationTests
     {
         const string serie = "flux_consumer_pending{consumer=\"svc__s\",subject=\"s\"} ";
         var sink = new InMemoryMetrics();
-        var l = new TenantLabels(sink);
+        var l = new TenantLabels(sink, new UserCode(null));
         l.Set("svc__s__acme", "svc__s");
         l.Set("svc__s__globex", "svc__s");
         l.ConsumerPending("s", "svc__s__acme", 3);

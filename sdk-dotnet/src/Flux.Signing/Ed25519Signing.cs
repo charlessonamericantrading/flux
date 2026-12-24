@@ -214,7 +214,7 @@ public static class Ed25519Signing
         }
     }
 
-    private sealed class Ed25519EventVerifier : IEventVerifier
+    private sealed class Ed25519EventVerifier : IEventVerifier, IVerificationModeProvider
     {
         private readonly IReadOnlyDictionary<string, Ed25519PublicKeyParameters> _keys;
         private readonly VerificationMode _mode;
@@ -229,6 +229,8 @@ public static class Ed25519Signing
             _mode = mode;
             _onWarn = onWarn;
         }
+
+        public VerificationMode Mode => _mode;
 
         public void Check(FluxEvent evento) => CheckCode(evento);
 
@@ -289,7 +291,15 @@ public static class Ed25519Signing
             var aviso = $"[flux] {code}: {message}";
             if (_onWarn is not null)
             {
-                _onWarn(aviso);
+                try
+                {
+                    _onWarn(aviso);
+                }
+                catch (Exception e)
+                {
+                    // Un aviso que lanza no convierte en muerto un evento que `Warn` deja pasar — 04-errors.md §3.2.
+                    Console.Error.WriteLine($"{aviso} (y OnWarn lanzó: {e.Message})");
+                }
             }
             else
             {

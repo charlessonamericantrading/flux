@@ -169,6 +169,22 @@ public static class Protocol
     /// </summary>
     public static readonly TimeSpan DuplicateWindow = TimeSpan.FromMinutes(2);
 
+    /// <summary>Cabecera con la que un evento sensible caduca antes que su stream — 06-security.md §5.</summary>
+    public const string TtlHeader = "Nats-TTL";
+
+    /// <summary>Segundos que vive un evento de esa clasificación, o <see langword="null"/> si basta con la edad del stream.</summary>
+    /// <param name="classification">La clasificación del evento.</param>
+    /// <returns>Los segundos, o <see langword="null"/>.</returns>
+    public static int? TtlSeconds(DataClassification? classification) => classification switch
+    {
+        DataClassification.Confidential => 604_800,
+        DataClassification.Restricted => 86_400,
+        _ => null,
+    };
+
+    /// <summary>Tope de <c>PublishAsync</c>: 1 MiB menos 8 KiB, el sitio de las extensiones <c>dlq*</c>.</summary>
+    public const int MaxEventBytes = 1_040_384;
+
     // ─── Naming ──────────────────────────────────────────────────────────────
 
     /// <summary>Valida <c>&lt;dominio&gt;.&lt;agregado&gt;.v&lt;major&gt;.&lt;evento&gt;</c> — 02-naming.md §1.</summary>
@@ -215,6 +231,12 @@ public static class Protocol
         {
             throw new InvalidSubjectException(subject ?? "null", "el subject es obligatorio");
         }
+
+        // Un dominio reservado (`dlq`, `state`, `rpc`, `system`) se rechaza ANTES que la forma, y antes de tocar la red
+        // (10-state.md §2.7): `rpc.pedido.v1.creado` tiene cuatro tokens y «debe tener cuatro» no diría qué pasa de verdad.
+        // `publish()` no puede escribir en `state.`, `rpc.` ni `dlq.`: un evento publicado ahí no pasaría por el chequeo de
+        // secuencia del estado, ni tendría respuesta posible.
+        ReservedDomainException.AssertNot(subject);
 
         // La comprobación de minúsculas va ANTES que el patrón para poder dar un mensaje
         // útil: los subjects de NATS son case-sensitive, así que "Pedidos.pedido.v1.creado"

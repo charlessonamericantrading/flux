@@ -1385,8 +1385,25 @@
       },
       "dotnet": {
         "capabilities": [
-          "signing"
-        ]
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-dotnet/tests/Flux.Tests/Integration/SecurityIntegrationTests.cs",
+            "sdk-dotnet/tests/Flux.Tests/SecurityTests.cs"
+          ],
+          "state": [
+            "sdk-dotnet/tests/Flux.Tests/Integration/StateIntegrationTests.cs",
+            "sdk-dotnet/tests/Flux.Tests/Integration/StateSemanticsTests.cs"
+          ],
+          "rpc": [
+            "sdk-dotnet/tests/Flux.Tests/Integration/RpcIntegrationTests.cs",
+            "sdk-dotnet/tests/Flux.Tests/RpcTests.cs"
+          ]
+        }
       },
       "rust": {
         "capabilities": [
@@ -1434,7 +1451,7 @@
         }
       }
     },
-    "$commentSdks": "Solo Node, Rust y PHP declaran `security`, `state` y `rpc`: el resto usa el inbox por defecto y no acepta CA propia (plan v1.1, fase 6), no replica estado y no hace ni atiende peticiones (en el job `cross-sdk` sus vectores de estado y de rpc salen N/A). `signing` la declaran los siete: los siete tienen su arnes en conformance/harnesses.json y el job `cross-sdk` compara sus operaciones sign y verify byte a byte."
+    "$commentSdks": "Todos menos Python declaran `security`, `state` y `rpc`: Python usa el inbox por defecto y no acepta CA propia (plan v1.1, fase 6), no replica estado y no hace ni atiende peticiones (en el job `cross-sdk` sus vectores de estado y de rpc salen N/A). `signing` la declaran los siete: los siete tienen su arnes en conformance/harnesses.json y el job `cross-sdk` compara sus operaciones sign y verify byte a byte."
   },
   "outOfScopeV1": [
     "sagas",

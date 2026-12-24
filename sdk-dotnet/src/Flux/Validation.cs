@@ -50,6 +50,13 @@ public enum ValidationMode
 /// </remarks>
 public interface IEventValidator
 {
+    /// <summary>
+    /// Lo mismo al <b>leer</b> (un evento, un estado o la respuesta de una petición): un MINOR que no está en el bundle se valida
+    /// con el más alto del mismo contrato y mayor en modo lector — 05-compatibility.md §2. Quien implementa la interfaz a mano y no
+    /// lo redefine valida como al escribir.
+    /// </summary>
+    void CheckRead(FluxEvent evento, string subject) => Check(evento, subject);
+
     /// <summary>Comprueba el payload según el modo configurado.</summary>
     /// <param name="evento">El evento ya construido (al publicar) o ya parseado (al consumir).</param>
     /// <param name="subject">Subject del evento, para el mensaje de error.</param>
@@ -60,6 +67,26 @@ public interface IEventValidator
     /// En <see cref="ValidationMode.Strict"/>, si el bundle no trae su esquema.
     /// </exception>
     void Check(FluxEvent evento, string subject);
+
+    /// <summary>
+    /// Como <see cref="Check"/> (o <see cref="CheckRead"/> si <paramref name="reading"/>), y además dice si cumple: en
+    /// <see cref="ValidationMode.Warn"/> un incumplimiento no lanza, y una petición lo cuenta como <c>invalid_schema</c>
+    /// — 08-observability.md §2.5. Quien implementa la interfaz a mano y no lo redefine no lo cuenta.
+    /// </summary>
+    /// <returns><see langword="false"/> si incumple y el modo no lanza.</returns>
+    bool Complies(FluxEvent evento, string subject, bool reading)
+    {
+        if (reading)
+        {
+            CheckRead(evento, subject);
+        }
+        else
+        {
+            Check(evento, subject);
+        }
+
+        return true;
+    }
 }
 
 /// <summary>Configuración de la validación L3.</summary>
@@ -145,8 +172,12 @@ public sealed record ValidationOptions
 /// </remarks>
 public sealed class SchemaValidationException : ClassifiedException
 {
-    /// <summary>Código estable para métricas y alertas — 08-observability.md §2.2.</summary>
-    public const string CodeValue = "SCHEMA_VALIDATION_FAILED";
+    /// <summary>
+    /// Código estable para métricas y alertas — 08-observability.md §2.2, 04-errors.md §6. Es <c>INVALID_SCHEMA</c>, el de Node y Rust y el
+    /// que citan las capacidades <c>state</c> y <c>rpc</c> (el error que contesta quien responde lleva este código): hasta la Fase 6 este
+    /// SDK usaba <c>SCHEMA_VALIDATION_FAILED</c> —igual que Java—, que no está en ningún sitio de la spec.
+    /// </summary>
+    public const string CodeValue = "INVALID_SCHEMA";
 
     /// <summary>Construye la excepción.</summary>
     /// <param name="subject">Subject del evento.</param>

@@ -9,11 +9,12 @@ namespace Flux;
 internal sealed class TenantLabels : IMetricsSink
 {
     private readonly IMetricsSink _sink;
+    private readonly UserCode _user;
     private readonly object _lock = new();
     private readonly Dictionary<string, string> _labels = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, long>> _pending = new(StringComparer.Ordinal);
 
-    internal TenantLabels(IMetricsSink sink) => _sink = sink;
+    internal TenantLabels(IMetricsSink sink, UserCode user) => (_sink, _user) = (sink, user);
 
     internal void Set(string durable, string label)
     {
@@ -43,19 +44,19 @@ internal sealed class TenantLabels : IMetricsSink
         }
     }
 
-    public void EventPublished(string subject, PublishOutcome outcome) => _sink.EventPublished(subject, outcome);
+    public void EventPublished(string subject, PublishOutcome outcome) => _user.Run("EventPublished", () => _sink.EventPublished(subject, outcome));
 
     public void EventConsumed(string subject, string consumer, ConsumeOutcome outcome) =>
-        _sink.EventConsumed(subject, Label(consumer), outcome);
+        _user.Run("EventConsumed", () => _sink.EventConsumed(subject, Label(consumer), outcome));
 
     public void HandlerDuration(string subject, string consumer, double seconds) =>
-        _sink.HandlerDuration(subject, Label(consumer), seconds);
+        _user.Run("HandlerDuration", () => _sink.HandlerDuration(subject, Label(consumer), seconds));
 
     public void EventDlq(string subject, string consumer, DlqReason reason, string code) =>
-        _sink.EventDlq(subject, Label(consumer), reason, code);
+        _user.Run("EventDlq", () => _sink.EventDlq(subject, Label(consumer), reason, code));
 
     public void EventRetried(string subject, string consumer, int attempt) =>
-        _sink.EventRetried(subject, Label(consumer), attempt);
+        _user.Run("EventRetried", () => _sink.EventRetried(subject, Label(consumer), attempt));
 
     public void ConsumerPending(string subject, string consumer, long pending)
     {
@@ -73,8 +74,17 @@ internal sealed class TenantLabels : IMetricsSink
             total = m.Values.Sum();
         }
 
-        _sink.ConsumerPending(subject, label, total);
+        _user.Run("ConsumerPending", () => _sink.ConsumerPending(subject, label, total));
     }
 
-    public void ConnectionState(ConnectionState state) => _sink.ConnectionState(state);
+    public void ConnectionState(ConnectionState state) => _user.Run("ConnectionState", () => _sink.ConnectionState(state));
+
+    // Con implementación por defecto en la interfaz: sin reenviarlos aquí se perderían sin ningún error.
+    public void StateWrite(string contract, StateWriteOutcome outcome) => _user.Run("StateWrite", () => _sink.StateWrite(contract, outcome));
+
+    public void RpcClientRequest(string operation, RpcClientOutcome outcome) => _user.Run("RpcClientRequest", () => _sink.RpcClientRequest(operation, outcome));
+
+    public void RpcServerRequest(string operation, RpcServerOutcome outcome) => _user.Run("RpcServerRequest", () => _sink.RpcServerRequest(operation, outcome));
+
+    public void RpcDuration(string operation, string role, double seconds) => _user.Run("RpcDuration", () => _sink.RpcDuration(operation, role, seconds));
 }

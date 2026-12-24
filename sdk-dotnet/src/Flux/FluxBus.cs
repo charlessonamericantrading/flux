@@ -35,11 +35,35 @@ public interface IFluxLogger
     void Error(string message);
 }
 
-/// <summary>Credenciales de NATS. NUNCA versionadas — 06-security.md §2.</summary>
+/// <summary>
+/// Credenciales de NATS. NUNCA versionadas — 06-security.md §2. Se admite UN solo método.
+/// </summary>
+/// <remarks>
+/// <list type="table">
+/// <listheader><term>Método</term><description>Campos</description></listheader>
+/// <item><term><c>.creds</c> (JWT + nkey), el recomendado</term><description><see cref="CredsFile"/> (ruta) o <see cref="CredsContent"/> (contenido)</description></item>
+/// <item><term>nkey</term><description><see cref="NkeySeed"/></description></item>
+/// <item><term>token</term><description><see cref="Token"/></description></item>
+/// <item><term>usuario y contraseña</term><description><see cref="User"/> + <see cref="Password"/></description></item>
+/// </list>
+/// Un valor vacío (casi siempre una variable de entorno sin definir), <c>User</c> sin
+/// <c>Password</c>, más de un método, un <c>.creds</c> ilegible o una semilla que no es de usuario
+/// lanzan <see cref="InvalidCredentialsException"/> en <see cref="FluxBus.ConnectAsync"/>, antes de
+/// abrir ningún socket: nunca se degradan a «sin credenciales».
+/// </remarks>
 public sealed record NatsCredentials
 {
-    /// <summary>Ruta a un fichero <c>.creds</c>. Es la forma recomendada.</summary>
+    /// <summary>
+    /// Ruta a un fichero <c>.creds</c>. Es la forma recomendada. Se lee al conectar: rotarlo
+    /// exige crear un bus nuevo.
+    /// </summary>
     public string? CredsFile { get; init; }
+
+    /// <summary>Contenido de un <c>.creds</c>, por ejemplo leído de un gestor de secretos.</summary>
+    public string? CredsContent { get; init; }
+
+    /// <summary>Semilla de una nkey de USUARIO (<c>SU…</c>).</summary>
+    public string? NkeySeed { get; init; }
 
     /// <summary>Token de autenticación.</summary>
     public string? Token { get; init; }
@@ -187,8 +211,15 @@ public sealed record ConnectOptions
     /// </remarks>
     public int StreamReplicas { get; init; } = 1;
 
-    /// <summary>Credenciales. NUNCA versionadas — 06-security.md §2.</summary>
+    /// <summary>Credenciales. NUNCA versionadas — 06-security.md §2. Ver <see cref="NatsCredentials"/>.</summary>
     public NatsCredentials? Credentials { get; init; }
+
+    /// <summary>
+    /// TLS contra el listener de NATS, con CA propia y certificado de cliente opcionales.
+    /// <b>Obligatorio en producción</b> — 06-security.md §2. Ver <see cref="TlsOptions"/>:
+    /// pasarlo (aunque sea vacío) EXIGE TLS y no baja a texto plano.
+    /// </summary>
+    public TlsOptions? Tls { get; init; }
 
     /// <summary>
     /// Origen del <c>traceparent</c> W3C. <see langword="null"/> usa
@@ -207,6 +238,21 @@ public sealed record ConnectOptions
 
     /// <summary>Logger opcional. <see langword="null"/> significa silencio.</summary>
     public IFluxLogger? Logger { get; init; }
+
+    // Los plazos del protocolo, ajustables solo por las pruebas.
+    internal TimeSpan WipInterval { get; init; } = Protocol.WorkInProgressInterval;
+
+    internal TimeSpan ShutdownWait { get; init; } = TimeSpan.FromSeconds(25);
+
+    internal TimeSpan DlqBudget { get; init; } = TimeSpan.FromSeconds(15);
+
+    internal TimeSpan SyncPollInterval { get; init; } = TimeSpan.FromSeconds(2);
+
+    internal TimeSpan PublishConnectWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    internal TimeSpan PublishRepeatMax { get; init; } = TimeSpan.FromSeconds(60);
+
+    internal TimeSpan PublishAttemptTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>Ajustes de una publicación concreta.</summary>
@@ -298,7 +344,9 @@ public sealed record Delivery(int Attempt, int MaxAttempts, string Subject, stri
 /// </remarks>
 /// <param name="evento">El evento entrante.</param>
 /// <param name="entrega">Metadatos de esta entrega.</param>
-/// <param name="cancellationToken">Se cancela al cerrar la suscripción o el bus.</param>
+/// <param name="cancellationToken">
+/// Al cerrar la suscripción o el bus se ESPERA al handler en curso; el token solo se cancela si sigue en marcha pasados 25 s.
+/// </param>
 public delegate Task FluxHandler(FluxEvent evento, Delivery entrega, CancellationToken cancellationToken);
 
 /// <summary>Una suscripción viva.</summary>
@@ -311,12 +359,9 @@ public interface IFluxSubscription : IAsyncDisposable
     string Durable { get; }
 
     /// <summary>
-    /// Detiene la entrega.
+    /// Deja de pedir, devuelve lo que no se empezó y espera al handler en curso y a su <c>ack</c> (25 s como máximo)
+    /// — 03-delivery.md §2.5.
     /// </summary>
-    /// <remarks>
-    /// Los mensajes ya en el búfer se descartan y se reentregarán: eso es correcto, y es
-    /// exactamente el caso que cubre la idempotencia — 03-delivery.md §6.
-    /// </remarks>
     Task UnsubscribeAsync();
 }
 
@@ -344,27 +389,100 @@ public sealed class FluxBus : IAsyncDisposable
     private readonly string _source;
     private readonly ConcurrentDictionary<Subscription, byte> _subscriptions = new();
     private readonly ConcurrentDictionary<string, byte> _ensuredStreams = new(StringComparer.Ordinal);
+    private readonly DenialLog _denials;
+    private readonly string _inboxPrefix;
+    private readonly ConcurrentDictionary<object, Func<Task>> _tracked = new();
+    private volatile bool _closing;
+    private int _down;
 
-    private FluxBus(NatsConnection connection, NatsJSContext jetStream, ConnectOptions options)
+    private FluxBus(
+        NatsConnection connection,
+        NatsJSContext jetStream,
+        ConnectOptions options,
+        DenialLog denials,
+        string inboxPrefix)
     {
+        var user = new UserCode(options.Logger);
+        options = user.Isolate(options);
         _connection = connection;
         _jetStream = jetStream;
         _options = options;
+        _denials = denials;
+        _inboxPrefix = inboxPrefix;
         _classifier = new Classifier(options.Classifier);
-        _metrics = new TenantLabels(options.Metrics ?? NoMetrics.Instance);
+        _metrics = new TenantLabels(options.Metrics ?? NoMetrics.Instance, user);
         _source = Protocol.SourceUri(options.Environment, options.Service);
         _metrics.ConnectionState(Flux.ConnectionState.Connected);
+        _connection.ConnectionDisconnected += OnDisconnected;
+        _connection.ReconnectFailed += OnReconnectFailed;
+        _connection.ConnectionOpened += OnReconnected;
+        _denials.Recorded += ReportDenial;
+        State = new StateClient(this);
+        Rpc = new RpcClient(this);
     }
+
+    /// <summary>
+    /// Estado replicado — la capacidad <c>state</c> (specification/10-state.md): <c>PutAsync</c>, <c>DeleteAsync</c>, <c>GetAsync</c> y
+    /// <c>WatchAsync</c>. El valor ACTUAL de un agregado, que su dueño publica y los demás observan; sustituye a
+    /// <c>GET /clientes/123</c>, a la carga inicial y al polling de datos.
+    /// </summary>
+    public StateClient State { get; }
+
+    /// <summary>
+    /// Petición/respuesta — la capacidad <c>rpc</c> (specification/11-request-reply.md): <c>RequestAsync</c> y <c>RespondAsync</c>. Una llamada con
+    /// respuesta inmediata entre dos servicios flux, con el mismo sobre, el mismo tenant, la misma clasificación de errores y los mismos permisos que
+    /// el resto del protocolo. Por core NATS: sin stream, sin reentrega y sin DLQ.
+    /// </summary>
+    public RpcClient Rpc { get; }
+
+    // ─── lo que los clientes de capacidad (State, Rpc) necesitan del bus ─────
+
+    internal NatsConnection Connection => _connection;
+
+    internal string InboxPrefix => _inboxPrefix;
+
+    internal NatsJSContext JetStream => _jetStream;
+
+    internal ConnectOptions Options => _options;
+
+    internal DenialLog Denials => _denials;
+
+    internal string Source => _source;
+
+    internal IMetricsSink Metrics => _metrics;
+
+    internal Classifier Classifier => _classifier;
+
+    internal string? CurrentTraceparent() => _options.TraceparentProvider?.Invoke() ?? FluxContext.ActiveTraceparent();
+
+    /// <summary>Registra algo que <see cref="DisposeAsync"/> debe parar antes de cerrar la conexión.</summary>
+    internal void Track(object key, Func<Task> stop) => _tracked[key] = stop;
+
+    internal void Untrack(object key) => _tracked.TryRemove(key, out _);
+
+    /// <summary>La DLQ de estado: sin <c>Nats-TTL</c>, porque su entrada no lleva el dato.</summary>
+    internal Task PublishToDlqRawAsync(string dlqSubject, FluxEvent dlqEvent, string msgId, CancellationToken cancellationToken) =>
+        PublishToDlqAsync(dlqSubject[4..], dlqEvent, msgId, caduca: false, cancellationToken);
 
     /// <summary>
     /// Abre la conexión al bus.
     /// </summary>
     /// <remarks>
-    /// Reconecta indefinidamente con backoff y JITTER: sin jitter, mil servicios reconectan
-    /// en el mismo milisegundo y tiran el cluster que acaba de levantarse — 03-delivery.md §6.
+    /// <b>Primera conexión</b> (03-delivery.md §6.1): espera a un broker que aún no ha arrancado, con la
+    /// misma espera con jitter que la reconexión, pero NO espera lo que no cambia por esperar: una
+    /// credencial rechazada o un certificado que no verifica fallan de inmediato. <b>Una vez
+    /// conectado</b>, reconecta indefinidamente con backoff y JITTER: sin jitter, mil servicios
+    /// reconectan en el mismo milisegundo y tiran el cluster que acaba de levantarse — 03-delivery.md §6.
+    /// <para>
+    /// El inbox es <c>_INBOX.&lt;servicio&gt;</c>, fijado por el SDK y no configurable
+    /// — 06-security.md §3.3.
+    /// </para>
     /// </remarks>
-    /// <exception cref="ArgumentException">Falta algún dato obligatorio del envelope.</exception>
+    /// <exception cref="ArgumentException">Falta algún dato obligatorio del envelope, o la lista de servidores no se entiende.</exception>
     /// <exception cref="InvalidServiceNameException">El nombre de servicio no cumple 02-naming.md §4.</exception>
+    /// <exception cref="InvalidCredentialsException">Las credenciales están mal formadas (<c>INVALID_CREDENTIALS</c>). Antes de abrir ningún socket.</exception>
+    /// <exception cref="InvalidTlsOptionsException">Las opciones TLS están mal formadas (<c>INVALID_TLS_OPTIONS</c>). Antes de abrir ningún socket.</exception>
+    /// <exception cref="ConnectionRejectedException">El broker rechazó la conexión por algo que esperar no arregla (<c>CONNECTION_REJECTED</c>, motivo <c>auth</c> o <c>tls</c>).</exception>
     public static async Task<FluxBus> ConnectAsync(ConnectOptions options, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -408,40 +526,141 @@ public sealed class FluxBus : IAsyncDisposable
                 nameof(options));
         }
 
+        // Todo lo que se puede comprobar SIN red se comprueba ANTES de abrir ningún socket
+        // — 04-errors.md §5.3: un valor mal formado falla con su nombre y no se reintenta.
+        var inboxPrefix = ConnectSecurity.InboxPrefixFor(options.Service);
+        var auth = ConnectSecurity.BuildAuth(options.Credentials);
+        var tls = ConnectSecurity.BuildTls(options.Tls);
+        var servers = ValidateServers(options.Servers);
+
+        var denials = new DenialLog { InboxPrefix = inboxPrefix };
         var natsOptions = NatsOpts.Default with
         {
-            Url = options.Servers,
+            Url = servers,
             Name = options.Service + "@" + options.Environment,
+            // Inbox PRIVADO, siempre y no configurable: ver ConnectSecurity.InboxPrefixFor.
+            InboxPrefix = inboxPrefix,
             // -1 = reconexión indefinida. Un corte largo del broker no debe matar el
             // servicio: los acks pendientes se reentregan y la idempotencia los cubre.
+            // Esto solo rige UNA VEZ conectado; la primera conexión es de ConnectWhenAvailableAsync.
             MaxReconnectRetry = -1,
             ReconnectWaitMin = TimeSpan.FromSeconds(1),
-            ReconnectWaitMax = TimeSpan.FromSeconds(30),
+            // Lo que tarda en volver a llegar el dato tras una caída larga: con 30 s eran 19 medidos.
+            ReconnectWaitMax = TimeSpan.FromSeconds(5),
             ReconnectJitter = TimeSpan.FromSeconds(1),
-            AuthOpts = BuildAuthOptions(options.Credentials),
+            AuthOpts = auth,
+            TlsOpts = tls ?? NatsTlsOpts.Default,
+            // La librería no entrega las denegaciones de permisos: solo las escribe en su logger.
+            // Ver Denials.cs.
+            LoggerFactory = denials,
         };
 
-        var connection = new NatsConnection(natsOptions);
-        await connection.ConnectAsync().ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
+        var connection = await ConnectWhenAvailableAsync(natsOptions, options, cancellationToken)
+            .ConfigureAwait(false);
 
-        return new FluxBus(connection, new NatsJSContext(connection), options);
-    }
-
-    private static NatsAuthOpts BuildAuthOptions(NatsCredentials? credentials)
-    {
-        if (credentials is null)
+        // PING/PONG: el protocolo es ordenado, así que si el servidor denegó la suscripción al
+        // inbox (que NATS.Net hace al conectar) su `-ERR` llega ANTES que este PONG. Sin él, la
+        // primera operación aún no sabría que ninguna respuesta puede llegar (A-210).
+        try
         {
-            return NatsAuthOpts.Default;
+            await connection.PingAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
 
-        return NatsAuthOpts.Default with
+        return new FluxBus(connection, new NatsJSContext(connection), options, denials, inboxPrefix);
+    }
+
+    /// <summary>
+    /// Una lista de servidores que se entiende, o <see cref="ArgumentException"/>. No es ninguno de
+    /// los tres códigos de <c>connect()</c> (04-errors.md §5.3): no es un rechazo del broker.
+    /// </summary>
+    private static string ValidateServers(string servers)
+    {
+        var partes = servers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (partes.Length == 0)
         {
-            CredsFile = credentials.CredsFile,
-            Token = credentials.Token,
-            Username = credentials.User,
-            Password = credentials.Password,
-        };
+            throw new ArgumentException("Servers está vacío: indica al menos un `nats://host:4222`", nameof(servers));
+        }
+
+        foreach (var parte in partes)
+        {
+            var conEsquema = parte.Contains("://", StringComparison.Ordinal) ? parte : "nats://" + parte;
+            if (!Uri.TryCreate(conEsquema, UriKind.Absolute, out var uri) ||
+                uri.Scheme is not ("nats" or "tls" or "ws" or "wss") ||
+                string.IsNullOrEmpty(uri.Host))
+            {
+                throw new ArgumentException(
+                    $"no se entiende el servidor \"{ConnectSecurity.RedactServers(parte)}\": se espera " +
+                    "`nats://host:4222` (o `tls://host:4222`), con varios separados por coma",
+                    nameof(servers));
+            }
+        }
+
+        return servers;
+    }
+
+    /// <summary>
+    /// Espera a que el broker esté disponible —un servicio que arranca antes que NATS es lo normal en
+    /// un compose— pero NO espera lo que no va a cambiar — 03-delivery.md §6.1.
+    /// </summary>
+    /// <remarks>
+    /// NATS.Net 2.5.16 no reintenta la primera conexión por su cuenta: falla en milisegundos, con la
+    /// causa dentro (A-211). No tiene el defecto de <c>waitOnFirstConnect</c> (Node, A-24: se cuelga) ni
+    /// el de <c>retry_on_initial_connect</c> (<c>async-nats</c>, A-30: queda arrancado y mudo). Pero
+    /// tampoco distingue «el broker aún no está» de «esto no cambia por esperar», así que el bucle es
+    /// del SDK: <see cref="ConnectSecurity.PermanentConnectError"/> decide qué se espera y qué no.
+    /// Con la misma espera con jitter que la reconexión —sin jitter, mil servicios que esperan a un
+    /// NATS que arranca llaman a la vez—.
+    /// </remarks>
+    private static async Task<NatsConnection> ConnectWhenAvailableAsync(
+        NatsOpts natsOptions,
+        ConnectOptions options,
+        CancellationToken cancellationToken)
+    {
+        var warned = false;
+        for (;;)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Una conexión NUEVA por intento: tras un fallo la anterior queda a medias.
+            var connection = new NatsConnection(natsOptions);
+            try
+            {
+                await connection.ConnectAsync().AsTask().WaitAsync(cancellationToken).ConfigureAwait(false);
+                return connection;
+            }
+            catch (Exception e)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                if (e is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+
+                var permanent = ConnectSecurity.PermanentConnectError(e, options.Servers);
+                if (permanent is not null)
+                {
+                    throw permanent;
+                }
+
+                if (!warned)
+                {
+                    warned = true;
+                    options.Logger?.Warn(
+                        "[flux] el broker " + ConnectSecurity.RedactServers(options.Servers) +
+                        " no está disponible; se reintenta con espera y jitter hasta que arranque: " +
+                        e.GetType().Name + ": " + e.Message);
+                }
+            }
+
+            var espera = natsOptions.ReconnectWaitMin +
+                         TimeSpan.FromMilliseconds(Random.Shared.NextDouble() * natsOptions.ReconnectJitter.TotalMilliseconds);
+            await Task.Delay(espera, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -449,6 +668,62 @@ public sealed class FluxBus : IAsyncDisposable
     /// 03-delivery.md §6.
     /// </summary>
     public bool Connected => _connection.ConnectionState == NatsConnectionState.Open;
+
+    // Un aviso por caída y otro por vuelta; la métrica, en cada cambio — 08-observability.md §2.1.
+    private ValueTask OnDisconnected(object? sender, NatsEventArgs e)
+    {
+        if (!_closing)
+        {
+            _metrics.ConnectionState(Flux.ConnectionState.Disconnected);
+            if (Interlocked.Exchange(ref _down, 1) == 0)
+            {
+                _options.Logger?.Warn("[flux] se perdió la conexión con el broker; se reintenta sin límite.");
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private ValueTask OnReconnectFailed(object? sender, NatsEventArgs e)
+    {
+        if (!_closing)
+        {
+            _metrics.ConnectionState(Flux.ConnectionState.Reconnecting);
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private ValueTask OnReconnected(object? sender, NatsEventArgs e)
+    {
+        if (!_closing)
+        {
+            _metrics.ConnectionState(Flux.ConnectionState.Connected);
+            if (Interlocked.Exchange(ref _down, 0) == 1)
+            {
+                _options.Logger?.Warn("[flux] conexión con el broker recuperada.");
+            }
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private async Task WaitConnectedAsync(string subject, CancellationToken cancellationToken)
+    {
+        var inicio = Stopwatch.GetTimestamp();
+        while (!Connected)
+        {
+            if (_closing || Stopwatch.GetElapsedTime(inicio) >= _options.PublishConnectWait)
+            {
+                _metrics.EventPublished(subject, PublishOutcome.Error);
+                throw new RetryableException(
+                    $"sin conexión con el broker: NO se ha publicado nada en \"{subject}\". Se puede repetir sin riesgo (03-delivery.md §6).",
+                    "NOT_CONNECTED");
+            }
+
+            await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     // ─── publish ─────────────────────────────────────────────────────────────
 
@@ -484,6 +759,8 @@ public sealed class FluxBus : IAsyncDisposable
         var parsed = Protocol.ParseSubject(subject); // falla temprano y con un mensaje útil
         var publishOptions = options ?? new PublishOptions();
 
+        // Antes que nada: la librería guarda lo que se le da sin conexión y lo envía al volver, y el error sería falso.
+        await WaitConnectedAsync(subject, cancellationToken).ConfigureAwait(false);
         await EnsureStreamAsync(parsed.Domain, cancellationToken).ConfigureAwait(false);
 
         // UUIDv7: monotónico en el tiempo, así que ordenar por `id` dentro de un mismo
@@ -555,6 +832,12 @@ public sealed class FluxBus : IAsyncDisposable
         }
 
         var payload = Envelope.Serialize(evento);
+        if (payload.Length > Protocol.MaxEventBytes)
+        {
+            throw new EnvelopeException(
+                $"evento de {payload.Length} bytes: el máximo es {Protocol.MaxEventBytes}, para que quepa en la DLQ con sus extensiones. " +
+                "Sube el contenido a almacenamiento de objetos y publica {uri, sha256, bytes} (01-envelope.md §6)");
+        }
 
         // MsgId pone la cabecera Nats-Msg-Id. Deduplica reintentos de PUBLICACIÓN dentro de
         // duplicate_window: un publish que no recibe el ACK del broker por un corte de red
@@ -565,13 +848,30 @@ public sealed class FluxBus : IAsyncDisposable
         // del consumidor — 03-delivery.md §3.
         try
         {
-            var ack = await _jetStream.PublishAsync(
-                subject: subject,
-                data: payload,
-                opts: new NatsJSPubOpts { MsgId = evento.Id },
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-
-            ack.EnsureSuccess();
+            // Guardado: un publish denegado no contesta nunca. Se compite con el `-ERR` del broker — Denials.cs.
+            await GuardAsync(
+                new[] { subject },
+                async token =>
+                {
+                    await Publisher.UntilKnownAsync(
+                        limite => Publisher.SendAsync(
+                            _connection, subject, payload, evento.Id, TtlHeaders(evento.DataClassification), limite, token),
+                        subject,
+                        () => Connected,
+                        () => _closing,
+                        _options.PublishRepeatMax,
+                        _options.PublishAttemptTimeout,
+                        _options.Logger,
+                        token).ConfigureAwait(false);
+                    return true;
+                },
+                "publicar el evento",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (NatsJSApiException e) when (e.Error.ErrCode == TtlDisabled)
+        {
+            _metrics.EventPublished(subject, PublishOutcome.Error);
+            throw TtlNotProvisioned(Protocol.StreamName(parsed.Domain), evento, e);
         }
         catch
         {
@@ -679,9 +979,10 @@ public sealed class FluxBus : IAsyncDisposable
         };
 
         var stream = Protocol.StreamName(parsed.Domain);
-        await AssertSameSubjectAsync(stream, durable, subject, cancellationToken).ConfigureAwait(false);
-        var consumer = await _jetStream
-            .CreateOrUpdateConsumerAsync(stream, requested, cancellationToken)
+        var hint = tenantFilter is not null && subscribeOptions.Durable is null
+            ? TenantDurableHint(tenantFilter, $"\"consumes\": [{{ \"subject\": \"{subject}\", \"tenants\": [\"{tenantFilter}\"] }}]", "consumes[].tenants")
+            : null;
+        var consumer = await EnsureConsumerAsync(stream, durable, requested, cancellationToken, hint)
             .ConfigureAwait(false);
 
         // El servidor no siempre devuelve lo que se le pide. Requisito L2 — 03-delivery.md §2.1.
@@ -690,37 +991,43 @@ public sealed class FluxBus : IAsyncDisposable
             ConsumerConfigSnapshot.Canonical(maxAckPending),
             Snapshot(consumer.Info.Config));
 
+        // El pull denegado NO da error y deja un consumidor inerte que parece sano: hay que
+        // comprobarlo ANTES de devolver, no basta con registrarlo — 06-security.md §3.7.
+        await EnsurePullAllowedAsync(stream, durable, cancellationToken, hint).ConfigureAwait(false);
+
         var subscription = new Subscription(this, subject, durable, stream);
         _subscriptions[subscription] = 0;
-        subscription.Start(consumer, handler, tenantFilter);
+        async Task Verificar(CancellationToken token)
+        {
+            var actual = await _jetStream.GetConsumerAsync(stream, durable, token).ConfigureAwait(false);
+            ConsumerConfigVerifier.AssertHonored(
+                durable, ConsumerConfigSnapshot.Canonical(maxAckPending), Snapshot(actual.Info.Config));
+            var filtro = actual.Info.Config.FilterSubject;
+            if (!string.Equals(filtro, subject, StringComparison.Ordinal))
+            {
+                throw new ConsumerConfigMismatchException(
+                    durable, [new ConfigDifference("filter_subject", subject, filtro ?? "(ninguno)")]);
+            }
+        }
+
+        try
+        {
+            await subscription.StartAsync(handler, tenantFilter, Verificar, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await subscription.UnsubscribeAsync().ConfigureAwait(false);
+            throw;
+        }
+
         return subscription;
     }
 
-    /// <summary>Rechaza un durable que ya es de otro subject (A-262).</summary>
-    /// <remarks>
-    /// Se mira ANTES de crear: <c>CreateOrUpdateConsumerAsync</c> le cambiaría el filtro, y su
-    /// suscripción dejaría de recibir sin que nada fallara.
-    /// </remarks>
-    private async Task AssertSameSubjectAsync(
-        string stream, string durable, string subject, CancellationToken cancellationToken)
-    {
-        string? filtro;
-        try
-        {
-            var existente = await _jetStream.GetConsumerAsync(stream, durable, cancellationToken).ConfigureAwait(false);
-            filtro = existente.Info.Config.FilterSubject;
-        }
-        catch (NatsJSApiException e) when (e.Error.ErrCode == 10014)
-        {
-            return; // el consumidor no existe todavía
-        }
-
-        if (!string.Equals(filtro, subject, StringComparison.Ordinal))
-        {
-            throw new ConsumerConfigMismatchException(
-                durable, [new ConfigDifference("filter_subject", subject, filtro ?? "(ninguno)")]);
-        }
-    }
+    /// <summary>Lo que se le dice a quien no tiene declarado el durable de un tenant — 04-errors.md §5.</summary>
+    internal static string TenantDurableHint(string tenant, string declaracion, string campo) =>
+        $"Esta suscripción filtra por el tenant \"{tenant}\" y tiene su propio durable: el manifiesto tiene que declararlo en " +
+        $"`{campo}` —{declaracion}— y hay que regenerar la ACL y ejecutar `flux provision` (06-security.md §3.0). Si el " +
+        "servicio atiende a todos los tenants, no debe conectar con uno.";
 
     /// <summary>
     /// Traduce la config que devuelve el servidor al snapshot que sabe verificar
@@ -743,7 +1050,7 @@ public sealed class FluxBus : IAsyncDisposable
 
     private static TimeSpan FromNanos(long nanos) => TimeSpan.FromTicks(nanos / 100L);
 
-    private static ConsumerConfigSnapshot Snapshot(ConsumerConfig config) => new()
+    internal static ConsumerConfigSnapshot Snapshot(ConsumerConfig config) => new()
     {
         AckWait = config.AckWait,
         MaxDeliver = (int)config.MaxDeliver,
@@ -761,11 +1068,12 @@ public sealed class FluxBus : IAsyncDisposable
     // ─── despacho ────────────────────────────────────────────────────────────
 
     private async Task DispatchAsync(
-        NatsJSMsg<byte[]> message,
+        PulledMessage message,
         string subject,
         string durable,
         FluxHandler handler,
         string? tenantFilter,
+        CancellationToken stopping,
         CancellationToken cancellationToken)
     {
         // NumDelivered empieza en 1 en la primera entrega, no en 0.
@@ -797,7 +1105,7 @@ public sealed class FluxBus : IAsyncDisposable
         {
             // Cualquier fallo al interpretar el mensaje es, por definición, POISON: no hay
             // CloudEvent que entregar al handler — 04-errors.md §1.3.
-            await HandlePoisonAsync(message, subject, durable, raw, e, cancellationToken).ConfigureAwait(false);
+            await HandlePoisonAsync(message, subject, durable, raw, e, attempt, stopping).ConfigureAwait(false);
             return;
         }
 
@@ -807,16 +1115,11 @@ public sealed class FluxBus : IAsyncDisposable
         if (tenantFilter is not null &&
             !string.Equals(evento.TenantId, tenantFilter, StringComparison.Ordinal))
         {
-            await message.AckAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            await message.AckAsync().ConfigureAwait(false);
             return;
         }
 
-        // WIP mientras el handler vive: resetea el temporizador de reentrega en el servidor
-        // y evita que el mismo evento se ejecute en concurrencia consigo mismo. Cada
-        // ack_wait/2 para que un ciclo perdido no agote el plazo — 03-delivery.md §2.1.
-        using var wipCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var wip = KeepAliveAsync(message, wipCts.Token);
-
+        // El `WIP` lo envía el bucle, por este mensaje y por los que esperan detrás (PullLoop).
         var comienzo = Stopwatch.GetTimestamp();
         Exception? handlerError = null;
         var avisoFirma = false;
@@ -842,7 +1145,7 @@ public sealed class FluxBus : IAsyncDisposable
             // perfectamente y aun así no ser del productor que dice ser.
             if (_options.Validation is { OnConsume: true, Validator: { } consumeValidator })
             {
-                consumeValidator.Check(evento, subject);
+                consumeValidator.CheckRead(evento, subject);
             }
 
             // El contexto del evento entrante se instala aquí. En Go esto obliga a pasar el
@@ -853,6 +1156,11 @@ public sealed class FluxBus : IAsyncDisposable
                 await handler(evento, delivery, cancellationToken).ConfigureAwait(false);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Se agotó la espera de la parada: ni confirmado ni a la DLQ, se reentregará.
+            return;
+        }
         catch (Exception e)
         {
             // Se captura TODO a propósito. En Go hace falta `recover` porque un pánico
@@ -861,15 +1169,10 @@ public sealed class FluxBus : IAsyncDisposable
             // consumidor muerto que parece vivo es peor que uno que se cae.
             handlerError = e;
         }
-        finally
-        {
-            await wipCts.CancelAsync().ConfigureAwait(false);
-            await wip.ConfigureAwait(false);
-        }
 
         if (handlerError is null)
         {
-            await message.AckAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            await message.AckAsync().ConfigureAwait(false);
             // Una vez por evento, y el aviso de firma gana sobre el `ok`.
             _metrics.EventConsumed(
                 subject, durable, avisoFirma ? ConsumeOutcome.InvalidSignature : ConsumeOutcome.Ok);
@@ -878,7 +1181,7 @@ public sealed class FluxBus : IAsyncDisposable
         }
 
         await ResolveFailureAsync(
-            message, subject, durable, evento, attempt, handlerError, avisoFirma, comienzo, cancellationToken)
+            message, subject, durable, evento, attempt, handlerError, avisoFirma, comienzo, stopping)
             .ConfigureAwait(false);
     }
 
@@ -906,7 +1209,7 @@ public sealed class FluxBus : IAsyncDisposable
 
 
     private async Task ResolveFailureAsync(
-        NatsJSMsg<byte[]> message,
+        PulledMessage message,
         string subject,
         string durable,
         FluxEvent evento,
@@ -914,7 +1217,7 @@ public sealed class FluxBus : IAsyncDisposable
         Exception handlerError,
         bool avisoFirma,
         long comienzo,
-        CancellationToken cancellationToken)
+        CancellationToken stopping)
     {
         var classification = _classifier.Classify(handlerError);
 
@@ -938,7 +1241,7 @@ public sealed class FluxBus : IAsyncDisposable
                 delay.ToString(null, CultureInfo.InvariantCulture));
 
             _metrics.EventRetried(subject, durable, attempt);
-            await message.NakAsync(delay: delay, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await message.NakAsync(delay: delay).ConfigureAwait(false);
             return;
         }
 
@@ -946,19 +1249,22 @@ public sealed class FluxBus : IAsyncDisposable
         var dlqEvent = Envelope.ToDlqEvent(evento, new Envelope.DlqInfo(
             reason, attempt, durable, classification.Code + ": " + handlerError.Message));
 
-        try
+        // Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún sitio — 04-errors.md §3.1.
+        var seq = message.Metadata?.Sequence.Stream ?? 0;
+        var guardado = await DlqStore.StoreAsync(
+            () => PublishToDlqAsync(
+                subject,
+                FitDlqEvent(dlqEvent, subject, seq, DlqMsgId(evento.Id, durable, seq), _connection.ServerInfo?.MaxPayload),
+                DlqMsgId(evento.Id, durable, seq),
+                caduca: true,
+                CancellationToken.None),
+            $"para {subject} (evento {evento.Id})",
+            attempt,
+            _options.DlqBudget,
+            stopping,
+            _options.Logger).ConfigureAwait(false);
+        if (!guardado)
         {
-            await PublishToDlqAsync(subject, dlqEvent, "dlq-" + evento.Id + "-" + durable, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            // NO se hace term(): terminar aquí borraría el evento sin haberlo guardado en
-            // ningún sitio. Se deja reentregar — es preferible reprocesar un evento que
-            // perderlo sin rastro. La causa suele ser un problema del broker, no del evento.
-            _options.Logger?.Error(
-                $"[flux] no se pudo publicar en la DLQ para {subject} (evento {evento.Id}): " +
-                $"{e.Message}. El mensaje NO se termina; se reentregará.");
             return;
         }
 
@@ -974,47 +1280,34 @@ public sealed class FluxBus : IAsyncDisposable
             " en " + subject + " tras " + attempt.ToString(CultureInfo.InvariantCulture) +
             " intento(s): " + handlerError.Message);
 
-        await message.AckTerminateAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Envía <c>work-in-progress</c> cada <c>ack_wait/2</c> mientras el handler viva.
-    /// </summary>
-    /// <remarks>
-    /// Es lo único que extiende de verdad el plazo de confirmación. Un handler que supere
-    /// los 30 s sin WIP recibe el mismo mensaje reentregado MIENTRAS aún se está
-    /// ejecutando — 03-delivery.md §2.1.
-    /// </remarks>
-    private static async Task KeepAliveAsync(NatsJSMsg<byte[]> message, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var timer = new PeriodicTimer(Protocol.WorkInProgressInterval);
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-            {
-                await message.AckProgressAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // El handler terminó. Es la salida normal.
-        }
-        catch (Exception)
-        {
-            // El mensaje ya está resuelto o la conexión se cayó. No hay nada que hacer aquí
-            // y desde luego no hay que tumbar el despacho por ello.
-        }
+        await message.AckTerminateAsync().ConfigureAwait(false);
     }
 
     private async Task HandlePoisonAsync(
-        NatsJSMsg<byte[]> message,
+        PulledMessage message,
         string subject,
         string durable,
         byte[] raw,
         Exception error,
-        CancellationToken cancellationToken)
+        int attempt,
+        CancellationToken stopping)
     {
         _options.OnPoison?.Invoke(new PoisonInfo(subject, error, raw));
+
+        _options.Logger?.Error($"[flux] POISON en {subject}: {error.Message}");
+
+        var seq = message.Metadata?.Sequence.Stream ?? 0;
+        var guardado = await DlqStore.StoreAsync(
+            () => PublishRawToDlqAsync(subject, raw, durable, error.Message, seq, attempt, CancellationToken.None),
+            $"el POISON de {subject} (secuencia {seq})",
+            attempt,
+            _options.DlqBudget,
+            stopping,
+            _options.Logger).ConfigureAwait(false);
+        if (!guardado)
+        {
+            return; // no se termina lo que no se ha llegado a guardar
+        }
 
         // El `code` es el estable de la clasificación (MALFORMED_JSON, WRONG_ATTRIBUTE_TYPE,
         // INVALID_SIGNATURE…), nunca el mensaje: un mensaje lleva ids y timestamps y su
@@ -1022,39 +1315,116 @@ public sealed class FluxBus : IAsyncDisposable
         var code = error is ClassifiedException classified ? classified.FluxCode : "POISON";
         _metrics.EventConsumed(subject, durable, MetricLabels.ConsumeOutcomeFor(DlqReason.Poison, code));
         _metrics.EventDlq(subject, durable, DlqReason.Poison, code);
-        _options.Logger?.Error($"[flux] POISON en {subject}: {error.Message}");
 
-        try
+        await message.AckTerminateAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Lleva la secuencia: sin ella, un evento reproducido que vuelve a fallar se descarta como duplicado del primero.</summary>
+    private static string DlqMsgId(string id, string consumer, ulong seq) =>
+        string.Create(CultureInfo.InvariantCulture, $"dlq-{id}-{consumer}-{seq}");
+
+    /// <summary>
+    /// Uno que con sus extensiones <c>dlq*</c> ya no cabe se guarda sin su <c>data</c>, con la referencia a dónde está el original.
+    /// <c>PublishAsync</c> deja sitio para ellas: solo ocurre con un productor que no lo hace.
+    /// </summary>
+    /// <remarks>El broker cuenta las cabeceras en su <c>max_payload</c>: se les deja sitio (A-278).</remarks>
+    private static FluxEvent FitDlqEvent(FluxEvent evento, string subject, ulong seq, string msgId, int? maxPayload)
+    {
+        // 128: la línea de versión, los nombres de las cabeceras y `Nats-TTL`.
+        var limite = Math.Min(Protocol.MaxMessageBytes, maxPayload ?? Protocol.MaxMessageBytes) -
+                     128 - System.Text.Encoding.UTF8.GetByteCount(msgId);
+        if (Envelope.SerializeUnbounded(evento).Length <= limite)
         {
-            await PublishRawToDlqAsync(subject, raw, durable, error.Message, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            // Igual que en la DLQ normal: no se termina lo que no se ha llegado a guardar.
-            _options.Logger?.Error(
-                $"[flux] no se pudo guardar el POISON de {subject} en la DLQ: {e.Message}. Se reentregará.");
-            return;
+            return evento;
         }
 
-        await message.AckTerminateAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        var data = JsonSerializer.SerializeToElement(
+            new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                ["omitido"] = "data",
+                ["stream"] = Protocol.StreamName(Protocol.ParseSubject(subject).Domain),
+                ["seq"] = seq,
+                ["bytes"] = System.Text.Encoding.UTF8.GetByteCount(evento.Data.GetRawText()),
+            },
+            Envelope.JsonOptions);
+        return evento with { Data = data };
     }
 
     private async Task PublishToDlqAsync(
         string subject,
         FluxEvent dlqEvent,
         string msgId,
+        bool caduca,
         CancellationToken cancellationToken)
     {
         var payload = Envelope.Serialize(dlqEvent);
-        var ack = await _jetStream.PublishAsync(
-            subject: Protocol.DlqSubject(subject),
-            data: payload,
-            // El msgID incluye el consumidor: dos consumidores distintos del mismo evento
-            // producen dos entradas de DLQ, y son dos hechos distintos.
-            opts: new NatsJSPubOpts { MsgId = msgId },
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-        ack.EnsureSuccess();
+        var headers = caduca ? TtlHeaders(dlqEvent.DataClassification) : null;
+        var dlqSubject = Protocol.DlqSubject(subject);
+        try
+        {
+            // Un «duplicado» es que ya estaba guardado: SendAsync vuelve sin error.
+            await GuardAsync(
+                new[] { dlqSubject },
+                async token =>
+                {
+                    await Publisher.SendAsync(
+                        _connection, dlqSubject, payload, msgId, headers, _options.PublishAttemptTimeout, token).ConfigureAwait(false);
+                    return true;
+                },
+                "enrutar el evento a la DLQ",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (NatsJSApiException e) when (e.Error.ErrCode == TtlDisabled)
+        {
+            throw TtlNotProvisioned(Protocol.DlqStreamName(Protocol.ParseSubject(subject).Domain), dlqEvent, e);
+        }
+    }
+
+    /// <summary>10166: el stream no tiene <c>allow_msg_ttl</c> y el broker rechaza el mensaje (A-260).</summary>
+    private const int TtlDisabled = 10166;
+
+    private static NatsHeaders? TtlHeaders(DataClassification? classification) =>
+        Protocol.TtlSeconds(classification) is { } s
+            ? new NatsHeaders { [Protocol.TtlHeader] = s.ToString(CultureInfo.InvariantCulture) }
+            : null;
+
+    // No se publica sin la cabecera: sería guardar 30 días lo que se prometió guardar 7.
+    private NotProvisionedException TtlNotProvisioned(string stream, FluxEvent evento, Exception causa) =>
+        new(
+            ResourceKind.Stream,
+            stream,
+            null,
+            _options.Service,
+            "$JS.API.STREAM.UPDATE." + stream,
+            causa,
+            $"el stream \"{stream}\" no admite caducidad por mensaje (`allow_msg_ttl`), y un evento " +
+            $"`{evento.DataClassification?.ToString().ToLowerInvariant()}` debe borrarse a las " +
+            $"{Protocol.TtlSeconds(evento.DataClassification) / 3600} h (06-security.md §5). No se ha guardado. " +
+            "Actualízalo con `flux provision <services.json>`, con credenciales de operación; no toca los mensajes que ya tiene.");
+
+    /// <summary>La clasificación que declara un cuerpo que no es un evento válido, si se puede leer.</summary>
+    private static DataClassification? DeclaredClassification(byte[] raw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("dataclassification", out var c) &&
+                   c.ValueKind == JsonValueKind.String
+                ? c.GetString() switch
+                {
+                    "public" => DataClassification.Public,
+                    "internal" => DataClassification.Internal,
+                    "confidential" => DataClassification.Confidential,
+                    "restricted" => DataClassification.Restricted,
+                    _ => null,
+                }
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -1070,6 +1440,8 @@ public sealed class FluxBus : IAsyncDisposable
         byte[] raw,
         string consumer,
         string error,
+        ulong seq,
+        int attempts,
         CancellationToken cancellationToken)
     {
         var eventId = Protocol.NewEventId().ToString();
@@ -1102,16 +1474,21 @@ public sealed class FluxBus : IAsyncDisposable
             CorrelationId = eventId,
             TenantId = "system",
             ProducerVersion = _options.Version,
-            DataClassification = DataClassification.Internal,
+            // Lleva el cuerpo entero, así que hereda lo que diga de sí mismo; si no lo dice, puede ser también PII.
+            DataClassification = DeclaredClassification(raw) ?? DataClassification.Confidential,
             DlqReason = DlqReason.Poison,
-            DlqAttempts = 1,
+            DlqAttempts = attempts,
             DlqConsumer = consumer,
-            DlqError = Envelope.Truncate(error, Envelope.MaxDlqErrorChars),
+            DlqError = Text.TruncateUtf8Bytes(error, Envelope.MaxDlqErrorBytes),
             DlqTime = now,
             Data = data,
         };
 
-        await PublishToDlqAsync(subject, envelope, "poison-" + eventId, cancellationToken).ConfigureAwait(false);
+        // El `id` es nuevo en cada intento: la identidad del mensaje es su secuencia, y con ella un reintento no lo duplica.
+        var msgId = string.Create(
+            CultureInfo.InvariantCulture,
+            $"poison-{Protocol.StreamName(Protocol.ParseSubject(subject).Domain)}-{consumer}-{seq}");
+        await PublishToDlqAsync(subject, envelope, msgId, caduca: true, cancellationToken).ConfigureAwait(false);
     }
 
     // ─── provisión de streams ────────────────────────────────────────────────
@@ -1132,6 +1509,8 @@ public sealed class FluxBus : IAsyncDisposable
                 // Duplicates solo aplica a PUBLICACIONES. Ver Protocol.DuplicateWindow.
                 DuplicateWindow = Protocol.DuplicateWindow,
                 NumReplicas = _options.StreamReplicas,
+                // Sin esto el broker rechaza un evento `confidential` — 06-security.md §5.
+                AllowMsgTTL = true,
             },
             cancellationToken);
     }
@@ -1151,6 +1530,8 @@ public sealed class FluxBus : IAsyncDisposable
                 // Más larga a propósito: la DLQ es material forense — 02-naming.md §3.3.
                 MaxAge = Protocol.DlqStreamMaxAge,
                 NumReplicas = _options.StreamReplicas,
+                // Sin esto el broker rechaza un evento `confidential` — 06-security.md §5.
+                AllowMsgTTL = true,
             },
             cancellationToken);
     }
@@ -1174,15 +1555,36 @@ public sealed class FluxBus : IAsyncDisposable
             return;
         }
 
+        var infoSubject = "$JS.API.STREAM.INFO." + name;
         try
         {
-            await _jetStream.GetStreamAsync(name, cancellationToken: cancellationToken).ConfigureAwait(false);
+            await GuardAsync(
+                new[] { infoSubject },
+                token => _jetStream.GetStreamAsync(name, cancellationToken: token).AsTask(),
+                "abrir el stream `" + name + "`",
+                cancellationToken).ConfigureAwait(false);
         }
-        catch (NatsJSApiException e) when (e.Error.Code == 404)
+        // Solo «no existe» autoriza a crearlo. Cualquier otro fallo de la consulta —un permiso
+        // denegado, un JetStream apagado— NO cae en el crear: el error que llegaría sería el de
+        // crear, que no explica nada de lo que pasó de verdad. Una consulta denegada es
+        // PERMISSION_DENIED (no se sabe si falta), no NOT_PROVISIONED — 04-errors.md §5.
+        catch (NatsJSApiException e) when (IsNotFound(e, ResourceKind.Stream))
         {
+            var createSubject = "$JS.API.STREAM.CREATE." + name;
             try
             {
-                await _jetStream.CreateStreamAsync(configFactory(), cancellationToken).ConfigureAwait(false);
+                await GuardAsync(
+                    new[] { createSubject },
+                    token => _jetStream.CreateStreamAsync(configFactory(), token).AsTask(),
+                    "crear el stream `" + name + "`",
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (PermissionDeniedException denied) when (denied.Operation == DeniedOperation.Publish &&
+                                                          denied.DeniedSubject == createSubject)
+            {
+                // «Falta y no puedo crearlo»: la pareja crear → denegado Y consultar → no existe.
+                throw new NotProvisionedException(
+                    ResourceKind.Stream, name, null, _options.Service, denied.DeniedSubject, denied);
             }
             catch (NatsJSApiException)
             {
@@ -1193,6 +1595,232 @@ public sealed class FluxBus : IAsyncDisposable
 
         _ensuredStreams[name] = 0;
     }
+
+    /// <summary>
+    /// Toma el consumidor durable si existe y, solo si no existe, lo crea — <b>info antes de
+    /// crear</b> — 06-security.md §3.4.
+    /// </summary>
+    /// <remarks>
+    /// En producción lo aprovisiona <c>flux provision</c>, y entonces el SDK no necesita permiso de
+    /// creación: intentar crear primero provocaba una denegación espuria en cada arranque. Que ya
+    /// exista con otra configuración no es un error de aquí: lo decide
+    /// <see cref="ConsumerConfigVerifier"/>. Si no existe y crearlo está DENEGADO, no es un fallo de
+    /// red ni un timeout: es que nadie lo aprovisionó — <see cref="NotProvisionedException"/>.
+    /// </remarks>
+    internal async Task<INatsJSConsumer> EnsureConsumerAsync(
+        string stream,
+        string durable,
+        ConsumerConfig requested,
+        CancellationToken cancellationToken,
+        string? hint = null)
+    {
+        var infoSubject = $"$JS.API.CONSUMER.INFO.{stream}.{durable}";
+        // El filtro del durable que ya existe se compara antes de crear nada y sin tocarlo: es de otro subject y
+        // su suscripción dejaría de recibir sin que nada fallara (A-262).
+        async Task<INatsJSConsumer> Info(CancellationToken token)
+        {
+            var existente = await _jetStream.GetConsumerAsync(stream, durable, token).ConfigureAwait(false);
+            var varios = existente.Info.Config.FilterSubjects?.ToList() ?? [];
+            var filtro = existente.Info.Config.FilterSubject ?? (varios.Count == 1 ? varios[0] : null);
+            if (requested.FilterSubject is { } pedido && !string.Equals(filtro, pedido, StringComparison.Ordinal))
+            {
+                throw new ConsumerConfigMismatchException(
+                    durable, [new ConfigDifference("filter_subject", pedido, filtro ?? "(ninguno)")]);
+            }
+
+            return existente;
+        }
+
+        var attempt = $"consultar el consumidor `{durable}` del stream `{stream}`";
+
+        try
+        {
+            return await GuardAsync(new[] { infoSubject }, Info, attempt, cancellationToken, hint).ConfigureAwait(false);
+        }
+        catch (NatsJSApiException e) when (IsNotFound(e, ResourceKind.Consumer))
+        {
+            // No existe: se intenta crearlo (desarrollo, o una ACL amplia).
+        }
+
+        var createSubject = $"$JS.API.CONSUMER.CREATE.{stream}.{durable}.{requested.FilterSubject}";
+        try
+        {
+            return await GuardAsync(
+                new[] { createSubject },
+                token => _jetStream.CreateConsumerAsync(stream, requested, token).AsTask(),
+                $"crear el consumidor `{durable}` del stream `{stream}`",
+                cancellationToken,
+                hint).ConfigureAwait(false);
+        }
+        catch (PermissionDeniedException denied) when (denied.Operation == DeniedOperation.Publish &&
+                                                      denied.DeniedSubject == createSubject)
+        {
+            throw new NotProvisionedException(
+                ResourceKind.Consumer, durable, stream, _options.Service, denied.DeniedSubject, denied, hint: hint);
+        }
+        catch (NatsJSApiException)
+        {
+            // Otra instancia del servicio pudo crearlo entre la pregunta y la creación.
+            return await GuardAsync(new[] { infoSubject }, Info, attempt, cancellationToken, hint).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Comprueba que el servicio PUEDE pedir mensajes de su consumidor, o falla con
+    /// <see cref="PermissionDeniedException"/> nombrando el subject denegado.
+    /// </summary>
+    /// <remarks>
+    /// <b>Por qué una sonda y no esperar al primer pull.</b> Un pull denegado no da error: el servidor
+    /// descarta el mensaje y manda un <c>-ERR</c> aparte (A-20). NATS.Net publica el primer pull desde
+    /// una tarea de fondo, sin orden respecto a quien llama (A-212): mirar «un poco después» es una
+    /// carrera, y la detección NO DEBE depender de un temporizador fijo. Lo determinista es no
+    /// depender del pull de la librería: se pregunta lo mismo sobre <b>el mismo subject</b>
+    /// (<c>$JS.API.CONSUMER.MSG.NEXT.&lt;stream&gt;.&lt;durable&gt;</c>) con una petición propia y se compite
+    /// su respuesta con la denegación. El cuerpo es un JSON truncado, <c>{</c>, <b>a propósito</b>: el
+    /// servidor lo contesta <c>400 Bad Request</c> al instante, sin apuntar la petición como pendiente
+    /// y sin sacar ningún mensaje del consumidor (cualquier pull válido podría llevarse uno, que
+    /// quedaría sin ack hasta <c>ack_wait</c>). Medido: 400 en ~11 ms con el permiso, y sin respuesta
+    /// más un <c>-ERR</c> sin él.
+    /// <para>
+    /// Si la sonda no obtiene ni respuesta ni denegación (el broker no contesta, o contesta algo
+    /// inesperado) NO se falla: se avisa por el logger y se sigue. No poder comprobarlo no es lo mismo
+    /// que estar denegado.
+    /// </para>
+    /// </remarks>
+    internal async Task EnsurePullAllowedAsync(
+        string stream, string durable, CancellationToken cancellationToken, string? hint = null)
+    {
+        var subject = $"$JS.API.CONSUMER.MSG.NEXT.{stream}.{durable}";
+        // Una denegación de un intento anterior sobre este durable no debe condenar a este.
+        _denials.Forget(subject);
+
+        try
+        {
+            var reply = await GuardAsync(
+                new[] { subject },
+                token => _connection.RequestAsync<byte[], byte[]>(
+                    subject,
+                    new byte[] { (byte)'{' },
+                    replyOpts: new NatsSubOpts { Timeout = PullProbeTimeout },
+                    cancellationToken: token).AsTask(),
+                $"pedir mensajes del consumidor `{durable}` del stream `{stream}` (sin ese permiso el " +
+                "consumidor se quedaría inerte, sin recibir nada y sin ningún error)",
+                cancellationToken,
+                hint).ConfigureAwait(false);
+
+            if (reply.Headers?.Code != 400)
+            {
+                _options.Logger?.Warn(
+                    $"[flux] no se pudo comprobar el permiso de pull de `{durable}` en `{stream}`: la sonda no " +
+                    $"obtuvo el 400 esperado (respuesta {reply.Headers?.Code}). Si la ACL no concede `{subject}`, " +
+                    "el consumidor se quedará inerte y solo lo dirá este logger");
+            }
+        }
+        catch (Exception e) when (e is NatsException or TimeoutException)
+        {
+            _options.Logger?.Warn(
+                $"[flux] no se pudo comprobar el permiso de pull de `{durable}` en `{stream}`: la sonda no obtuvo " +
+                $"respuesta ({e.GetType().Name}). Si la ACL no concede `{subject}`, el consumidor se quedará " +
+                "inerte y solo lo dirá este logger");
+        }
+    }
+
+    /// <summary>Cuánto espera la sonda del pull. Una respuesta o una denegación llegan en ~1 ms.</summary>
+    private static readonly TimeSpan PullProbeTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Ejecuta una operación contra el broker <b>y</b> vigila una denegación que la invalide — ver
+    /// Denials.cs.
+    /// </summary>
+    /// <remarks>
+    /// Gana la primera: la respuesta del broker, o la denegación de alguno de los
+    /// <paramref name="subjects"/> publicados —o de la suscripción al inbox, sin la cual la respuesta
+    /// no podría llegar nunca—. Una denegación llega en milisegundos; sin esta carrera, el mismo fallo
+    /// es un timeout de 5 a 10 s.
+    /// </remarks>
+    /// <exception cref="PermissionDeniedException">El broker denegó alguno de esos subjects.</exception>
+    internal async Task<T> GuardAsync<T>(
+        IReadOnlyCollection<string> subjects,
+        Func<CancellationToken, Task<T>> operation,
+        string attempt,
+        CancellationToken cancellationToken,
+        string? hint = null)
+    {
+        // Sin suscripción al inbox ninguna respuesta puede llegar: no tiene sentido esperarla.
+        if (_denials.InboxDenial is { } inbox)
+        {
+            throw Denied(inbox, attempt);
+        }
+
+        using var watch = _denials.StartWatch(d =>
+            d.Action == DeniedAction.Publish
+                ? subjects.Contains(d.Subject)
+                : d.Subject.StartsWith(_inboxPrefix + ".", StringComparison.Ordinal));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        var work = operation(cts.Token);
+        var first = await Task.WhenAny(work, watch.Denied).ConfigureAwait(false);
+        if (ReferenceEquals(first, work))
+        {
+            return await work.ConfigureAwait(false);
+        }
+
+        // Gana la denegación. La operación se cancela y su fallo (que será un timeout o una
+        // cancelación) se observa para que no quede como excepción sin atender.
+        await cts.CancelAsync().ConfigureAwait(false);
+        _ = work.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        throw Denied(await watch.Denied.ConfigureAwait(false), attempt, hint);
+    }
+
+    private PermissionDeniedException Denied(Denial denial, string attempt, string? hint = null) =>
+        new(
+            _options.Service,
+            denial.Action == DeniedAction.Publish ? DeniedOperation.Publish : DeniedOperation.Subscribe,
+            denial.Subject,
+            attempt,
+            hint is null
+                ? null
+                : PermissionDeniedException.DefaultHint(
+                    denial.Action == DeniedAction.Publish ? DeniedOperation.Publish : DeniedOperation.Subscribe,
+                    denial.Subject) + " " + hint);
+
+    /// <summary>
+    /// Una denegación que NO tiene a nadie esperándola: un <c>ack</c>, un WIP o el pull de un
+    /// consumidor que ya estaba en marcha. Son publicaciones sueltas: sin esto no dejan rastro.
+    /// </summary>
+    /// <remarks>
+    /// Sin permiso de ack, cada evento se procesa bien y se REENTREGA cada <c>ack_wait</c> para
+    /// siempre, sin ningún error; sin permiso de pull, el consumidor no recibe nada y parece sano. Dos
+    /// fallos de configuración que se manifiestan como «no pasa nada». Se avisa UNA vez por subject
+    /// — 06-security.md §3.7.
+    /// </remarks>
+    private void ReportDenial(Denial denial)
+    {
+        if (!_denials.FirstTime(denial))
+        {
+            return;
+        }
+
+        var subject = denial.Normalized();
+        var efecto = subject.StartsWith("$JS.ACK.", StringComparison.Ordinal)
+            ? " Sin permiso de ack, cada evento se procesa y se REENTREGA cada ack_wait, sin fin y sin error."
+            : subject.StartsWith("$JS.API.CONSUMER.MSG.NEXT.", StringComparison.Ordinal)
+                ? " Sin permiso de pull, el consumidor no recibe nada y parece sano."
+                : string.Empty;
+
+        _options.Logger?.Error(
+            "[flux] el broker denegó " + (denial.Action == DeniedAction.Publish ? "publicar en" : "suscribirse a") +
+            " \"" + subject + "\" a \"" + _options.Service + "\": falta ese permiso en su ACL." + efecto +
+            " (06-security.md §3)");
+    }
+
+    private static bool IsNotFound(NatsJSApiException e, ResourceKind kind) =>
+        e.Error.ErrCode == (kind == ResourceKind.Stream ? 10059 : 10014) ||
+        (e.Error.Code == 404 && e.Error.ErrCode == 0);
 
     // ─── ciclo de vida ───────────────────────────────────────────────────────
 
@@ -1209,10 +1837,14 @@ public sealed class FluxBus : IAsyncDisposable
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        foreach (var subscription in _subscriptions.Keys)
-        {
-            await subscription.UnsubscribeAsync().ConfigureAwait(false);
-        }
+        _closing = true;
+        // A la vez: el tope de la parada es uno, no uno por suscripción.
+        await Task.WhenAll(
+                _subscriptions.Keys.Select(x => x.UnsubscribeAsync())
+                    .Concat(_tracked.Values.ToList().Select(stop => stop())))
+            .ConfigureAwait(false);
+
+        _tracked.Clear();
 
         _subscriptions.Clear();
         _metrics.ConnectionState(Flux.ConnectionState.Disconnected);
@@ -1225,7 +1857,7 @@ public sealed class FluxBus : IAsyncDisposable
         private readonly FluxBus _bus;
         private readonly string _stream;
         private readonly CancellationTokenSource _cts = new();
-        private Task? _loop;
+        private PullLoop? _loop;
         private Task? _pendingPoll;
         private int _stopped;
 
@@ -1243,9 +1875,19 @@ public sealed class FluxBus : IAsyncDisposable
         /// <inheritdoc />
         public string Durable { get; }
 
-        internal void Start(INatsJSConsumer consumer, FluxHandler handler, string? tenantFilter)
+        internal async Task StartAsync(
+            FluxHandler handler, string? tenantFilter, Func<CancellationToken, Task> verify, CancellationToken cancellationToken)
         {
-            _loop = Task.Run(() => ConsumeAsync(consumer, handler, tenantFilter), CancellationToken.None);
+            PullLoop? loop = null;
+            loop = new PullLoop(
+                _bus,
+                _stream,
+                Durable,
+                $"la suscripción a {Subject}",
+                (m, ct) => _bus.DispatchAsync(m, Subject, Durable, handler, tenantFilter, loop!.Stopping, ct),
+                verify);
+            _loop = loop;
+            await loop.StartAsync(cancellationToken).ConfigureAwait(false);
 
             // Segunda fuente de flux_consumer_pending. Ver PollPendingAsync y
             // 08-observability.md §2.3.
@@ -1314,83 +1956,30 @@ public sealed class FluxBus : IAsyncDisposable
             }
         }
 
-        private async Task ConsumeAsync(INatsJSConsumer consumer, FluxHandler handler, string? tenantFilter)
-        {
-            try
-            {
-                await foreach (var message in consumer
-                                   .ConsumeAsync<byte[]>(cancellationToken: _cts.Token)
-                                   .ConfigureAwait(false))
-                {
-                    try
-                    {
-                        await _bus.DispatchAsync(message, Subject, Durable, handler, tenantFilter, _cts.Token)
-                            .ConfigureAwait(false);
-                    }
-                    catch (Exception e)
-                    {
-                        // Sin este catch, un fallo inesperado del despacho —por ejemplo que
-                        // la publicación en la DLQ falle de una forma no prevista— rompe el
-                        // `await foreach` y el consumidor deja de consumir EN SILENCIO: sin
-                        // log, y con Connected == true, así que el healthcheck sigue
-                        // diciendo que todo va bien. Un consumidor muerto que parece vivo es
-                        // peor que uno que se cae. El mensaje no se confirma y se reentrega.
-                        _bus._options.Logger?.Error(
-                            $"[flux] fallo inesperado despachando {Subject}: {e.Message}. " +
-                            "El mensaje no se confirma y será reentregado.");
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Unsubscribe o cierre del bus. Salida normal.
-            }
-            catch (Exception e)
-            {
-                // El propio bucle murió (conexión perdida de forma irrecuperable, consumidor
-                // borrado en el servidor…). Se registra en alto: a partir de aquí este
-                // subject ya NO se está consumiendo y alguien tiene que enterarse.
-                _bus._options.Logger?.Error(
-                    $"[flux] el bucle de consumo de {Subject} ({Durable}) ha terminado con error: " +
-                    $"{e.Message}. ESTE SUBJECT YA NO SE ESTÁ CONSUMIENDO.");
-            }
-        }
-
         /// <inheritdoc />
         public async Task UnsubscribeAsync()
         {
-            if (Interlocked.Exchange(ref _stopped, 1) == 1)
+            var primera = Interlocked.Exchange(ref _stopped, 1) == 0;
+            if (primera)
+            {
+                await _cts.CancelAsync().ConfigureAwait(false);
+            }
+
+            if (_loop is not null)
+            {
+                await _loop.StopAsync().ConfigureAwait(false);
+            }
+
+            if (!primera)
             {
                 return;
             }
 
-            await _cts.CancelAsync().ConfigureAwait(false);
-
-            if (_loop is not null)
-            {
-                try
-                {
-                    await _loop.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Esperado.
-                }
-            }
-
             if (_pendingPoll is not null)
             {
-                try
-                {
-                    await _pendingPoll.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Esperado.
-                }
+                await _pendingPoll.ConfigureAwait(false);
             }
 
-            _cts.Dispose();
             _bus.Forget(this);
         }
 
