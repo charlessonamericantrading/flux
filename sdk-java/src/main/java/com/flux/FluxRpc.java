@@ -1157,7 +1157,7 @@ public final class FluxRpc {
     private void poison(String op, FluxErrors.PoisonException error, String logLine) {
         log(System.Logger.Level.ERROR, "POISON en \"" + op + "\": " + logLine);
         // `raw` va vacio a proposito: una peticion PUEDE llevar datos personales (11-request-reply.md §3.6).
-        FluxBus.PoisonListener listener = options().onPoison;
+        FluxBus.PoisonListener listener = bus.onPoison;
         if (listener != null) {
             listener.onPoison(new FluxBus.PoisonInfo("rpc." + op, error, new byte[0]));
         }

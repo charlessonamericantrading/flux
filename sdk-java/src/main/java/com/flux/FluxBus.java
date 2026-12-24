@@ -614,6 +614,8 @@ public final class FluxBus implements AutoCloseable {
     /** Lo que jnats notifica: denegaciones de permisos, errores del broker, durables borrados. */
     final FluxListener listener;
     final Classifier classifier;
+    final PoisonListener onPoison;
+    final DlqListener onDlq;
     final MetricsSink metrics;
     private final TenantLabels labels;
     final Signing.Signer signer;
@@ -664,13 +666,18 @@ public final class FluxBus implements AutoCloseable {
         this.jsm = jsm;
         this.options = options;
         this.listener = listener;
-        this.classifier = new Classifier(options.classifierOptions);
-        this.labels = new TenantLabels(options.metrics);
+        // Aqui y en ningun otro sitio se aisla lo que escribe el usuario (A-288).
+        UserCode user = new UserCode(this::log);
+        this.classifier = new Classifier(options.classifierOptions == null
+                ? null : options.classifierOptions.wrapRules(user::rule));
+        this.labels = new TenantLabels(user.metrics(options.metrics));
+        this.onPoison = user.onPoison(options.onPoison);
+        this.onDlq = user.onDlq(options.onDlq);
         this.metrics = this.labels;
         // Las claves se decodifican UNA vez, en connect(): un PEM mal escrito debe romper
         // el arranque del servicio y no la primera publicacion a las 3 de la manana.
         this.signer = Signing.createSigner(options.signing);
-        this.verifier = Signing.createVerifier(options.signing);
+        this.verifier = Signing.createVerifier(options.signing, warn -> user.consumer("el aviso de la firma", warn));
         // Los esquemas se compilan UNA vez, por el mismo motivo y ademas por throughput:
         // compilar un JSON Schema por evento esta en la ruta caliente. En modo OFF esto
         // devuelve null y no se carga ni la libreria de validacion — 00-protocol.md §5.
@@ -1667,8 +1674,8 @@ public final class FluxBus implements AutoCloseable {
                 : consumeOutcome(reason, classification.code()));
         metrics.eventDlq(subject, durable, reason, classification.code());
         metrics.handlerDuration(subject, durable, elapsedSeconds(inicio));
-        if (options.onDlq != null) {
-            options.onDlq.onDlq(new DlqEventInfo(subject, event, classification));
+        if (onDlq != null) {
+            onDlq.onDlq(new DlqEventInfo(subject, event, classification));
         }
         log(System.Logger.Level.ERROR, "DLQ (" + reason.wire() + ") " + classification.code()
                 + " en " + subject + " tras " + attempt + " intento(s): " + messageOf(handlerError));
@@ -1825,8 +1832,8 @@ public final class FluxBus implements AutoCloseable {
 
     private void handlePoison(String subject, String durable, io.nats.client.Message msg,
                               RuntimeException error, int attempt, long sequence, BooleanSupplier stopped) {
-        if (options.onPoison != null) {
-            options.onPoison.onPoison(new PoisonInfo(subject, error, msg.getData()));
+        if (onPoison != null) {
+            onPoison.onPoison(new PoisonInfo(subject, error, msg.getData()));
         }
         // El `code` es el estable de la clasificacion (MALFORMED_JSON, WRONG_ATTRIBUTE_TYPE…),
         // nunca el mensaje: un mensaje lleva ids y timestamps y su cardinalidad infinita

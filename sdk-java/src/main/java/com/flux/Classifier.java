@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
@@ -246,6 +247,18 @@ public final class Classifier {
         public ClassifierOptions timeoutPolicy(TimeoutPolicy policy) {
             this.timeoutPolicy = policy;
             return this;
+        }
+
+        /** Una copia con cada regla envuelta: las opciones son de quien las escribio y no se tocan. */
+        ClassifierOptions wrapRules(BiFunction<Integer, Rule, Rule> wrap) {
+            ClassifierOptions copy = new ClassifierOptions();
+            copy.unknownErrorPolicy = unknownErrorPolicy;
+            copy.unknownRetryBudget = unknownRetryBudget;
+            copy.timeoutPolicy = timeoutPolicy;
+            for (int i = 0; i < rules.size(); i++) {
+                copy.rules.add(wrap.apply(i, rules.get(i)));
+            }
+            return copy;
         }
 
         /** Regla propia, evaluada antes que todo lo demas salvo los errores tipados. */

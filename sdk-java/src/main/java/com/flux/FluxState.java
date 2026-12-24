@@ -1097,8 +1097,8 @@ public final class FluxState {
             if (c.errorClass() == ErrorClass.POISON) {
                 // POISON es lo que despierta a alguien: term() + DLQ + ALERTA. `raw` va vacio a proposito: el cuerpo de una entrada de
                 // estado puede llevar datos personales (10-state.md §6).
-                if (o.onPoison != null) {
-                    o.onPoison.onPoison(new FluxBus.PoisonInfo(msg.getSubject(), e, new byte[0]));
+                if (bus.onPoison != null) {
+                    bus.onPoison.onPoison(new FluxBus.PoisonInfo(msg.getSubject(), e, new byte[0]));
                 }
                 log(System.Logger.Level.ERROR, "POISON " + c.code() + " en " + subjectLabel + " (clave " + key + "): "
                         + (e instanceof FluxErrors.FluxException fe ? fe.getMessage() : c.code()));
@@ -1109,8 +1109,8 @@ public final class FluxState {
             bus.metrics.eventConsumed(subjectLabel, consumerLabel, outcome);
             bus.metrics.eventDlq(subjectLabel, consumerLabel, reason, c.code());
             bus.metrics.handlerDuration(subjectLabel, consumerLabel, (System.nanoTime() - start) / 1e9);
-            if (o.onDlq != null) {
-                o.onDlq.onDlq(new FluxBus.DlqEventInfo(msg.getSubject(), dlqEvent, c));
+            if (bus.onDlq != null) {
+                bus.onDlq.onDlq(new FluxBus.DlqEventInfo(msg.getSubject(), dlqEvent, c));
             }
             msg.term();
         }

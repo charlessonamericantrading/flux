@@ -56,6 +56,7 @@ import {
 } from "./rpc.js";
 import { createClassifier, createDetailedClassifier, type ClassifierOptions } from "./classify.js";
 import { NO_METRICS, type MetricsSink } from "./metrics.js";
+import { isolateUserCode } from "./user-code.js";
 import { truncateUtf8Bytes } from "./text.js";
 import {
   createSigner,
@@ -354,6 +355,7 @@ export class FluxBus {
     jsm: JetStreamManager,
     opts: ConnectOptions,
   ) {
+    opts = isolateUserCode(opts);
     this.#nc = nc;
     this.#js = js;
     this.#jsm = jsm;
