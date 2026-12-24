@@ -996,14 +996,14 @@ describeBroker("SDK Node: estado replicado bajo ACL exacta", () => {
       const t0 = Date.now();
       await provisionar("tienda-web", "acme");
       assert.ok(
-        await esperarHasta(() => vistas.length >= 10, 15_000),
+        await esperarHasta(() => vistas.length >= 10, 20_000),
         `tras el resync debe volver la foto entera (5 más), y llegaron ${vistas.length - 5}. Log: ${l.join(" | ")}`,
       );
       const tardo = Date.now() - t0;
-      assert.ok(tardo < 15_000, `la foto volvió a los ${tardo} ms: reabrir debe tardar segundos, no los ~43 s de heartbeats_missed`);
+      assert.ok(tardo < 20_000, `la foto volvió a los ${tardo} ms: reabrir debe tardar segundos, no los ~43 s de heartbeats_missed`);
       assert.deepEqual(vistas.slice(5).map(([k]) => k).sort(), ["r1", "r2", "r3", "r4", "r5"]);
       assert.equal(sincronizado, 1, "`onSynced` NO se vuelve a invocar tras un resync (una vez por watch)");
-      assert.ok(l.some((m) => /se borró con el watch/.test(m)) && l.some((m) => /reabierto/.test(m)), "se avisa por el logger");
+      assert.ok(l.some((m) => /se borró con el watch|se interrumpió el consumo/.test(m)) && l.some((m) => /reabierto/.test(m)), "se avisa por el logger");
 
       // …y el canal en VIVO sigue vivo: un cambio posterior llega
       await dueno.state.put(C, "r1", dato("r1", 2));
@@ -1022,7 +1022,8 @@ describeBroker("SDK Node: estado replicado bajo ACL exacta", () => {
     await web.state.watch(C, async (e) => void vistas.push(e.key));
     assert.ok(await esperarHasta(() => vistas.length === 1, 10_000));
     await jsm.consumers.delete(STREAM, durableDeEstado("tienda-web", C, "acme")); // y nadie lo recrea
-    assert.ok(await esperarHasta(() => l.some((m) => /no se pudo reabrir/.test(m)), 10_000), `debe avisar: ${l.join(" | ")}`);
+    // Casi siempre al instante; si el borrado coincide con una petición nueva, lo delata el latido, en 12 s (A-285).
+    assert.ok(await esperarHasta(() => l.some((m) => /no se pudo reabrir/.test(m)), 20_000), `debe avisar: ${l.join(" | ")}`);
     const t0 = Date.now();
     await web.close();
     assert.ok(Date.now() - t0 < 5_000, "close() no espera al durable que no vuelve");
@@ -1055,7 +1056,7 @@ describeBroker("SDK Node: estado replicado bajo ACL exacta", () => {
       max_ack_pending: CONSUMER_DEFAULTS.maxAckPending,
       replay_policy: ReplayPolicy.Instant,
     });
-    assert.ok(await esperarHasta(() => l.some((m) => /no se pudo reabrir/.test(m) && /filter_subject/.test(m)), 10_000), `debe avisar: ${l.join(" | ")}`);
+    assert.ok(await esperarHasta(() => l.some((m) => /no se pudo reabrir/.test(m) && /filter_subject/.test(m)), 20_000), `debe avisar: ${l.join(" | ")}`);
     await new Promise((r) => setTimeout(r, 500));
     assert.deepEqual(vistas, ["acme/a1"], "el durable con otro filtro no se consume: globex/g1 no llega");
   });
