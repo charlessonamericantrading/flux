@@ -681,7 +681,7 @@ final class StateClient
 
         // 5. Si hay L3 al consumir: `data` contra su esquema.
         if ($this->options->validation?->onConsume === true) {
-            $this->validator?->validate($event, $subject);
+            $this->validator?->validate($event, $subject, reading: true);
         }
 
         return [

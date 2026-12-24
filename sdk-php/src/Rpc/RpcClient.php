@@ -278,7 +278,10 @@ final class RpcClient
 
         // 5. Una respuesta: con L3, `data` contra el esquema de la respuesta; se devuelve el `data`.
         if ($this->validator !== null) {
-            $fallo = $this->validator->checkData($p->replyUri, $event->data, $p->operation);
+            // El esquema que declara la respuesta, si es de esta operación: quien responde puede ir un MINOR por delante
+            // (05-compatibility.md §2). Si declara otra cosa, el que se espera.
+            $declared = Validator::sameFamily($event->dataschema, $p->replyUri) ? $event->dataschema : $p->replyUri;
+            $fallo = $this->validator->checkData($declared, $event->data, $p->operation, reading: true);
             if ($fallo !== null) {
                 if ($this->validator->isStrict()) {
                     throw $this->asRpcSchemaError($fallo, 'respuesta', $p->operation);

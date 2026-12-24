@@ -971,7 +971,7 @@ final class FluxBus
             // cambiar entre entregas, así que reintentarlo son 51 minutos de cola bloqueada
             // para llegar al mismo sitio — 04-errors.md §1.2.
             if ($this->options->validation?->onConsume === true) {
-                $this->validator?->validate($event, $subject);
+                $this->validator?->validate($event, $subject, reading: true);
             }
 
             EventContext::run(

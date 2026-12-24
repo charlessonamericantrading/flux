@@ -28,7 +28,15 @@ final class Validator
      */
     private const MAX_ERRORS = 100;
 
+    private const SCHEMA_MAPS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'];
+    private const SCHEMA_LISTS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'];
+    private const SCHEMA_VALUES = ['items', 'contains', 'not', 'if', 'then', 'else', 'propertyNames', 'additionalProperties', 'unevaluatedProperties', 'unevaluatedItems'];
+
+    /** @var array<string,string> URI del bundle → URI de su versión de lectura, ya registrada */
+    private array $readers = [];
+
     /**
+     * @param array<string,array<string,mixed>> $schemas los del bundle, por URI
      * @param array<string,true> $known URIs que el bundle empaqueta, para distinguir
      *        "no valida" de "no lo puedo comprobar" sin preguntarle al loader.
      */
@@ -36,6 +44,7 @@ final class Validator
         private readonly OpisValidator $opis,
         private readonly ValidationMode $mode,
         private readonly array $known,
+        private readonly array $schemas,
         private readonly ?LoggerInterface $logger,
     ) {
     }
@@ -96,7 +105,7 @@ final class Validator
             $known[$uri] = true;
         }
 
-        return new self($opis, $options->mode, $known, $logger);
+        return new self($opis, $options->mode, $known, $options->bundle->schemas, $logger);
     }
 
     /**
@@ -166,9 +175,9 @@ final class Validator
      * @throws SchemaValidationError si el payload no cumple y el modo es `Strict`
      * @throws SchemaNotFoundError si el esquema no está en el bundle y el modo es `Strict`
      */
-    public function validate(FluxEvent $event, string $subject): void
+    public function validate(FluxEvent $event, string $subject, bool $reading = false): void
     {
-        $error = $this->check($event, $subject);
+        $error = $this->check($event, $subject, $reading);
         if ($error === null) {
             return;
         }
@@ -184,25 +193,29 @@ final class Validator
      * responde una petición, que en lugar de lanzar contesta un error `INVALID_SCHEMA` con **todas** las rutas, y cuenta la métrica
      * también en modo `Warn`—.
      */
-    public function check(FluxEvent $event, string $subject): SchemaValidationError|SchemaNotFoundError|null
+    public function check(FluxEvent $event, string $subject, bool $reading = false): SchemaValidationError|SchemaNotFoundError|null
     {
-        return $this->checkData($event->dataschema, $event->data, $subject);
+        return $this->checkData($event->dataschema, $event->data, $subject, $reading);
     }
 
     /**
      * Un `data` contra un esquema concreto, sin un sobre que lo lleve. Es lo que necesita quien valida algo que NO es el `dataschema` del sobre
      * recibido: la respuesta de un handler contra el esquema de la respuesta de su operación.
      *
+     * Con `$reading` (un evento, un estado o una respuesta que se LEEN), un MINOR que el bundle no tiene se valida con el
+     * más alto del mismo contrato y mayor en modo lector — 05-compatibility.md §2. Al escribir, siempre el exacto.
+     *
      * @param array<string,mixed> $data
      */
-    public function checkData(string $dataschema, array $data, string $subject): SchemaValidationError|SchemaNotFoundError|null
+    public function checkData(string $dataschema, array $data, string $subject, bool $reading = false): SchemaValidationError|SchemaNotFoundError|null
     {
-        if (!isset($this->known[$dataschema])) {
+        $schema = isset($this->known[$dataschema]) ? $dataschema : ($reading ? $this->readerFor($dataschema) : null);
+        if ($schema === null) {
             return new SchemaNotFoundError($subject, $dataschema);
         }
 
         $payload = $data === [] ? new \stdClass() : Helper::toJSON($data);
-        $result = $this->opis->validate($payload, $dataschema);
+        $result = $this->opis->validate($payload, $schema);
 
         if ($result->isValid()) {
             return null;
@@ -212,6 +225,85 @@ final class Validator
         $rootError = $result->error();
 
         return new SchemaValidationError($subject, $dataschema, self::flatten($rootError));
+    }
+
+    /** ¿Son dos versiones del mismo contrato y mayor? */
+    public static function sameFamily(string $a, string $b): bool
+    {
+        $family = self::family($a);
+
+        return $family !== null && $family[0] === (self::family($b)[0] ?? null);
+    }
+
+    private function readerFor(string $dataschema): ?string
+    {
+        $family = self::family($dataschema);
+        if ($family === null) {
+            return null;
+        }
+        $best = null;
+        $version = '0';
+        foreach (array_keys($this->known) as $uri) {
+            $f = self::family($uri);
+            if ($f !== null && $f[0] === $family[0] && ($best === null || version_compare($f[1], $version, '>'))) {
+                [$best, $version] = [$uri, $f[1]];
+            }
+        }
+        if ($best === null) {
+            return null;
+        }
+        if (!isset($this->readers[$best])) {
+            $uri = $best . '?flux-reader';
+            $schema = self::open(Helper::toJSON($this->schemas[$best]));
+            $schema->{'$id'} = $uri;
+            $this->opis->resolver()?->registerRaw($schema, $uri);
+            $this->readers[$best] = $uri;
+        }
+
+        return $this->readers[$best];
+    }
+
+    /** `…/pedidos/pedido/creado/1.2.0.json` → [el contrato con su mayor, `2.0`]. @return array{0:string,1:string}|null */
+    private static function family(string $dataschema): ?array
+    {
+        return preg_match('#^(.+/[0-9]+)\.([0-9]+\.[0-9]+)\.json$#', $dataschema, $m) === 1 ? [$m[1], $m[2]] : null;
+    }
+
+    /**
+     * El mismo esquema como lo lee quien puede recibir un MINOR posterior: acepta las propiedades que no conoce y, en un enum
+     * con `x-extensible-enum`, cualquier valor. Se recorre por sus palabras clave: un campo de `data` puede llamarse `enum`.
+     */
+    private static function open(mixed $schema): mixed
+    {
+        if (!$schema instanceof \stdClass) {
+            return $schema;
+        }
+        $s = clone $schema;
+        foreach (['additionalProperties', 'unevaluatedProperties'] as $k) {
+            if (($s->{$k} ?? null) === false) {
+                unset($s->{$k});
+            }
+        }
+        if (($s->{'x-extensible-enum'} ?? null) === true) {
+            unset($s->enum);
+        }
+        foreach (self::SCHEMA_MAPS as $k) {
+            if (($s->{$k} ?? null) instanceof \stdClass) {
+                $s->{$k} = (object) array_map(self::open(...), get_object_vars($s->{$k}));
+            }
+        }
+        foreach (self::SCHEMA_LISTS as $k) {
+            if (is_array($s->{$k} ?? null)) {
+                $s->{$k} = array_map(self::open(...), $s->{$k});
+            }
+        }
+        foreach (self::SCHEMA_VALUES as $k) {
+            if (property_exists($s, $k)) {
+                $s->{$k} = self::open($s->{$k});
+            }
+        }
+
+        return $s;
     }
 
     public function isStrict(): bool
