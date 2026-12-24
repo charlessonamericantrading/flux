@@ -913,6 +913,7 @@ public final class FluxBus implements AutoCloseable {
     /** Detiene las suscripciones y drena la conexion. */
     @Override
     public void close() {
+        closing = true;
         // Primero los que RESPONDEN: dejar de escuchar, esperar a lo que esta en vuelo y SOLO entonces cerrar. Un `drain()` de la
         // conexion entera con un handler en vuelo pierde su respuesta (A-62, A-83): se drena cada suscripcion por su cuenta.
         rpc.stopAll();
@@ -1064,11 +1065,14 @@ public final class FluxBus implements AutoCloseable {
             final byte[] body = payload;
             final String messageId = event.id();
             Headers ttl = ttlHeaders(event.dataclassification());
-            listener.denials.race(options.service, subject, null, () -> jetStream.publishAsync(subject, ttl, body,
-                    io.nats.client.PublishOptions.builder().messageId(messageId).build()), PUBLISH_ACK_TIMEOUT_MILLIS);
-        } catch (PermissionDeniedException denied) {
+            Publishing.untilKnown(timeout -> listener.denials.race(options.service, subject, null,
+                            () -> jetStream.publishAsync(subject, ttl, body,
+                                    io.nats.client.PublishOptions.builder().messageId(messageId).build()), timeout),
+                    subject, this::isConnected, () -> closing, publishConnectWaitMillis, publishRepeatMaxMillis,
+                    message -> log(System.Logger.Level.WARNING, message));
+        } catch (PermissionDeniedException | FluxErrors.RetryableException e) {
             metrics.eventPublished(subject, MetricsSink.PublishOutcome.ERROR);
-            throw denied;
+            throw e;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             metrics.eventPublished(subject, MetricsSink.PublishOutcome.ERROR);
@@ -1084,8 +1088,10 @@ public final class FluxBus implements AutoCloseable {
         return event;
     }
 
-    /** Cuanto se espera el acuse de una publicacion antes de darla por fallida. */
-    private static final long PUBLISH_ACK_TIMEOUT_MILLIS = 5_000;
+    /** Los plazos de {@link Publishing}; los acortan las pruebas. */
+    long publishConnectWaitMillis = Publishing.CONNECT_WAIT_MILLIS;
+    long publishRepeatMaxMillis = Publishing.REPEAT_MAX_MILLIS;
+    private volatile boolean closing;
 
     private static Throwable unwrap(Throwable e) {
         return e instanceof java.util.concurrent.ExecutionException && e.getCause() != null ? e.getCause() : e;
