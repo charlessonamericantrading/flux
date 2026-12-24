@@ -172,9 +172,12 @@ class PullLoop:
 
     async def _abandon(self) -> None:
         """
-        Deja de pedir y devuelve lo que el broker ya había enviado. `drain()` da de baja, sigue
-        escuchando un viaje de ida y vuelta y entrega lo que llega a `_on_msg`, que lo devuelve
-        **después** de la baja: antes, el broker nos lo devolvería a nosotros (A-274).
+        Deja de pedir y devuelve lo que el broker ya había enviado: baja, un viaje de ida y vuelta sin
+        dejar de escuchar y, **después** de la baja, `nak` desde `_on_msg` (A-274).
+
+        `drain()` solo no vale: `nats-py` escribe el `PING` **por delante** de lo que aún tiene en el
+        búfer, así que su respuesta puede llegar antes de que el broker haya visto la baja y lo que
+        entregue entre medias se descarta. El primer `flush()` saca la baja; el segundo es la barrera.
         """
         request, self._request = self._request, None
         if request is None or request.sub is None:
@@ -182,11 +185,17 @@ class PullLoop:
         request.closed = True
         try:
             if self._nc.is_connected:
-                await asyncio.wait_for(request.sub.drain(), _IN_FLIGHT_WAIT_S)
+                await asyncio.wait_for(self._unsubscribe_and_listen(request.sub), _IN_FLIGHT_WAIT_S)
             else:
                 await request.sub.unsubscribe()
         except Exception as e:
             self._log("debug", "[flux] al dejar de pedir en %s: %r", self._durable, e)
+
+    async def _unsubscribe_and_listen(self, sub: Any) -> None:
+        await self._nc._send_unsubscribe(sub._id)  # baja sin dejar de encaminar lo que llegue
+        await self._nc.flush()
+        await self._nc.flush()
+        await sub.drain()
 
     async def _end_request(self) -> None:
         """Una petición servida o caducada: ya no puede llegar nada más por ella."""
