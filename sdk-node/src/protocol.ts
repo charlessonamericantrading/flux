@@ -47,6 +47,8 @@ export const PULL_DEFAULTS = {
   initialBatch: 1,
   /** Lo que dura una petición sin mensajes antes de repetirla. */
   expiresMs: 30_000,
+  /** Latido del broker mientras no hay mensajes. Al faltar tres, la petición se da por perdida y se repite (A-285). */
+  heartbeatMs: 4_000,
   shutdownWaitMs: 25_000,
 } as const;
 

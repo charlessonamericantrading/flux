@@ -1729,6 +1729,8 @@ Un SDK **DEBE**:
   que de repente se vuelve lento con un lote ya pedido.
 - **Reabrir el consumo si el durable desaparece** (`409 Consumer Deleted`, `404`, `503`), con espera creciente y **avisando en el log**. Un
   consumidor que deja de recibir sin decirlo es indistinguible de uno sano.
+- **Notar en 15 s o menos que una petición se ha perdido** y volver a pedir, con `idle_heartbeat` o con un `expires` corto. Una que llega
+  mientras se borra el durable no recibe **ninguna** respuesta: con `expires` de 30 s, son 30 s sin consumir y sin saberlo (A-285).
 
 ### 2.4 Desde dónde empieza un consumidor nuevo
 
