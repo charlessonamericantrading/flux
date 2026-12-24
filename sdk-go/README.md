@@ -78,6 +78,31 @@ defer sub.Unsubscribe()
 - **Nunca asumas orden.** Incluye `aggregateVersion` en `data` y filtra con
   `WHERE aggregate_version < $n`.
 
+## Entrega, publicación y parada
+
+| | Qué hace |
+|---|---|
+| **Pedir** | Bucle de pull propio: lotes que caben en ~1 s de trabajo (1 al empezar, 100 como mucho) y `WIP` cada `ack_wait/2` por todo lo que se tiene. Un durable borrado se reabre cuando vuelve a existir, avisando en el log. |
+| **DLQ** | Sin DLQ no hay `term()`: se insiste, y en la última entrega hasta guardarlo o cerrar. Lo que no cabe queda con `data` = `{ omitido, stream, seq, bytes }`. |
+| **Publicar** | Sin conexión espera 5 s y falla con `NOT_CONNECTED` sin guardar nada para después. Sin acuse repite hasta 60 s con el mismo `id`; después `PUBLISH_UNKNOWN`. |
+| **Parar** | `Close` deja de pedir, devuelve con `nak` lo no empezado, espera a los handlers y su `ack` (25 s) y termina aunque el broker esté caído. |
+| **Estado** | `WithReplica(n)` para cada copia que guarda su propia réplica; `WithOnSynced` llega aunque lo pendiente lo termine otra copia. |
+| **Leer** | Un MINOR compatible que no está en el bundle se valida en modo lector. Al escribir, el esquema exacto. |
+
+### Qué cambia si ya usabas el SDK
+
+- **El durable lleva el tenant** (`…__acme`) y el manifiesto tiene que declararlo; el durable antiguo se borra a mano.
+- `Publish` sin conexión **falla** (antes quedaba en el búfer de `nats.go` y salía al reconectar).
+- `Publish` rechaza más de 1 040 384 bytes. Lo `confidential` y lo `restricted` llevan `Nats-TTL`: un stream sin `allow_msg_ttl` da `NOT_PROVISIONED` (`flux provision`).
+- `Connected()` es `false` mientras reconecta.
+- `Subscribe` compara también el `filter_subject` de un durable que ya existe y falla si es otro.
+
+### Lo que no hace
+
+- `Subscription.Unsubscribe` no espera al handler en curso; `Close` sí.
+- `Close` llamado desde un handler no se espera a sí mismo: ese mensaje se reentregará.
+- `NOT_CONNECTED` y `PUBLISH_UNKNOWN` son de `Publish`. `State().Put` y `Delete` devuelven el error de la librería, y uno sin acuse puede haberse escrito.
+
 ## Errores
 
 ```go
@@ -781,6 +806,10 @@ servidor**, no solo sobre la solicitada.
 
 | Fichero | Contenido |
 |---|---|
+| `pull.go` | Bucle de pull: lotes, `WIP`, reapertura y parada |
+| `publish.go` | `Nats-TTL` y la publicación que sabe qué ha pasado |
+| `dlq.go` | Entrega a la DLQ sin perder nada |
+| `reader.go` | Modo lector de los esquemas |
 | `protocol.go` | Constantes verificadas y naming (`ParseSubject`, `SubjectToType`, `StreamName`, `DurableName`, `DLQSubject`, `SourceURI`) |
 | `envelope.go` | `Event`, `BuildEvent`, `Serialize`, `ParseEvent`, `UnmarshalData`, `ToDLQEvent`, `StripDLQExtensions` |
 | `errors.go` | `ErrorClass`, `RetryableError`, `PermanentError`, `PoisonError`, `Classification` |
