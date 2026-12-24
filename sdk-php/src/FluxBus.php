@@ -45,6 +45,9 @@ use Flux\Validation\Validator;
  */
 final class FluxBus
 {
+    /** Lo que espera cada fuente a un mensaje cuando el bucle de `run()` atiende a más de una. */
+    private const SLICE_MS = 200;
+
     private readonly Classifier $classifier;
     private readonly string $source;
     private readonly TenantLabels $metrics;
@@ -52,8 +55,25 @@ final class FluxBus
     private readonly ?Verifier $verifier;
     private readonly ?Validator $validator;
 
+    /**
+     * El estado replicado (`put`, `delete`, `get`, `watch`) — specification/10-state.md. Solo con el transporte por defecto
+     * (`SocketTransport`): con otro, usarlo lanza un error que lo explica.
+     */
+    public readonly State\StateClient $state;
+
+    /**
+     * Petición/respuesta (`request`, `respond`) — specification/11-request-reply.md. Solo con el transporte por defecto (`SocketTransport`).
+     * Los atajos `$bus->request(...)` y `$bus->respond(...)` llaman aquí.
+     */
+    public readonly Rpc\RpcClient $rpc;
+
     /** @var list<Subscription> */
     private array $subscriptions = [];
+
+    /** La señal de parada del `run()` en curso, y si ya se pidió cerrar. */
+    private ?\Closure $shouldStop = null;
+    private bool $closing = false;
+    private bool $running = false;
 
     /** @var array<string,true> Streams ya comprobados en esta conexión. */
     private array $ensured = [];
@@ -69,22 +89,16 @@ final class FluxBus
         private readonly NatsTransport $transport,
         private readonly ConnectOptions $options,
     ) {
-        $this->classifier = new Classifier($options->classifier);
+        $user = new UserCode($options->logger);
+        $this->classifier = new Classifier($options->classifier, $user);
         $this->source = Protocol::sourceUri($options->environment, $options->service);
-        $this->metrics = new TenantLabels($options->metrics ?? new NoMetrics());
+        $this->metrics = new TenantLabels($options->metrics ?? new NoMetrics(), $user);
 
         // El firmante y el verificador se construyen al CONECTAR, no al primer evento: una
         // clave mal configurada es un fallo de arranque. Si se construyeran perezosamente,
         // un servicio con la clave equivocada pasaría el healthcheck y solo fallaría al
         // llegar el primer mensaje — 07-signing.md §7.
-        $this->signer = Signer::fromOptions($options->signing);
-        if ($this->signer !== null && Keys::serviceOf($this->signer->keyId) !== $options->service) {
-            throw new SigningKeyException(
-                "signing.keyId = \"{$this->signer->keyId}\" no es una clave de este servicio: DEBE ser "
-                . "\"{$options->service}-<n>\". Quien verifica rechaza un evento firmado con la clave de "
-                . 'otro (07-signing.md §5.2)'
-            );
-        }
+        $this->signer = self::signerFor($options);
         $this->verifier = Verifier::fromOptions($options->signing, $options->logger);
 
         // Los esquemas se compilan UNA vez, aquí, y no por evento: parsear un JSON Schema
@@ -94,8 +108,36 @@ final class FluxBus
         // descubrirlo al publicar el primer evento.
         $this->validator = Validator::fromOptions($options->validation, $options->logger);
 
+        if ($transport instanceof Transport\SocketTransport) {
+            $transport->connection()->onState = function (bool $connected): void {
+                $this->metrics->connectionState($connected ? ConnectionState::Connected : ConnectionState::Reconnecting);
+                $this->log('warning', $connected ? '[flux] conexión con el broker recuperada.' : '[flux] se cayó la conexión con el broker: se reconecta.');
+            };
+        }
         $this->metrics->connectionState(
             $transport->isConnected() ? ConnectionState::Connected : ConnectionState::Disconnected
+        );
+
+        $this->state = new State\StateClient(
+            $transport instanceof Transport\StateTransport ? $transport : null,
+            $options,
+            $this->source,
+            $this->metrics,
+            $this->classifier,
+            $this->validator,
+            $this->signer,
+            $this->verifier,
+            $this->stopping(...),
+        );
+        $this->rpc = new Rpc\RpcClient(
+            $transport instanceof Transport\SocketTransport ? $transport : null,
+            $options,
+            $this->source,
+            $this->metrics,
+            $this->classifier,
+            $this->validator,
+            $this->signer,
+            $this->verifier,
         );
     }
 
@@ -120,7 +162,7 @@ final class FluxBus
      *
      * @throws \InvalidArgumentException si el nombre de servicio no es kebab-case
      */
-    public static function connect(ConnectOptions $options, NatsTransport $transport): self
+    public static function connect(ConnectOptions $options, ?NatsTransport $transport = null): self
     {
         Protocol::assertServiceName($options->service);
 
@@ -131,7 +173,26 @@ final class FluxBus
             );
         }
 
-        return new self($transport, $options);
+        // Antes de abrir la conexión: una clave ajena no llega a dialar.
+        self::signerFor($options);
+
+        // Sin transporte, el de por defecto: `SocketTransport` (el protocolo de NATS sobre un socket, sin dependencias). Valida
+        // `credentials` y `tls` SIN abrir ningún socket y falla pronto ante lo que reintentar no arregla (03-delivery.md §6.1).
+        return new self($transport ?? Transport\SocketTransport::connect($options), $options);
+    }
+
+    private static function signerFor(ConnectOptions $options): ?Signer
+    {
+        $signer = Signer::fromOptions($options->signing);
+        if ($signer !== null && Keys::serviceOf($signer->keyId) !== $options->service) {
+            throw new SigningKeyException(
+                "signing.keyId = \"{$signer->keyId}\" no es una clave de este servicio: DEBE ser "
+                . "\"{$options->service}-<n>\". Quien verifica rechaza un evento firmado con la clave de "
+                . 'otro (07-signing.md §5.2)'
+            );
+        }
+
+        return $signer;
     }
 
     /**
@@ -166,6 +227,9 @@ final class FluxBus
      *
      * @param array<string,mixed> $data Objeto JSON, claves en camelCase, importes como
      *        entero en la unidad mínima, sin PII y sin `null` para "ausente".
+     * @param string|null $externalKey La clave del hecho en el sistema externo (`evt_1Nx…`), para un hecho
+     *        **importado**: el `id` pasa a derivarse de `source`, esta clave y `time`, y el mismo hecho reenviado
+     *        da siempre el mismo (01-envelope.md §2.6.1). Exige `$time`: el instante del hecho externo.
      *
      * @throws InvalidSubjectException|EnvelopeException
      */
@@ -177,11 +241,26 @@ final class FluxBus
         ?string $classification = null,
         \DateTimeInterface|string|null $time = null,
         ?string $partitionKey = null,
+        ?string $externalKey = null,
     ): FluxEvent {
         $parsed = Protocol::parseSubject($subject); // falla temprano y con un mensaje útil
         $this->ensureEventStream($parsed->domain);
 
-        $id = Protocol::uuid7();
+        // Un hecho importado de un sistema externo tiene un `id` DETERMINISTA (01-envelope.md §2.6.1): el
+        // mismo hecho reenviado por el proveedor da el mismo `id` y los consumidores lo deduplican.
+        if ($externalKey !== null) {
+            if ($time === null) {
+                throw new EnvelopeException(
+                    '`externalKey` exige `time`: el instante del hecho EXTERNO, que es lo que hace estable el `id`. Con «ahora» cada '
+                    . 'reenvío del proveedor tendría su propio `id` y nadie podría deduplicarlo (01-envelope.md §2.6.1). Si el '
+                    . 'proveedor no da un instante, no hay `id` determinista: omite `externalKey` y deduplica por una clave de '
+                    . 'negocio de `data`'
+                );
+            }
+            $id = ExternalId::derive($this->source, $externalKey, $time);
+        } else {
+            $id = Protocol::uuid7();
+        }
         $inherited = EventContext::current();
 
         $event = Envelope::build(
@@ -192,7 +271,7 @@ final class FluxBus
             producerversion: $this->options->version,
             // El contexto heredado gana sobre el default de conexión: un evento derivado
             // pertenece al tenant del evento que lo causó, no al del servicio.
-            tenantid: $tenantId ?? $inherited?->tenantid ?? $this->options->tenantId,
+            tenantid: $tenantId ?? $inherited?->tenantid ?? $this->options->tenantId ?? 'system',
             dataclassification: $classification ?? $this->options->classification,
             dataschema: $this->schemaFor($subject),
             // Si el evento no nace de otro, `correlationid` se inicializa con su propio
@@ -231,10 +310,11 @@ final class FluxBus
             // `duplicate_window`. NO deduplica reentregas de consumo — 03-delivery.md §3.
             // Es el malentendido más común del protocolo y nunca sustituye a la
             // idempotencia del consumidor.
-            $this->transport->publish(
+            $this->sendUntilKnown(
                 $subject,
-                Envelope::serialize($event),
-                [Protocol::MSG_ID_HEADER => $event->id],
+                Envelope::serialize($event, Protocol::MAX_EVENT_BYTES),
+                $event,
+                Protocol::streamName($parsed->domain),
             );
         } catch (\Throwable $e) {
             $this->metrics->eventPublished($subject, PublishOutcome::Error);
@@ -245,6 +325,68 @@ final class FluxBus
         $this->metrics->eventPublished($subject, PublishOutcome::Ok);
 
         return $event;
+    }
+
+    /**
+     * «Un `publish()` que falla no ha publicado» — 03-delivery.md §6. Sin conexión no se entrega nada a nadie; y si el acuse
+     * se pierde, se repiten los MISMOS bytes con el mismo `Nats-Msg-Id` hasta saberlo.
+     */
+    private function sendUntilKnown(string $subject, string $bytes, FluxEvent $event, string $stream): void
+    {
+        if ($this->transport instanceof Transport\StateTransport && !$this->transport->awaitConnection(Protocol::PUBLISH_CONNECT_WAIT_MS)) {
+            throw PublishError::notConnected($subject);
+        }
+
+        $deadline = microtime(true) + Protocol::PUBLISH_REPEAT_MAX_MS / 1000;
+        $doubt = null;
+        for ($pauseMs = 100;; $pauseMs = min($pauseMs * 2, 5_000)) {
+            try {
+                $this->send($subject, $bytes, [Protocol::MSG_ID_HEADER => $event->id], $event->dataclassification, $stream);
+
+                return;
+            } catch (Nats\NoRespondersException $e) {
+                if ($doubt === null) {
+                    throw $e;
+                }
+            } catch (Nats\ConnectionException $e) {
+                $doubt = $e;
+            } catch (\RuntimeException $e) {
+                // Un «no» del broker sin duda previa: no está guardado. Con ella, no dice nada del primer envío.
+                if ($doubt === null) {
+                    throw $e;
+                }
+            }
+            if (microtime(true) >= $deadline || $this->stopping()) {
+                throw PublishError::unknown($subject, $event->id, $doubt);
+            }
+            $this->log('warning', "[flux] sin acuse de {$subject} (id {$event->id}): se repite con el mismo Nats-Msg-Id.");
+            usleep($pauseMs * 1000);
+        }
+    }
+
+    /**
+     * Publica con la caducidad de su clasificación. Si el stream no la admite NO se publica sin ella: sería guardar 30 días
+     * lo que se prometió guardar 7 (06-security.md §5).
+     *
+     * @param array<string,string> $headers
+     */
+    private function send(string $subject, string $payload, array $headers, string $classification, string $stream): void
+    {
+        try {
+            $this->transport->publish($subject, $payload, $headers + Protocol::ttlHeaders($classification));
+        } catch (Transport\TtlRejectedException $e) {
+            throw new NotProvisionedException(
+                'stream',
+                $stream,
+                null,
+                $this->options->service,
+                '$JS.API.STREAM.UPDATE.' . $stream,
+                "el stream \"{$stream}\" no admite caducidad por mensaje (`allow_msg_ttl`), y un evento `{$classification}` debe borrarse a las "
+                . (Protocol::RETENTION_SECONDS[$classification] / 3600) . ' h (06-security.md §5). No se ha publicado. Actualízalo con '
+                . '`flux provision <services.json>`, con credenciales de operación; no toca los mensajes que ya tiene.',
+                $e,
+            );
+        }
     }
 
     private function schemaFor(string $subject): string
@@ -281,6 +423,46 @@ final class FluxBus
             . "/{$p->domain}/{$p->aggregate}/{$p->event}/{$p->major}.0.0.json";
     }
 
+    // ─── petición/respuesta ───────────────────────────────────────────────────
+
+    /**
+     * Llama a una operación de otro servicio y devuelve el `data` de su respuesta (11-request-reply.md §4). Una llamada síncrona puntual: sirve en
+     * cualquier script PHP, también en una petición web. Sin nadie escuchando, falla en milisegundos con `RPC_UNAVAILABLE`.
+     *
+     * @param array<string,mixed>|\stdClass $data Un objeto JSON.
+     * @param mixed $timeoutMs Un entero entre 1 y 25 000 (5 000 si es `null`); otra cosa es `INVALID_RPC_CALL`.
+     * @param mixed $retries Reintentos ante `RPC_UNAVAILABLE` y `RPC_TIMEOUT`, con el MISMO `id` (0 por defecto).
+     *
+     * @return array<string,mixed>
+     *
+     * @see Rpc\RpcClient::request()
+     */
+    public function request(
+        string $operation,
+        array|\stdClass $data,
+        mixed $timeoutMs = null,
+        ?string $tenantId = null,
+        ?string $aggregateId = null,
+        ?string $classification = null,
+        mixed $retries = 0,
+    ): array {
+        return $this->rpc->request($operation, $data, $timeoutMs, $tenantId, $aggregateId, $classification, $retries);
+    }
+
+    /**
+     * Atiende una operación (11-request-reply.md §5): una suscripción al subject EXACTO con el servicio como grupo de cola. Solo REGISTRA: la atiende
+     * `run()`, en un worker de larga vida —un script web que llame a `respond()` no atenderá nada—. Un dueño sin permiso de suscripción falla aquí
+     * con `PERMISSION_DENIED`.
+     *
+     * @param callable(array<string,mixed>,Rpc\RpcContext):array<string,mixed> $handler
+     *
+     * @see Rpc\RpcClient::respond()
+     */
+    public function respond(string $operation, callable $handler, ?string $classification = null): Rpc\Responder
+    {
+        return $this->rpc->respond($operation, $handler, $classification);
+    }
+
     // ─── subscribe ────────────────────────────────────────────────────────────
 
     /**
@@ -314,7 +496,7 @@ final class FluxBus
         if ($this->options->tenantIsolation === TenantIsolation::Strict && $tenantFilter === null) {
             throw new TenantIsolationException(
                 $subject,
-                self::tenantIsolationReason($this->options->tenantId),
+                self::tenantIsolationReason($this->options->tenantId ?? 'system'),
             );
         }
 
@@ -343,8 +525,30 @@ final class FluxBus
             'replay_policy' => Protocol::REPLAY_POLICY,
         ];
 
-        $effective = $this->transport->createDurableConsumer($stream, $durable, $requested);
-        $this->assertConfigHonored($durable, $requested, $effective);
+        // El durable de un tenant solo existe si el manifiesto lo declara (04-errors.md §5).
+        $hint = $tenantFilter !== null && $durable === Protocol::durableNameForTenant($this->options->service, $subject, $tenantFilter)
+            ? " Esta suscripción filtra por el tenant \"{$tenantFilter}\" y tiene su propio durable: el manifiesto tiene que declararlo en "
+                . "`consumes[].tenants` —{\"subject\": \"{$subject}\", \"tenants\": [\"{$tenantFilter}\"]}— y hay que regenerar la ACL y ejecutar "
+                . '`flux provision` (06-security.md §3.0). Si el servicio atiende a todos los tenants, no debe conectar con uno.'
+            : '';
+        try {
+            $effective = $this->transport->createDurableConsumer($stream, $durable, $requested);
+            $this->assertConfigHonored($durable, $requested, $effective);
+
+            // Un pull denegado no da error y deja un consumidor inerte que parece sano: `subscribe()` DEBE fallar con PERMISSION_DENIED
+            // antes de devolver (06-security.md §3.7). No se registra nada si falla.
+            if ($this->transport instanceof Transport\ProbesPull) {
+                $this->transport->assertPullAllowed($stream, $durable);
+            }
+        } catch (NotProvisionedException $e) {
+            throw $hint === '' || $e->kind !== 'consumer' ? $e : new NotProvisionedException(
+                $e->kind, $e->resource, $e->stream, $this->options->service, $e->deniedSubject,
+                "el consumidor \"{$e->resource}\" del stream \"{$e->stream}\" no existe y \"{$this->options->service}\" no puede crearlo." . $hint,
+                $e,
+            );
+        } catch (PermissionDeniedException $e) {
+            throw $hint === '' ? $e : new PermissionDeniedException($e->service, $e->operation, $e->subject, ltrim($hint), $e);
+        }
 
         $subscription = new Subscription(
             subject: $subject,
@@ -355,6 +559,16 @@ final class FluxBus
             // en la mayoría de aplicaciones PHP con inyección de dependencias.
             handler: \Closure::fromCallable($handler),
             tenantId: $tenantFilter,
+            reopen: new ConsumerReopen($durable, "la suscripción a {$subject}", function () use ($stream, $durable, $requested): void {
+                if (!$this->transport instanceof Transport\StateTransport) {
+                    return;
+                }
+                $info = $this->transport->consumerInfo($stream, $durable)
+                    ?? throw new \RuntimeException("el consumidor {$durable} no existe todavía (`consumer not found`)");
+                // Uno recreado con otro filtro entregaría lo que no se pidió, sin ningún error.
+                $this->assertConfigHonored($durable, $requested, $info['config']);
+                $this->transport->assertPullAllowed($stream, $durable);
+            }, $this->options->logger),
         );
 
         $this->subscriptions[] = $subscription;
@@ -408,9 +622,19 @@ final class FluxBus
         /** @var list<array{field: string, requested: mixed, effective: mixed}> $differences */
         $differences = [];
 
-        // `filter_subject`: un durable que ya es de otro subject entregaría los eventos del
-        // otro a este handler, y los suyos no llegarían nunca (A-262).
-        foreach (['filter_subject', 'ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
+        // Un durable que ya es de otro subject entregaría los eventos del otro a este handler, y los suyos no llegarían nunca
+        // (A-262). Con varios filtros, o sin ninguno, entregaría también los que nadie pidió: aquí un campo ausente SÍ dice algo,
+        // porque el broker no escribe `filter_subject` cuando no lo hay. Solo se calla un transporte que no informa del consumidor.
+        $filters = array_values(array_filter((array) ($effective['filter_subjects'] ?? $effective['filter_subject'] ?? [])));
+        if ($filters !== [$requested['filter_subject']] && ($filters !== [] || isset($effective['durable_name']))) {
+            $differences[] = [
+                'field' => 'filter_subject',
+                'requested' => $requested['filter_subject'],
+                'effective' => $filters === [] ? '(ninguno)' : implode(', ', $filters),
+            ];
+        }
+
+        foreach (['ack_wait', 'max_deliver', 'max_ack_pending', 'ack_policy'] as $field) {
             // Un campo ausente en la respuesta se ignora: significa "el servidor no lo
             // reporta", no "lo cambió". Tratar la ausencia como desajuste haría fallar el
             // arranque de todo servicio contra una versión de NATS ligeramente distinta.
@@ -472,6 +696,21 @@ final class FluxBus
         int $idleTimeoutMs = 5000,
         bool $stopWhenIdle = false,
     ): int {
+        $this->shouldStop = $shouldStop === null ? null : \Closure::fromCallable($shouldStop);
+        $this->running = true;
+        try {
+            return $this->loop($maxMessages, $maxSeconds, $idleTimeoutMs, $stopWhenIdle);
+        } finally {
+            $this->running = false;
+            $this->shouldStop = null;
+            if ($this->closing) {
+                $this->shutdown();
+            }
+        }
+    }
+
+    private function loop(?int $maxMessages, ?float $maxSeconds, int $idleTimeoutMs, bool $stopWhenIdle): int
+    {
         $processed = 0;
         $deadline = $maxSeconds !== null ? microtime(true) + $maxSeconds : null;
 
@@ -482,7 +721,7 @@ final class FluxBus
             if ($deadline !== null && microtime(true) >= $deadline) {
                 return $processed;
             }
-            if ($shouldStop !== null && $shouldStop()) {
+            if ($this->stopping()) {
                 return $processed;
             }
 
@@ -497,11 +736,19 @@ final class FluxBus
                 $this->subscriptions,
                 static fn (Subscription $s): bool => $s->active,
             ));
-            if ($active === []) {
+            $watching = $this->state->hasActiveWatches();
+            $serving = $this->rpc->hasActiveResponders();
+            if ($active === [] && !$watching && !$serving) {
                 return $processed;
             }
 
             $gotSomething = false;
+
+            // Con varias fuentes (suscripciones y `watch` de estado) cada una espera una rodaja corta, no el `idleTimeoutMs` entero: el
+            // bucle es SERIE —no hay hilos ni bucle de eventos—, y una fuente que espera cinco segundos a un mensaje que no llega dejaría
+            // sin atender a las demás y haría lenta la parada ordenada. Con una sola, el `idleTimeoutMs` completo, como siempre.
+            $sources = count($active) + ($watching ? 1 : 0) + ($serving ? 1 : 0);
+            $sliceMs = $sources > 1 ? min($idleTimeoutMs, self::SLICE_MS) : $idleTimeoutMs;
 
             foreach ($active as $subscription) {
                 // Antes de pedir mensajes, no después: si `fetch` se queda bloqueado el
@@ -510,28 +757,38 @@ final class FluxBus
                 // precisamente cuando esta métrica importa.
                 $this->pollConsumerPending($subscription);
 
+                $reopen = $subscription->reopen;
+                if ($reopen !== null && !$reopen->ready()) {
+                    continue;
+                }
+
                 try {
-                    // batch = 1 no es una limitación: es la consecuencia de procesar los
-                    // mensajes en serie. Con batch = N, los N-1 que esperan turno gastan su
-                    // `ack_wait` sin que nadie emita WIP por ellos y JetStream los reentrega
-                    // mientras el primero sigue en el handler — justo la ejecución
-                    // concurrente que 03-delivery.md §2.1 obliga a evitar. En PHP esto es
-                    // además ineludible: no hay forma de emitir WIP en paralelo.
+                    // UNO: es lo único que cabe (03-delivery.md §2.3). `ack_wait` corre desde que el mensaje sale del
+                    // broker y PHP no puede mandar `WIP` mientras un handler corre: lo que esperase turno detrás de un
+                    // handler de pronto lento se reentregaría y se ejecutaría dos veces (A-264).
                     $messages = $this->transport->fetch(
                         $subscription->stream,
                         $subscription->durable,
                         1,
-                        $idleTimeoutMs,
+                        $sliceMs,
                     );
+                    $reopen?->ok();
                 } catch (\Throwable $e) {
-                    // Fallo transitorio del broker o de la conexión. No mata el bucle.
-                    $this->log('warning', "[flux] fallo al recibir de {$subscription->subject}: "
-                        . $e->getMessage());
+                    // Ni mata el bucle ni se calla: se vuelve a abrir, con espera creciente.
+                    $reopen?->lost($e);
                     continue;
                 }
 
                 foreach ($messages as $message) {
                     $gotSomething = true;
+                    if ($this->stopping()) {
+                        // Pedido y sin empezar: se devuelve ya, en vez de dejar que venza su `ack_wait` (03-delivery.md §2.5).
+                        $this->acknowledge($message, Ack::NAK);
+                        continue;
+                    }
+                    if ($reopen !== null && !$reopen->accepts(Ack::consumerSequence($message->replyTo))) {
+                        continue; // sin ack ni term: no es de esta suscripción
+                    }
                     try {
                         $this->dispatch($subscription, $message);
                     } catch (\Throwable $e) {
@@ -544,6 +801,23 @@ final class FluxBus
                             . $e->getMessage());
                     }
                     $processed++;
+                }
+            }
+
+            if ($watching && !$this->stopping()) {
+                $fromState = $this->state->poll($sliceMs);
+                if ($fromState > 0) {
+                    $gotSomething = true;
+                    $processed += $fromState;
+                }
+            }
+
+            if ($serving && !$this->stopping()) {
+                // Una petición a la vez (el límite de concurrencia es 1): la señal de parada se mira entre dos.
+                $fromRpc = $this->rpc->poll($sliceMs);
+                if ($fromRpc > 0) {
+                    $gotSomething = true;
+                    $processed += $fromRpc;
                 }
             }
 
@@ -623,6 +897,11 @@ final class FluxBus
         }
     }
 
+    private function stopping(): bool
+    {
+        return $this->closing || ($this->shouldStop !== null && ($this->shouldStop)() === true);
+    }
+
     private function dispatch(Subscription $subscription, RawMessage $message): void
     {
         $subject = $subscription->subject;
@@ -646,15 +925,15 @@ final class FluxBus
                 : new PoisonError($e->getMessage(), 'MALFORMED_MESSAGE', $e);
 
             $code = $poison->errorCode ?? 'POISON';
-            $this->metrics->eventConsumed($subject, $subscription->durable, ConsumeOutcome::Poison);
-            $this->metrics->eventDlq($subject, $subscription->durable, ErrorClass::Poison, $code);
             $this->notifyPoison($subject, $poison, $message->payload);
             $this->log('error', "[flux] POISON en {$subject}: " . $poison->getMessage());
 
             // `term()` SOLO si quedó constancia: un term sin registro en la DLQ borraría la
             // única prueba de que un productor está publicando basura.
-            if ($this->sendRawToDlq($subject, $message->payload, $subscription->durable, $poison)) {
-                $this->respond($message, Ack::TERM);
+            if ($this->sendRawToDlq($subscription, $message, $poison, $attempt)) {
+                $this->metrics->eventConsumed($subject, $subscription->durable, ConsumeOutcome::Poison);
+                $this->metrics->eventDlq($subject, $subscription->durable, ErrorClass::Poison, $code);
+                $this->acknowledge($message, Ack::TERM);
             }
 
             return;
@@ -663,7 +942,7 @@ final class FluxBus
         // Filtrar ANTES del handler: un evento de otro tenant no es un fallo, no es para
         // nosotros. Se ACKea y se descarta — 09-multitenancy.md §3.2.
         if ($subscription->tenantId !== null && $event->tenantid !== $subscription->tenantId) {
-            $this->respond($message, Ack::ACK);
+            $this->acknowledge($message, Ack::ACK);
             return;
         }
 
@@ -672,7 +951,7 @@ final class FluxBus
             maxAttempts: $maxAttempts,
             subject: $subject,
             sendWorkInProgress: function () use ($message): void {
-                $this->respond($message, Ack::WIP);
+                $this->acknowledge($message, Ack::WIP);
             },
         );
 
@@ -703,31 +982,13 @@ final class FluxBus
             // cambiar entre entregas, así que reintentarlo son 51 minutos de cola bloqueada
             // para llegar al mismo sitio — 04-errors.md §1.2.
             if ($this->options->validation?->onConsume === true) {
-                $this->validator?->validate($event, $subject);
+                $this->validator?->validate($event, $subject, reading: true);
             }
 
             EventContext::run(
                 EventContext::fromEvent($event),
                 fn () => ($subscription->handler)($event, $context),
             );
-            $this->respond($message, Ack::ACK);
-
-            // El aviso de firma GANA sobre el `ok`: el evento se procesó, sí, pero la
-            // pregunta que hay que poder responder antes de pasar a `require` es cuántos
-            // eventos siguen sin firmar. Contarlo como `ok` la borraría, y contarlo dos
-            // veces rompería `sum by (outcome) == total consumido`.
-            $this->metrics->eventConsumed(
-                $subject,
-                $subscription->durable,
-                $signatureWarning ? ConsumeOutcome::InvalidSignature : ConsumeOutcome::Ok,
-            );
-            $this->metrics->handlerDuration(
-                $subject,
-                $subscription->durable,
-                microtime(true) - $started,
-            );
-
-            return;
         } catch (\Throwable $e) {
             $this->handleFailure(
                 $subscription,
@@ -739,7 +1000,28 @@ final class FluxBus
                 $started,
                 $signatureWarning,
             );
+
+            return;
         }
+
+        // Fuera del `try`: el handler ya hizo su trabajo, y ni un ACK que no sale ni una métrica que lanza son un fallo suyo.
+        // Tratarlos así mandaría a la DLQ un evento procesado. Sin ACK se reentrega, y la idempotencia lo absorbe.
+        $this->acknowledge($message, Ack::ACK);
+
+        // El aviso de firma GANA sobre el `ok`: el evento se procesó, sí, pero la
+        // pregunta que hay que poder responder antes de pasar a `require` es cuántos
+        // eventos siguen sin firmar. Contarlo como `ok` la borraría, y contarlo dos
+        // veces rompería `sum by (outcome) == total consumido`.
+        $this->metrics->eventConsumed(
+            $subject,
+            $subscription->durable,
+            $signatureWarning ? ConsumeOutcome::InvalidSignature : ConsumeOutcome::Ok,
+        );
+        $this->metrics->handlerDuration(
+            $subject,
+            $subscription->durable,
+            microtime(true) - $started,
+        );
     }
 
     private function handleFailure(
@@ -781,7 +1063,7 @@ final class FluxBus
             // ⚠️ El delay solo se honra en la PRIMERA reentrega: con `backoff` configurado
             // —y flux lo configura siempre— el servidor manda el array a partir de la
             // segunda y el delay pedido se ignora sin aviso (03-delivery.md §2.2).
-            $this->respond($message, Ack::nakWithDelay($delayMs));
+            $this->acknowledge($message, Ack::nakWithDelay($delayMs));
 
             return;
         }
@@ -791,28 +1073,8 @@ final class FluxBus
         // registrarlo como `retryable` es correcto: dice qué se intentó, no qué se decidió.
         $reason = $classification->errorClass;
 
-        try {
-            $this->sendToDlq(
-                $subscription->subject,
-                $event,
-                $subscription->durable,
-                $attempt,
-                $reason,
-                "{$classification->code}: {$detail}",
-            );
-        } catch (\Throwable $dlqError) {
-            // ⚠️ Si la DLQ no admite el evento, **NO se hace term**. Un term sin registro
-            // en la DLQ borra el evento sin dejar rastro. Sin ack ni term, JetStream lo
-            // reentrega y el fallo sigue siendo visible. (Bug real corregido en el SDK de
-            // Node, replicado aquí a propósito.)
-            $this->log('error', sprintf(
-                '[flux] no se pudo escribir en la DLQ de %s (%s); el evento %s se reentregará: %s',
-                $subscription->subject,
-                $reason->value,
-                $event->id,
-                $dlqError->getMessage(),
-            ));
-
+        // Sin registro en la DLQ NO hay `term`: borraría el evento sin dejar rastro.
+        if (!$this->sendToDlq($subscription, $message, $event, $attempt, $reason, "{$classification->code}: {$detail}")) {
             return;
         }
 
@@ -835,7 +1097,7 @@ final class FluxBus
             $subscription->subject,
             $subscription->durable,
             match (true) {
-                $signatureWarning || self::isSignatureCode($classification->code)
+                $signatureWarning || Verifier::isSignatureCode($classification->code)
                     => ConsumeOutcome::InvalidSignature,
                 self::isSchemaCode($classification->code) => ConsumeOutcome::InvalidSchema,
                 default => ConsumeOutcome::fromErrorClass($reason),
@@ -863,17 +1125,7 @@ final class FluxBus
             $detail,
         ));
 
-        $this->respond($message, Ack::TERM);
-    }
-
-    /** Los tres códigos POISON de la firma — 07-signing.md §7. */
-    private static function isSignatureCode(string $code): bool
-    {
-        return in_array(
-            $code,
-            ['MISSING_SIGNATURE', 'INVALID_SIGNATURE', 'UNKNOWN_SIGNING_KEY', 'SIGNING_KEY_MISMATCH'],
-            true,
-        );
+        $this->acknowledge($message, Ack::TERM);
     }
 
     /** Los códigos de la validación L3 — 00-protocol.md §5. */
@@ -890,7 +1142,7 @@ final class FluxBus
         return (float) $backoff[min($attempt - 1, count($backoff) - 1)];
     }
 
-    private function respond(RawMessage $message, string $token): void
+    private function acknowledge(RawMessage $message, string $token): void
     {
         if ($message->replyTo === null) {
             return;
@@ -902,21 +1154,60 @@ final class FluxBus
     // ─── DLQ ──────────────────────────────────────────────────────────────────
 
     private function sendToDlq(
-        string $subject,
+        Subscription $subscription,
+        RawMessage $message,
         FluxEvent $event,
-        string $consumer,
         int $attempts,
         ErrorClass $reason,
         string $error,
-    ): void {
-        $dead = Envelope::toDlqEvent($event, $reason, $attempts, $consumer, $error);
+    ): bool {
+        $subject = $subscription->subject;
+        $sequence = Ack::streamSequence($message->replyTo) ?? 0;
+        // El id lleva el consumidor: dos consumidores del mismo evento tienen derecho a un registro cada uno.
+        $msgId = DlqStore::msgId($event->id, $subscription->durable, $sequence);
+        $dead = DlqStore::fit(
+            Envelope::toDlqEvent($event, $reason, $attempts, $subscription->durable, $error),
+            $subscription->stream,
+            $sequence,
+            $msgId,
+            $this->transport instanceof Transport\SocketTransport
+                ? $this->transport->connection()->maxPayload()
+                : Protocol::MAX_MESSAGE_BYTES,
+        );
 
-        $this->transport->publish(
-            Protocol::dlqSubject($subject),
-            Envelope::serialize($dead),
-            // El id lleva el consumidor: dos consumidores distintos del mismo evento tienen
-            // derecho a un registro cada uno en la DLQ.
-            [Protocol::MSG_ID_HEADER => "dlq-{$event->id}-{$consumer}"],
+        return $this->storeInDlq(
+            $subject,
+            $message,
+            Envelope::encode($dead),
+            $msgId,
+            $event->dataclassification,
+            $attempts,
+            "el evento {$event->id} de {$subject} ({$reason->value})",
+        );
+    }
+
+    private function storeInDlq(
+        string $subject,
+        RawMessage $message,
+        string $payload,
+        string $msgId,
+        string $classification,
+        int $attempt,
+        string $que,
+    ): bool {
+        return DlqStore::store(
+            fn () => $this->send(
+                Protocol::dlqSubject($subject),
+                $payload,
+                [Protocol::MSG_ID_HEADER => $msgId],
+                $classification,
+                Protocol::dlqStreamName(Protocol::parseSubject($subject)->domain),
+            ),
+            fn () => $this->acknowledge($message, Ack::WIP),
+            $this->stopping(...),
+            $attempt,
+            $que,
+            $this->options->logger,
         );
     }
 
@@ -928,10 +1219,14 @@ final class FluxBus
      *
      * @return bool ¿Quedó constancia? Solo entonces procede el `term()`.
      */
-    private function sendRawToDlq(string $subject, string $raw, string $consumer, PoisonError $error): bool
+    private function sendRawToDlq(Subscription $subscription, RawMessage $message, PoisonError $error, int $attempt): bool
     {
+        $subject = $subscription->subject;
+        $raw = $message->payload;
+        $consumer = $subscription->durable;
         $id = Protocol::uuid7();
         $now = Envelope::now();
+        $classification = self::declaredClassification($raw) ?? 'confidential';
 
         // Se construye a mano y no con Envelope::build porque no hay subject de dominio del
         // que derivar el `type`. El orden de las claves es el normativo: `data` el último y
@@ -947,11 +1242,12 @@ final class FluxBus
             'correlationid' => $id,
             'tenantid' => 'system',
             'producerversion' => $this->options->version,
-            'dataclassification' => 'internal',
+            'dataclassification' => $classification,
             'dlqreason' => ErrorClass::Poison->value,
             'dlqattempts' => 1,
             'dlqconsumer' => $consumer,
-            'dlqerror' => substr(($error->errorCode ?? 'POISON') . ': ' . $error->getMessage(), 0, 1024),
+            // 1024 BYTES UTF-8 sin partir un carácter (04-errors.md §3): un `substr` cortaría un emoji por la mitad.
+            'dlqerror' => Text::truncateUtf8Bytes(($error->errorCode ?? 'POISON') . ': ' . $error->getMessage(), 1024),
             'dlqtime' => $now,
             'data' => [
                 'originalSubject' => $subject,
@@ -961,20 +1257,26 @@ final class FluxBus
             ],
         ];
 
-        try {
-            $this->transport->publish(
-                Protocol::dlqSubject($subject),
-                json_encode($envelope, Envelope::JSON_FLAGS),
-                [Protocol::MSG_ID_HEADER => "poison-{$id}"],
-            );
+        $sequence = Ack::streamSequence($message->replyTo) ?? 0;
 
-            return true;
-        } catch (\Throwable $e) {
-            $this->log('error', "[flux] no se pudo escribir el POISON de {$subject} en la DLQ: "
-                . $e->getMessage());
+        return $this->storeInDlq(
+            $subject,
+            $message,
+            Json::encode($envelope),
+            "poison-{$subscription->stream}-{$consumer}-{$sequence}",
+            $classification,
+            $attempt,
+            "el POISON de {$subject} (seq {$sequence})",
+        );
+    }
 
-            return false;
-        }
+    /** La clasificación que declara un cuerpo que no es un evento válido, si se puede leer y es una de las cuatro. */
+    private static function declaredClassification(string $raw): ?string
+    {
+        $tree = json_decode($raw, false, 64);
+        $c = $tree instanceof \stdClass ? ($tree->dataclassification ?? null) : null;
+
+        return is_string($c) && in_array($c, Envelope::VALID_CLASSIFICATIONS, true) ? $c : null;
     }
 
     // ─── provisión de streams ─────────────────────────────────────────────────
@@ -1031,9 +1333,27 @@ final class FluxBus
      */
     public function close(): void
     {
+        $this->closing = true;
+        // Desde un handler o una señal durante `run()`: el handler en curso termina y se confirma, y `run()` cierra después.
+        // PHP es un solo hilo: no hay forma de cortar un handler a los 25 s.
+        if (!$this->running) {
+            $this->shutdown();
+        }
+    }
+
+    private function shutdown(): void
+    {
+        // Sin broker no hay nada que drenar ni a quién esperar: cerrar ya la conexión evita que cada paso reintente.
+        if (!$this->transport->isConnected()) {
+            $this->transport->close();
+        }
+        // La parada ordenada de petición/respuesta (§5.5): dejar de escuchar cada operación, atender lo que ya había llegado y SOLO después cerrar.
+        // Cerrar la conexión de golpe pierde lo que se atiende (A-62).
+        $this->rpc->stopAll();
         foreach ($this->subscriptions as $subscription) {
             $subscription->cancel();
         }
+        $this->state->stopAll();
 
         $this->transport->close();
 

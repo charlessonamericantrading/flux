@@ -41,6 +41,12 @@ final class Verifier
      * @throws SigningKeyException si el modo no es `off` y no hay claves públicas, si
      *         alguna no es una Ed25519 reconocible, o si `ext-sodium` no está disponible.
      */
+    /** Los códigos POISON de la firma — 07-signing.md §7. */
+    public static function isSignatureCode(string $code): bool
+    {
+        return in_array($code, ['MISSING_SIGNATURE', 'INVALID_SIGNATURE', 'UNKNOWN_SIGNING_KEY', 'SIGNING_KEY_MISMATCH'], true);
+    }
+
     public static function fromOptions(?SigningOptions $options, ?LoggerInterface $logger = null): ?self
     {
         if ($options === null || $options->verify === VerificationMode::Off) {

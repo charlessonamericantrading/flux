@@ -26,6 +26,8 @@ final class Subscription
         public readonly \Closure $handler,
         /** Si no es `null`, se descartan (con ack) los eventos de otros tenants. */
         public readonly ?string $tenantId = null,
+        /** @internal */
+        public readonly ?ConsumerReopen $reopen = null,
     ) {
     }
 

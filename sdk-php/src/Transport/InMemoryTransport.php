@@ -43,6 +43,8 @@ final class InMemoryTransport implements NatsTransport
      */
     public array $failPublishOn = [];
 
+    public int $failedPublishes = 0;
+
     /**
      * Config que devolverá `createDurableConsumer` en lugar de la solicitada. Reproduce la
      * trampa de 03-delivery.md §2.1: el servidor sobrescribe `ack_wait` con `backoff[0]`
@@ -51,6 +53,9 @@ final class InMemoryTransport implements NatsTransport
      * @var array<string,mixed>|null
      */
     public ?array $consumerConfigOverride = null;
+
+    /** Lo que lanzará `createDurableConsumer`: un broker que niega o no tiene el durable. */
+    public ?\Throwable $consumerError = null;
 
     /**
      * Si es `true`, `createDurableConsumer` devuelve `consumerConfigOverride` **tal cual**
@@ -114,6 +119,9 @@ final class InMemoryTransport implements NatsTransport
 
     public function createDurableConsumer(string $stream, string $durable, array $config): array
     {
+        if ($this->consumerError !== null) {
+            throw $this->consumerError;
+        }
         $existente = $this->consumers[$durable] ?? null;
         if ($existente !== null && $existente['filter_subject'] !== $config['filter_subject']) {
             return $existente;
@@ -148,6 +156,7 @@ final class InMemoryTransport implements NatsTransport
     public function publish(string $subject, string $payload, array $headers = []): void
     {
         if (in_array($subject, $this->failPublishOn, true)) {
+            $this->failedPublishes++;
             throw new \RuntimeException("publicación rechazada en {$subject} (simulado)");
         }
 

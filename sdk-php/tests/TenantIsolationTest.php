@@ -273,6 +273,21 @@ final class TenantIsolationTest extends TestCase
         ));
     }
 
+    public function testNotProvisionedDeUnDurableDeTenantDiceComoArreglarlo(): void
+    {
+        $this->transport->consumerError = new \Flux\NotProvisionedException(
+            'consumer', 'facturacion-api__pedidos_pedido_v1_creado__acme', 'EVT_PEDIDOS', 'facturacion-api', '$JS.API.CONSUMER.CREATE.x'
+        );
+        try {
+            $this->bus()->subscribe(self::SUBJECT, static fn () => null);
+            self::fail('no lanzó');
+        } catch (\Flux\NotProvisionedException $e) {
+            self::assertSame('NOT_PROVISIONED', $e->errorCode);
+            self::assertStringContainsString('tenant "acme"', $e->getMessage());
+            self::assertStringContainsString('consumes[].tenants', $e->getMessage());
+        }
+    }
+
     public function testUnTenantQueNoPuedeIrEnUnNombreSeRechaza(): void
     {
         foreach (['Acme', 'a.b', '*', '>', 'a b', "acme\n", str_repeat('x', 65)] as $malo) {

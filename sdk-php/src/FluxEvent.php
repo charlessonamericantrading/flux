@@ -66,6 +66,11 @@ final readonly class FluxEvent
          * bytes canónicos, igual que las extensiones `dlq*`.
          */
         public ?string $signature = null,
+        /**
+         * El mensaje del que salió el evento, si es uno recibido. De ahí se copia `data` al verificar su firma y al
+         * guardarlo en la DLQ: `json_decode` + `json_encode` convierte `2.0` en `2`, que son otros bytes — 01-envelope.md §2.5.
+         */
+        public ?string $received = null,
     ) {
     }
 
@@ -164,6 +169,12 @@ final readonly class FluxEvent
         ]);
     }
 
+    /** @param array<string,mixed> $data */
+    public function withData(array $data): self
+    {
+        return $this->copy(['data' => $data, 'received' => null]);
+    }
+
     /**
      * Quita las extensiones `dlq*`. El `id` original se conserva — 04-errors.md §4.1.
      *
@@ -239,6 +250,7 @@ final readonly class FluxEvent
             'dlqtime'            => $this->dlqtime,
             'signkeyid'          => $this->signkeyid,
             'signature'          => $this->signature,
+            'received'           => $this->received,
         ];
 
         return new self(...array_merge($attributes, $overrides));

@@ -357,7 +357,8 @@ final class FluxBusTest extends TestCase
 
         // Sin wrapper: el replay es quitar las `dlq*` y republicar — 04-errors.md §3.
         $dead = Envelope::parse($this->transport->publishedTo(self::DLQ)[0]['payload']);
-        self::assertEquals($original, Envelope::stripDlqExtensions($dead));
+        self::assertEquals($original->toArray(), Envelope::stripDlqExtensions($dead)->toArray());
+        self::assertSame(Envelope::serialize($original), Envelope::serialize(Envelope::stripDlqExtensions($dead)), 'y los mismos bytes');
     }
 
     // ─── el presupuesto acotado de lo desconocido ─────────────────────────────
@@ -485,7 +486,8 @@ final class FluxBusTest extends TestCase
         });
 
         $this->deliver(ProtocolFixture::event());
-        $bus->run(stopWhenIdle: true);
+        // La parada corta la insistencia: sin guardarlo, ni ack ni term.
+        $bus->run(stopWhenIdle: true, shouldStop: fn (): bool => $this->transport->failedPublishes > 0);
 
         self::assertSame([], $this->transport->ackTokens(), 'ni ack ni term: se reentregará');
     }
@@ -500,7 +502,8 @@ final class FluxBusTest extends TestCase
         $bus->subscribe(self::SUBJECT, static fn () => null);
 
         $this->transport->deliver(self::SUBJECT, '{no soy json');
-        $bus->run(stopWhenIdle: true);
+        // La parada corta la insistencia: sin guardarlo, ni ack ni term.
+        $bus->run(stopWhenIdle: true, shouldStop: fn (): bool => $this->transport->failedPublishes > 0);
 
         self::assertSame([], $this->transport->ackTokens());
     }
@@ -616,6 +619,91 @@ final class FluxBusTest extends TestCase
             ),
             $this->transport,
         );
+    }
+
+    /** 04-errors.md §3.1: el plazo de la DLQ es solo para una entrega que se va a repetir. La última insiste hasta conseguirlo. */
+    public function testLaUltimaEntregaNoTienePlazoParaGuardarseEnLaDlq(): void
+    {
+        foreach ([Protocol::MAX_DELIVER => true, 1 => false] as $intento => $esperado) {
+            $desde = microtime(true);
+            $guardado = \Flux\DlqStore::store(
+                static function () use ($desde): void {
+                    if (microtime(true) - $desde < 0.6) {
+                        throw new \RuntimeException('la DLQ no contesta');
+                    }
+                },
+                static function (): void {},
+                static fn (): bool => false,
+                $intento,
+                'un evento',
+                null,
+                notLastBudgetMs: 200,
+            );
+            self::assertSame($esperado, $guardado, "entrega {$intento}");
+        }
+    }
+
+    /** Llegó cuando el servicio ya se paraba: se devuelve para que lo tome otra copia, sin esperar a su `ack_wait`. */
+    public function testLoPedidoYSinEmpezarSeDevuelveAlParar(): void
+    {
+        $bus = $this->bus();
+        $llamadas = 0;
+        $bus->subscribe(self::SUBJECT, function () use (&$llamadas): void {
+            $llamadas++;
+        });
+        $this->deliver(ProtocolFixture::event());
+        $preguntas = 0;
+        $bus->run(shouldStop: static function () use (&$preguntas): bool {
+            return ++$preguntas > 1; // la parada llega mientras se espera el mensaje
+        });
+
+        self::assertSame(0, $llamadas);
+        self::assertSame(['-NAK'], $this->transport->ackTokens());
+    }
+
+    public function testUnaMetricaQueLanzaNoMandaALaDlqUnEventoProcesado(): void
+    {
+        $sink = $this->createStub(\Flux\Metrics\MetricsSink::class);
+        $sink->method('eventConsumed')->willThrowException(new \RuntimeException('el exportador se cayó'));
+        $bus = FluxBus::connect(
+            new ConnectOptions(service: 'facturacion-api', environment: 'dev', version: '1.0.0', metrics: $sink),
+            $this->transport,
+        );
+        $bus->subscribe(self::SUBJECT, static function (): void {});
+        $this->deliver(ProtocolFixture::event(), attempt: Protocol::MAX_DELIVER);
+        $bus->run(maxMessages: 1);
+
+        self::assertSame([], $this->transport->publishedTo(self::DLQ));
+        self::assertSame(['+ACK'], $this->transport->ackTokens());
+    }
+
+    public function testUnAckQueNoSaleNoConvierteUnExitoEnFallo(): void
+    {
+        // El handler ya hizo su trabajo: que se corte la conexión al confirmar no es un fallo suyo. Se reentrega y ya está.
+        $this->transport->failRespondTokens = ['+ACK'];
+        $dlq = 0;
+        $bus = FluxBus::connect(
+            new ConnectOptions(
+                service: 'facturacion-api',
+                environment: 'dev',
+                version: '1.0.0',
+                onDlq: static function () use (&$dlq): void {
+                    $dlq++;
+                },
+            ),
+            $this->transport,
+        );
+        $llamadas = 0;
+        $bus->subscribe(self::SUBJECT, function () use (&$llamadas): void {
+            $llamadas++;
+        });
+        $this->deliver(ProtocolFixture::event(), attempt: Protocol::MAX_DELIVER);
+        $bus->run(maxMessages: 1);
+
+        self::assertSame(1, $llamadas);
+        self::assertSame([], $this->transport->publishedTo(self::DLQ), 'un evento procesado acabó en la DLQ');
+        self::assertSame(0, $dlq);
+        self::assertSame([], $this->transport->ackTokens(), 'ni term ni nak: el evento está procesado');
     }
 
     private function deliver(FluxEvent $event, int $attempt = 1): void
