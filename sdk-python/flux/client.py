@@ -43,6 +43,7 @@ from .classify import ClassifierOptions, create_classifier
 from .context import active_traceparent, context_from_event, current_context, use_context
 from .envelope import (
     VALID_CLASSIFICATIONS,
+    _truncate_utf8,
     DataClassification,
     DlqReason,
     FluxEvent,
@@ -52,11 +53,13 @@ from .envelope import (
     serialize,
     to_dlq_event,
 )
+from .dlq import dlq_limit, dlq_msg_id, fit_dlq_event, store_in_dlq
 from .errors import Classification, ErrorClass, NotProvisionedError, PoisonError
 from .metrics import NO_METRICS, ConnectionState, ConsumeOutcome, MetricsSink
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
+    MAX_EVENT_BYTES,
     RETENTION_SECONDS,
     STREAM_DEFAULTS,
     dlq_stream_name,
@@ -280,6 +283,10 @@ def _same_duration(requested_s: float, effective: Any) -> bool:
     )
 
 
+def _compact(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "replace")
+
+
 def _ttl_headers(classification: str) -> dict[str, str]:
     """`Nats-TTL` según la clasificación — 06-security.md §5."""
     segundos = RETENTION_SECONDS.get(classification)
@@ -412,12 +419,15 @@ class FluxBus:
         # así que cualquier atributo añadido después la invalidaría — 07-signing.md §5.
         publicado = self._signer.sign(event) if self._signer is not None else event
 
+        # Con las extensiones `dlq*`, un evento mayor ya no cabría en la DLQ — 04-errors.md §3.1.
+        payload = serialize(publicado, MAX_EVENT_BYTES)
+
         # La cabecera Nats-Msg-Id deduplica reintentos de PUBLICACIÓN dentro de
         # duplicate_window. NO deduplica reentregas de consumo — 03-delivery.md §3.
         try:
             await self._js.publish(
                 subject,
-                serialize(publicado),
+                payload,
                 headers={"Nats-Msg-Id": publicado.id, **_ttl_headers(publicado.dataclassification)},
             )
         except Exception as e:
@@ -558,6 +568,7 @@ class FluxBus:
         async def stop() -> None:
             stopped.set()
             self._pending.pop((subject, durable), None)
+            await asyncio.wait(tareas[:1], timeout=25)
             for tarea in tareas:
                 tarea.cancel()
             for tarea in tareas:
@@ -643,7 +654,9 @@ class FluxBus:
                 if stopped.is_set():
                     break
                 try:
-                    await self._dispatch(m, subject, durable, handler, tenant_filter)
+                    await self._dispatch(
+                        m, subject, durable, handler, tenant_filter, stopped
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -725,8 +738,10 @@ class FluxBus:
         durable: str,
         handler: Handler,
         tenant_filter: str | None,
+        stopped: asyncio.Event,
     ) -> None:
         attempt, pending = self._delivery_info(m)
+        seq = m.metadata.sequence.stream
         max_attempts = CONSUMER_DEFAULTS.max_deliver
 
         # Los metadatos traen `num_pending` gratis en cada entrega: más fresco que el
@@ -748,7 +763,18 @@ class FluxBus:
             self._metrics.event_consumed(subject, self._label(durable), "poison")
             self._metrics.event_dlq(subject, self._label(durable), "poison", err.code or "POISON")
             self._log("error", "[flux] POISON en %s: %s", subject, err)
-            if await self._safely_send_raw_to_dlq(subject, m.data, durable, str(err)):
+            wip = asyncio.create_task(self._keep_alive(m))
+            try:
+                guardado = await store_in_dlq(
+                    lambda: self._send_raw_to_dlq(subject, m.data, durable, seq, attempt, str(err)),
+                    que=f"el POISON de {subject} (secuencia {seq})",
+                    attempt=attempt,
+                    stopped=stopped,
+                    log=self._log,
+                )
+            finally:
+                wip.cancel()
+            if guardado:
                 await m.term()
             return
 
@@ -832,23 +858,18 @@ class FluxBus:
             else:
                 reason = "permanent"
 
-            try:
-                await self._send_to_dlq(
-                    subject, event, durable, attempt, reason, f"{c.code}: {message}"
-                )
-            except Exception as dlq_error:
-                # Si la DLQ no admite el evento, NO se hace term: un term sin registro
-                # en la DLQ borra el evento sin dejar rastro. Sin ack ni term, JetStream
-                # lo reentrega y el fallo sigue siendo visible.
-                self._log(
-                    "error",
-                    "[flux] no se pudo escribir en la DLQ de %s (%s); el evento %s se "
-                    "reentregará: %s",
-                    subject,
-                    reason,
-                    event.id,
-                    dlq_error,
-                )
+            # Sin guardarlo no hay term(): terminar borraría el evento sin que esté en ningún
+            # sitio — 04-errors.md §3.1.
+            guardado = await store_in_dlq(
+                lambda: self._send_to_dlq(
+                    subject, event, durable, seq, attempt, reason, f"{c.code}: {message}"
+                ),
+                que=f"para {subject} (evento {event.id})",
+                attempt=attempt,
+                stopped=stopped,
+                log=self._log,
+            )
+            if not guardado:
                 return
 
             # `outcome` distingue la firma inválida del POISON común: son dos incidentes
@@ -912,6 +933,7 @@ class FluxBus:
         subject: str,
         event: FluxEvent[Any],
         consumer: str,
+        seq: int,
         attempts: int,
         reason: DlqReason,
         error: str,
@@ -919,14 +941,15 @@ class FluxBus:
         dlq_event = to_dlq_event(
             event, reason=reason, attempts=attempts, consumer=consumer, error=error
         )
-        await self._publish_dlq(
-            subject,
-            serialize(dlq_event),
-            # El id lleva el consumidor: dos consumidores distintos del mismo evento
-            # tienen derecho a un registro cada uno en la DLQ.
-            f"dlq-{event.id}-{consumer}",
-            event.dataclassification,
+        msg_id = dlq_msg_id(event.id, consumer, seq)
+        payload = fit_dlq_event(
+            dlq_event,
+            stream=stream_name(parse_subject(subject).domain),
+            seq=seq,
+            msg_id=msg_id,
+            max_payload=self._nc.max_payload,
         )
+        await self._publish_dlq(subject, payload, msg_id, event.dataclassification)
 
     async def _publish_dlq(
         self, subject: str, payload: bytes, msg_id: str, classification: str
@@ -944,31 +967,17 @@ class FluxBus:
                 raise _ttl_not_provisioned(dlq_stream_name(domain), classification) from e
             raise
 
-    async def _safely_send_raw_to_dlq(
-        self, subject: str, raw: bytes, consumer: str, error: str
-    ) -> bool:
-        """
-        ¿Se pudo dejar constancia del POISON? Solo entonces procede el `term()`: hacer
-        term sin registro en la DLQ borraría la única prueba de que un productor está
-        publicando basura.
-        """
-        try:
-            await self._send_raw_to_dlq(subject, raw, consumer, error)
-            return True
-        except Exception as e:
-            self._log(
-                "error", "[flux] no se pudo escribir el POISON de %s en la DLQ: %s", subject, e
-            )
-            return False
-
     async def _send_raw_to_dlq(
-        self, subject: str, raw: bytes, consumer: str, error: str
+        self, subject: str, raw: bytes, consumer: str, seq: int, attempts: int, error: str
     ) -> None:
         """Un POISON no tiene CloudEvent que preservar; se guarda el cuerpo crudo."""
         envelope_id = uuid7()
         # Lleva el cuerpo entero, así que hereda lo que diga de sí mismo; si no lo dice,
         # puede ser cualquier cosa, también PII — 06-security.md §5.
         classification = _declared_classification(raw) or "confidential"
+        # El `id` es nuevo en cada intento: la identidad del mensaje es su secuencia.
+        stream = stream_name(parse_subject(subject).domain)
+        msg_id = f"poison-{stream}-{consumer}-{seq}"
         envelope = {
             "specversion": "1.0",
             "id": envelope_id,
@@ -982,23 +991,18 @@ class FluxBus:
             "producerversion": self._opts.version,
             "dataclassification": classification,
             "dlqreason": "poison",
-            "dlqattempts": 1,
+            "dlqattempts": attempts,
             "dlqconsumer": consumer,
-            "dlqerror": error[:1024],
+            "dlqerror": _truncate_utf8(error, 1024),
             "dlqtime": now_iso(),
-            "data": {
-                "originalSubject": subject,
-                # Recortado para no superar el límite de 1 MiB del propio mensaje de DLQ.
-                "rawBase64": base64.b64encode(raw).decode("ascii")[:700_000],
-                "rawBytes": len(raw),
-            },
+            "data": {"originalSubject": subject, "rawBase64": "", "rawBytes": len(raw)},
         }
-        await self._publish_dlq(
-            subject,
-            json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-            f"poison-{envelope_id}",
-            classification,
-        )
+        # El cuerpo se recorta a lo que quepa junto al resto: una copia que no cabe no entra nunca.
+        libre = dlq_limit(msg_id, self._nc.max_payload) - len(_compact(envelope))
+        envelope["data"]["rawBase64"] = base64.b64encode(raw).decode("ascii")[
+            : max(0, min(libre, 700_000))
+        ]
+        await self._publish_dlq(subject, _compact(envelope), msg_id, classification)
 
     # ─── provisión de streams ─────────────────────────────────────────────────
 

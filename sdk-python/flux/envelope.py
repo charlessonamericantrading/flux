@@ -292,8 +292,8 @@ def build_event(
     )
 
 
-def serialize(event: FluxEvent[Any]) -> bytes:
-    """Serializa el evento y aplica el límite de 1 MiB — 01-envelope.md §6."""
+def serialize(event: FluxEvent[Any], limit: int = MAX_MESSAGE_BYTES) -> bytes:
+    """Serializa el evento y aplica el límite de tamaño — 01-envelope.md §6."""
     # separators sin espacios y ensure_ascii=False para producir byte a byte lo mismo
     # que `JSON.stringify` del SDK de Node: un envelope con acentos no debe medir
     # distinto según el lenguaje que lo emitió.
@@ -301,10 +301,10 @@ def serialize(event: FluxEvent[Any]) -> bytes:
         event.to_dict(), separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
 
-    if len(payload) > MAX_MESSAGE_BYTES:
+    if len(payload) > limit:
         # Fallar aquí y no en el broker: el mensaje del broker no dice qué hacer.
         raise EnvelopeError(
-            f"evento de {len(payload)} bytes supera el límite de {MAX_MESSAGE_BYTES} (1 MiB). "
+            f"evento de {len(payload)} bytes supera el límite de {limit}. "
             f"Aplica claim-check: sube el contenido a almacenamiento de objetos y publica "
             f"{{ uri, sha256, bytes }} en su lugar (01-envelope.md §6)."
         )
@@ -314,13 +314,23 @@ def serialize(event: FluxEvent[Any]) -> bytes:
 # ─── Parseo ──────────────────────────────────────────────────────────────────
 
 
+def _no_es_json(constante: str) -> None:
+    raise ValueError(f"{constante} no es JSON")
+
+
+def _truncate_utf8(texto: str, limite: int) -> str:
+    """Los caracteres enteros que caben en `limite` bytes UTF-8 — 04-errors.md §3."""
+    return texto.encode("utf-8", "replace")[:limite].decode("utf-8", "ignore")
+
+
 def parse_event(payload: bytes | bytearray | memoryview | str) -> FluxEvent[Any]:
     """
     Un fallo aquí es POISON: el mensaje ni siquiera es interpretable, así que nunca
     llega al handler (04-errors.md §1.3).
     """
     try:
-        raw = json.loads(payload)
+        # `NaN` e `Infinity` no son JSON: `json.loads` los acepta y luego no se pueden volver a escribir.
+        raw = json.loads(payload, parse_constant=_no_es_json)
     except Exception as cause:
         raise PoisonError(
             "el cuerpo del mensaje no es JSON válido",
@@ -424,7 +434,7 @@ def to_dlq_event(
         dlqconsumer=consumer,
         # Un stacktrace entero cabría en el envelope pero se comería el presupuesto de
         # 1 MiB del propio evento. 1 KiB basta para identificar el fallo.
-        dlqerror=error[:1024],
+        dlqerror=_truncate_utf8(error, 1024),
         dlqtime=now_iso(),
     )
 
