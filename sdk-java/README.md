@@ -538,6 +538,8 @@ Dicho aquí para que nadie lo descubra en producción:
 - **Lo que `state.put()`, `request()` y los `ack` hacen sin conexión lo decide `jnats`** (los guarda y los envía al volver).
   La garantía de «sin conexión no se envía» es solo de `publish()`. Y si la conexión cae entre la comprobación y el envío,
   `publish()` no lo da por no publicado: repite, y si no sabe, dice `PUBLISH_UNKNOWN`.
+- **Un corte en los primeros milisegundos tras reconectar** no lo ve `jnats` hasta que fallan los `PING` (A-293). El SDK
+  los manda cada 10 s: durante unos 20-30 s `isConnected()` y la métrica pueden decir «conectado» sin estarlo.
 - **Sin prueba propia:** el plazo de 25 s de `close()` con un handler que no termina, y la pérdida de latidos del consumo.
 
 - **El 10164 solo está probado sin broker.** El código de API que da un cluster bajo carrera (A-49) se reconoce y se prueba con una

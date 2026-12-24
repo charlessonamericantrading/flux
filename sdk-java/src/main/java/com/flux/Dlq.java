@@ -10,7 +10,8 @@ import java.util.function.BooleanSupplier;
 
 final class Dlq {
 
-    private static final int HEADERS_BYTES = 512;
+    /** Lo que ocupan las cabeceras sin el {@code Nats-Msg-Id}: cuentan para el {@code max_payload} del broker (A-278). */
+    private static final int HEADERS_BYTES = 128;
     static final long RETRY_MIN_MILLIS = 250;
     static final long RETRY_MAX_MILLIS = 5_000;
     /** En una entrega que no es la ultima basta con esto: si la DLQ sigue sin contestar, el mensaje se reentrega. */
@@ -36,10 +37,9 @@ final class Dlq {
      * Los bytes de la entrada. Si con las extensiones {@code dlq*} ya no cabe en el broker (un productor que no deja
      * sitio), se guarda sin su {@code data} y con la referencia a donde esta el original.
      */
-    static byte[] fit(FluxEvent event, String stream, long seq) {
+    static byte[] fit(FluxEvent event, String stream, long seq, String msgId, long maxPayload) {
         byte[] bytes = Envelope.serializeUnbounded(event);
-        // Las cabeceras (Nats-Msg-Id, Nats-TTL) cuentan para el max_payload del broker.
-        if (bytes.length <= Protocol.MAX_MESSAGE_BYTES - HEADERS_BYTES) {
+        if (bytes.length <= limit(msgId, maxPayload)) {
             return bytes;
         }
         ObjectNode ref = Envelope.mapper().createObjectNode();
@@ -48,6 +48,12 @@ final class Dlq {
         ref.put("seq", seq);
         ref.put("bytes", event.data().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
         return Envelope.serialize(event.withData(ref));
+    }
+
+    /** Lo que puede medir la copia: {@code min(1 MiB, max_payload) − 128 − bytes(Nats-Msg-Id)}. */
+    static long limit(String msgId, long maxPayload) {
+        long max = maxPayload > 0 ? Math.min(Protocol.MAX_MESSAGE_BYTES, maxPayload) : Protocol.MAX_MESSAGE_BYTES;
+        return max - HEADERS_BYTES - msgId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
     }
 
     /**

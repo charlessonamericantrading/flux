@@ -94,6 +94,9 @@ class PararIntegrationTest {
             assertTrue(!bus.isConnected());
             proxy.up();
             await("conectado", 15_000, () -> estado(m) == 1);
+            assertEquals(FluxBus.PING_INTERVAL, bus.connection.getOptions().getPingInterval());
+            // Un corte a los pocos ms de reconectar no lo ve jnats hasta el siguiente PING (A-293): aqui se prueba otra cosa.
+            Thread.sleep(500);
             proxy.down();
             await("reconectando", 10_000, () -> estado(m) == 2);
             long inicio = System.nanoTime();

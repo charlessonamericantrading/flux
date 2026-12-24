@@ -705,6 +705,8 @@ public final class FluxBus implements AutoCloseable {
 
     // ─── connect ─────────────────────────────────────────────────────────────
 
+    static final Duration PING_INTERVAL = Duration.ofSeconds(10);
+
     /**
      * Conecta al bus.
      *
@@ -740,6 +742,9 @@ public final class FluxBus implements AutoCloseable {
                 .servers(serverList(options.servers))
                 .connectionName(options.service + "@" + options.environment)
                 .maxReconnects(-1)
+                // Un corte justo despues de reconectar le pasa desapercibido a jnats hasta que fallan los PING (A-293): con los
+                // 2 min de la libreria, «conectado» mentiria varios minutos.
+                .pingInterval(PING_INTERVAL)
                 .reconnectWait(RECONNECT_WAIT)
                 .reconnectJitter(RECONNECT_JITTER)
                 .reconnectJitterTls(RECONNECT_JITTER_TLS)
@@ -1846,9 +1851,9 @@ public final class FluxBus implements AutoCloseable {
                 new Envelope.DlqInfo(reason, attempts, consumer, errorText));
         // El msgID incluye el consumidor: dos consumidores distintos del mismo evento
         // producen dos entradas de DLQ, y son dos hechos distintos.
-        publishDlq(subject, dlqEvent.dataclassification(),
-                Dlq.fit(dlqEvent, Protocol.streamName(Protocol.parseSubject(subject).domain()), sequence),
-                Dlq.msgId(event.id(), consumer, sequence));
+        String msgId = Dlq.msgId(event.id(), consumer, sequence);
+        publishDlq(subject, dlqEvent.dataclassification(), Dlq.fit(dlqEvent,
+                Protocol.streamName(Protocol.parseSubject(subject).domain()), sequence, msgId, connection.getMaxPayload()), msgId);
     }
 
     /** La copia de la DLQ caduca como el evento: 90 dias de un dato que se prometio borrar a los 7 es la misma fuga. */
@@ -1946,8 +1951,10 @@ public final class FluxBus implements AutoCloseable {
                         Envelope.truncate(errorText, 1024), now);
 
         // El `id` es nuevo en cada intento: la identidad del mensaje es su secuencia, y con ella un reintento no lo duplica.
-        publishDlq(subject, envelope.dataclassification(), Envelope.serialize(envelope),
-                "poison-" + Protocol.streamName(Protocol.parseSubject(subject).domain()) + "-" + consumer + "-" + sequence);
+        String stream = Protocol.streamName(Protocol.parseSubject(subject).domain());
+        String msgId = "poison-" + stream + "-" + consumer + "-" + sequence;
+        publishDlq(subject, envelope.dataclassification(),
+                Dlq.fit(envelope, stream, sequence, msgId, connection.getMaxPayload()), msgId);
     }
 
     // ─── provision de streams ────────────────────────────────────────────────

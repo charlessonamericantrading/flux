@@ -34,6 +34,30 @@ class DlqIntegrationTest {
     }
 
     @Test
+    void laCopiaQueMideUnMiBJustoNoCabePorLasCabeceras() throws Exception {
+        try (Broker b = Broker.start();
+             FluxBus dueno = FluxBus.connect(b.options("pedidos-api"));
+             FluxBus fact = FluxBus.connect(b.options("facturacion-api"))) {
+            fact.subscribe(CREADO, (ctx, e, d) -> {
+                throw new FluxErrors.PermanentException("no");
+            });
+            FluxEvent base = dueno.publish(CREADO, Map.of("v", "y"));
+            await("el pequeno en la DLQ", 10_000, () -> b.messages(DLQ) == 1);
+            int copia = b.jsm.getMessage(DLQ, 1).getData().length;
+            String relleno = "x".repeat(Protocol.MAX_MESSAGE_BYTES - copia + 1);
+            b.js.publish(CREADO, Envelope.serialize(base.withData(Envelope.mapper().createObjectNode().put("v", relleno))));
+            await("el grande en la DLQ", 10_000, () -> b.messages(DLQ) == 2);
+            assertEquals("data", Envelope.parseEvent(b.jsm.getMessage(DLQ, 2).getData()).data().path("omitido").asText());
+        }
+    }
+
+    @Test
+    void elLimiteDeLaCopiaDescuentaLasCabeceras() {
+        assertEquals(1_048_576 - 128 - 3, Dlq.limit("abc", 8_000_000));
+        assertEquals(500_000 - 128 - 3, Dlq.limit("abc", 500_000));
+    }
+
+    @Test
     void soloLaUltimaEntregaInsisteSinPlazo() {
         List<String> log = new CopyOnWriteArrayList<>();
         AtomicInteger intentos = new AtomicInteger();

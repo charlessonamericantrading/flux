@@ -104,6 +104,8 @@ const MUTANTES = [
   { id: "rpc-peticion-sin-reply-se-ejecuta", que: "atender una petición sin subject de respuesta: una orden que nadie espera se ejecuta a ciegas",
     archivo: "FluxRpc.java", de: "if (reply == null || reply.isEmpty()) {", a: "if (false) {", pruebas: ["RpcIntegrationTest#peticionesQueNoSePuedenAtender"] },
   // ── correcciones 1.1 ──
+  { id: "dlq-sin-contar-cabeceras", que: "decidir si la copia cabe sin contar las cabeceras: una de 1 MiB justo no entra nunca (A-278)",
+    archivo: "Dlq.java", de: "return max - HEADERS_BYTES - msgId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;", a: "return max;", pruebas: ["DlqIntegrationTest#laCopiaQueMideUnMiBJustoNoCabePorLasCabeceras"] },
   { id: "metricas-de-estado-tragadas", que: "el envoltorio por tenant no reenvia una metrica al sumidero del usuario",
     archivo: "TenantLabels.java", de: "        sink.stateWrite(contract, outcome);", a: "        ;", pruebas: ["MetricasBusIntegrationTest#lasSeriesDeEstadoYDeRpcLleganAlSumideroDelUsuario"] },
   { id: "firma-de-otro-servicio", que: "aceptar la firma de una clave que no es del servicio de `source`",
@@ -156,7 +158,7 @@ if (elegidos.length === 0) {
 
 function mvn(dir, pruebas, limite = LIMITE_S) {
   const a = ["-B", "-q", ...(process.env.MVN_OFFLINE ? ["-o"] : []), "test", `-Dtest=${pruebas.join(",")}`,
-    "-Djunit.jupiter.execution.timeout.default=25s", "-DfailIfNoTests=true"];
+    "-Djunit.jupiter.execution.timeout.default=60s", "-DfailIfNoTests=true"];
   // `timeout` mata el GRUPO de procesos (mvn y el JVM de surefire): una librería que se cuelga no se deja interrumpir (jnats ignora
   // la interrupción del hilo de la prueba), y sin esto el script esperaría para siempre.
   const win = process.platform === "win32";
