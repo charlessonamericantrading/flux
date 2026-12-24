@@ -256,3 +256,86 @@ func TestA_EnEstadoLaClaveDeOtroServicioEsPoison(t *testing.T) {
 		t.Errorf("la métrica:\n%s", m.Render())
 	}
 }
+
+// ─── B. Datos sensibles ──────────────────────────────────────────────────────
+
+func cabecera(t *testing.T, js jetstream.JetStream, stream string, seq uint64, clave string) string {
+	t.Helper()
+	s, err := js.Stream(context.Background(), stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.GetMsg(context.Background(), seq)
+	if err != nil {
+		t.Fatalf("mensaje %d de %s: %v", seq, stream, err)
+	}
+	return m.Header.Get(clave)
+}
+
+func rechaza(context.Context, Event, Delivery) error { return NewPermanentError("no", WithCode("NO")) }
+
+func TestB_LoSensibleCaducaEnElStreamYEnLaDLQ(t *testing.T) {
+	b := jsBroker(t)
+	nc, js := opsJS(t, b.URL)
+	bus, _ := conecta(t, b.URL, "pedidos-api", func(o *ConnectOptions) { o.TenantID = "" })
+	suscribe(t, bus, rechaza)
+	casos := []struct {
+		clase DataClassification
+		ttl   string
+	}{{ClassificationInternal, ""}, {ClassificationConfidential, "604800"}, {ClassificationRestricted, "86400"}}
+	for i, c := range casos {
+		publica(t, bus, 1, WithClassification(c.clase))
+		esperaHasta(t, 10*time.Second, "la copia en la DLQ", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == uint64(i+1) })
+		for _, stream := range []string{"EVT_PEDIDOS", "DLQ_PEDIDOS"} {
+			if got := cabecera(t, js, stream, uint64(i+1), "Nats-TTL"); got != c.ttl {
+				t.Errorf("%s en %s: Nats-TTL = %q, se esperaba %q", c.clase, stream, got, c.ttl)
+			}
+		}
+	}
+	// POISON: la clasificación que declare su cuerpo, y `confidential` si no se puede leer.
+	for i, c := range []struct{ cuerpo, ttl string }{
+		{"no es json", "604800"},
+		{`{"dataclassification":"restricted"}`, "86400"},
+		{`{"dataclassification":"internal"}`, ""},
+	} {
+		if err := nc.Publish(subjPedido, []byte(c.cuerpo)); err != nil {
+			t.Fatal(err)
+		}
+		seq := uint64(len(casos) + i + 1)
+		esperaHasta(t, 10*time.Second, "el POISON en la DLQ", func() bool { return mensajes(t, js, "DLQ_PEDIDOS") == seq })
+		if got := cabecera(t, js, "DLQ_PEDIDOS", seq, "Nats-TTL"); got != c.ttl {
+			t.Errorf("POISON %s: Nats-TTL = %q, se esperaba %q", c.cuerpo, got, c.ttl)
+		}
+	}
+}
+
+func TestB_UnStreamSinAllowMsgTTLEsNotProvisionedYNoSePublica(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "EVT_PEDIDOS", Subjects: []string{"pedidos.>"}}); err != nil {
+		t.Fatal(err)
+	}
+	bus, _ := conecta(t, b.URL, "pedidos-api", nil)
+	_, err := bus.Publish(context.Background(), subjPedido, pedido(1), WithClassification(ClassificationConfidential))
+	var np *NotProvisionedError
+	if !errors.As(err, &np) || !strings.Contains(err.Error(), "flux provision") {
+		t.Fatalf("err = %v, se esperaba NOT_PROVISIONED", err)
+	}
+	if n := mensajes(t, js, "EVT_PEDIDOS"); n != 0 {
+		t.Fatalf("se publicaron %d mensajes sin caducidad", n)
+	}
+}
+
+func TestB_ElEstadoNoCaduca(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	streamDeEstado(t, js)
+	bus, _ := conecta(t, b.URL, "clientes-api", nil)
+	if _, err := bus.State().Put(context.Background(), contratoCli, "cli-1", map[string]any{"aggregateVersion": 1},
+		WithStateClassification(ClassificationConfidential)); err != nil {
+		t.Fatal(err)
+	}
+	if got := cabecera(t, js, "STATE_CLIENTES", 1, "Nats-TTL"); got != "" {
+		t.Errorf("Nats-TTL = %q en estado", got)
+	}
+}

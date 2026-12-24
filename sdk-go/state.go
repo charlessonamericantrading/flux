@@ -1246,7 +1246,7 @@ func (s *State) ensureStateDLQ(ctx context.Context, domain string) error {
 	case errors.Is(err, jetstream.ErrStreamNotFound):
 		// Desarrollo: se crea con LOS DOS subjects. En producción lo aprovisiona `flux provision`.
 		cctx, cdone := b.guard(ctx, "$JS.API.STREAM.CREATE."+name)
-		_, err = b.js.CreateStream(cctx, jetstream.StreamConfig{
+		err = b.createStream(cctx, jetstream.StreamConfig{
 			Name: name, Subjects: []string{"dlq." + domain + ".>", "dlq.state." + domain + ".>"},
 			Storage: jetstream.FileStorage, Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardOld, MaxAge: DLQStreamMaxAge,
 		})
@@ -1254,7 +1254,7 @@ func (s *State) ensureStateDLQ(ctx context.Context, domain string) error {
 		if pd := deniedCause(cctx); pd != nil {
 			return newNotProvisioned(ResourceStream, name, "", b.opts.Service, pd.Subject, "", pd)
 		}
-		if err != nil && !errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+		if err != nil {
 			return fmt.Errorf("flux: no se pudo crear el stream %q: %w", name, err)
 		}
 	default:

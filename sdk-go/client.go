@@ -12,6 +12,7 @@ package flux
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -697,10 +698,13 @@ func (b *Bus) Publish(ctx context.Context, subject string, data any, opts ...Pub
 	// Bajo `guard`: un publish a un subject que la ACL no concede no devuelve error —el servidor descarta el
 	// mensaje y avisa aparte—, y esperaría el timeout de la API sin decir nada (06-security.md §3.7).
 	gctx, done := b.guard(ctx, subject)
-	_, err = b.js.Publish(gctx, subject, payload, jetstream.WithMsgID(event.ID))
+	_, err = b.js.PublishMsg(gctx, eventMsg(subject, payload, event.DataClassification), jetstream.WithMsgID(event.ID))
 	done()
 	if err != nil {
 		b.metrics.EventPublished(subject, PublishError)
+		if np := b.ttlNotProvisioned(err, StreamName(parsed.Domain), event.DataClassification); np != nil {
+			return Event{}, np
+		}
 		if pd := deniedCause(gctx); pd != nil {
 			return Event{}, pd
 		}
@@ -1233,9 +1237,7 @@ func (b *Bus) sendToDLQ(subject string, event Event, consumer string, attempts i
 	defer cancel()
 	// El msgID incluye el consumidor: dos consumidores distintos del mismo evento
 	// producen dos entradas de DLQ, y son dos hechos distintos.
-	_, err = b.js.Publish(ctx, DLQSubject(subject), payload,
-		jetstream.WithMsgID("dlq-"+event.ID+"-"+consumer))
-	return err
+	return b.publishDLQ(ctx, subject, payload, event.DataClassification, "dlq-"+event.ID+"-"+consumer)
 }
 
 // sendRawToDLQ guarda un mensaje ininterpretable.
@@ -1267,17 +1269,18 @@ func (b *Bus) sendRawToDLQ(subject string, raw []byte, consumer, errText string)
 	}
 
 	envelope := Event{
-		SpecVersion:        SpecVersion,
-		ID:                 eventID,
-		Source:             b.source,
-		Type:               "com.flux.system.poison.capturado.v1",
-		Time:               now,
-		DataContentType:    DataContentType,
-		DataSchema:         "https://schemas.internal/system/poison/capturado/1.0.0.json",
-		CorrelationID:      eventID,
-		TenantID:           "system",
-		ProducerVersion:    b.opts.Version,
-		DataClassification: ClassificationInternal,
+		SpecVersion:     SpecVersion,
+		ID:              eventID,
+		Source:          b.source,
+		Type:            "com.flux.system.poison.capturado.v1",
+		Time:            now,
+		DataContentType: DataContentType,
+		DataSchema:      "https://schemas.internal/system/poison/capturado/1.0.0.json",
+		CorrelationID:   eventID,
+		TenantID:        "system",
+		ProducerVersion: b.opts.Version,
+		// Lleva el cuerpo entero: hereda lo que diga de sí mismo, y si no se lee puede ser cualquier cosa, también PII.
+		DataClassification: declaredClassification(raw),
 		DLQReason:          DLQReasonPoison,
 		DLQAttempts:        1,
 		DLQConsumer:        consumer,
@@ -1291,9 +1294,32 @@ func (b *Bus) sendRawToDLQ(subject string, raw []byte, consumer, errText string)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = b.js.Publish(ctx, DLQSubject(subject), payload,
-		jetstream.WithMsgID("poison-"+eventID))
+	return b.publishDLQ(ctx, subject, payload, envelope.DataClassification, "poison-"+eventID)
+}
+
+// publishDLQ: la copia de la DLQ caduca como el evento. 90 días de un dato que se prometió borrar a los 7 es la
+// misma fuga.
+func (b *Bus) publishDLQ(ctx context.Context, subject string, payload []byte, class DataClassification, msgID string) error {
+	_, err := b.js.PublishMsg(ctx, eventMsg(DLQSubject(subject), payload, class), jetstream.WithMsgID(msgID))
+	if err != nil {
+		if p, perr := ParseSubject(subject); perr == nil {
+			if np := b.ttlNotProvisioned(err, DLQStreamName(p.Domain), class); np != nil {
+				return np
+			}
+		}
+	}
 	return err
+}
+
+// declaredClassification es la clasificación que declara un cuerpo ilegible como evento, o `confidential`.
+func declaredClassification(raw []byte) DataClassification {
+	var body struct {
+		C DataClassification `json:"dataclassification"`
+	}
+	if json.Unmarshal(raw, &body) == nil && body.C.IsValid() {
+		return body.C
+	}
+	return ClassificationConfidential
 }
 
 // ─── provisión de streams ────────────────────────────────────────────────────
@@ -1354,12 +1380,12 @@ func (b *Bus) ensure(ctx context.Context, name string, cfg jetstream.StreamConfi
 		// Solo «no existe» autoriza a crearlo. Antes cualquier fallo de la consulta —un permiso denegado,
 		// un JetStream apagado— caía en la creación, y el error que llegaba era el de crear.
 		cctx, cdone := b.guard(ctx, "$JS.API.STREAM.CREATE."+name)
-		_, err = b.js.CreateStream(cctx, cfg)
+		err = b.createStream(cctx, cfg)
 		cdone()
 		if pd := deniedCause(cctx); pd != nil {
 			return newNotProvisioned(ResourceStream, name, "", b.opts.Service, pd.Subject, "", pd)
 		}
-		if err != nil && !errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+		if err != nil {
 			return fmt.Errorf("flux: no se pudo crear el stream %q: %w", name, err)
 		}
 	default:
