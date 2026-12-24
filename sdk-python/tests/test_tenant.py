@@ -176,13 +176,6 @@ def _bus_falso():
     from flux.client import ConnectOptions, FluxBus
     from flux.metrics import InMemoryMetrics
 
-    class _Pull:
-        async def fetch(self, *_, **__):
-            await asyncio.sleep(3600)
-
-        async def unsubscribe(self):
-            pass
-
     class _Js:
         def __init__(self):
             self.durables = []
@@ -200,9 +193,6 @@ def _bus_falso():
                 raise NotFoundError
             return SimpleNamespace(config=SimpleNamespace(filter_subject=self.filtro))
 
-        async def pull_subscribe_bind(self, **_):
-            return _Pull()
-
     metricas = []
     sumidero = InMemoryMetrics()
     sumidero.consumer_pending = lambda *a: metricas.append(a)  # type: ignore[method-assign]
@@ -214,4 +204,6 @@ def _bus_falso():
         version="1.0.0",
         metrics=sumidero,
     )
-    return FluxBus(SimpleNamespace(is_closed=False), js, opciones), js, metricas
+    # Sin conexión, el bucle de pull espera: aquí solo se miran nombres y configuración.
+    nc = SimpleNamespace(is_closed=False, is_connected=False)
+    return FluxBus(nc, js, opciones), js, metricas

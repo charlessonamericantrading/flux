@@ -289,7 +289,7 @@
     }
   ],
   "$commentVerifyTexto": "Los vectores con `firmarTexto` los firma el propio runner, sobre ESE texto: el evento tal como lo escribiría un productor de otro lenguaje. Verificar exige usar los bytes de `data` que llegaron, no una versión reescrita (07-signing.md §5.1). Los ejecutan los SDKs de `verifyTextoSdks`.",
-  "verifyTextoSdks": ["node", "rust", "go", "php", "java", "dotnet"],
+  "verifyTextoSdks": ["node", "rust", "go", "php", "java", "dotnet", "python"],
   "verifyVectors": [
     {
       "id": "verify-firma-valida",

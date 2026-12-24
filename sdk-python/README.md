@@ -66,12 +66,51 @@ async def handler(evento, ctx):
 await bus.subscribe("pedidos.pedido.v1.creado", handler)
 ```
 
-- El handler puede ser `async` o síncrono.
+- El handler puede ser `async` o síncrono. ⚠️ El síncrono corre **en el bucle de asyncio**: ver abajo.
 - Devolver normalmente = `ack`. Lanzar = clasificar y decidir (ver abajo).
 - **Todo consumidor DEBE ser idempotente.** Los duplicados llegan; no son un fallo.
   Elige una de las tres estrategias de [03-delivery.md §4](../specification/03-delivery.md).
-- Un handler que tarde más de `ack_wait` (30 s) sin ceder control es un bug de la
-  aplicación. Mientras esté vivo, el SDK emite work-in-progress cada 15 s.
+- Mientras el handler **ceda el control** (`await`), el SDK envía work-in-progress cada 15 s por todo
+  lo que tiene en la mano. Uno que no lo cede bloquea los `WIP`, los PING y la publicación: medido con
+  `ack_wait` de 4 s y 10 s de `time.sleep`, **otra copia recibió el mismo evento mientras seguía en
+  marcha**. Con trabajo bloqueante, `await asyncio.to_thread(...)` dentro de un handler `async` (mismo
+  caso: una sola entrega). El SDK no lo manda solo a un hilo: rompería lo que está atado al hilo
+  (una conexión de `sqlite3`, por ejemplo).
+
+## La entrega, en concreto
+
+- **Lotes a la medida**: 1 al empezar, lo que quepa en ~1 s de handler, 100 como máximo.
+- **Si el durable se borra** (o el broker no contesta), lo dice en el log y reabre con espera creciente.
+  Una petición perdida se nota en 10 s. Un durable recreado con otro filtro no entrega nada.
+- **Al cerrar** (`close()` o `unsubscribe()`): deja de pedir, devuelve con `nak` lo que no empezó
+  (también lo que aún viajaba), espera al handler en curso 25 s y lo cancela. Termina con el broker caído.
+- **`bus.connected`** y `flux_connection_state` dicen si está conectado **ahora**.
+
+## Si algo falla al publicar
+
+| Qué pasa | Qué lanza `publish()` |
+|---|---|
+| Sin conexión 5 s | `RetryableError` `NOT_CONNECTED`: no se ha publicado nada ni se publicará |
+| El broker dice que no (límites del stream, ningún stream) | El error de `nats-py`, en el acto |
+| La ACL lo deniega | `PermissionDeniedError` |
+| El stream no admite `Nats-TTL` | `NotProvisionedError`: ejecuta `flux provision` |
+| El acuse se pierde | Nada: se repite con los mismos bytes e id; a los 60 s, `PUBLISH_UNKNOWN` |
+| Más de 1 040 384 bytes | `EnvelopeError` |
+
+## Datos sensibles y DLQ
+
+- `confidential` caduca a los 7 días y `restricted` a las 24 h (`Nats-TTL`), en el evento y en su copia en
+  la DLQ. Un POISON caduca según lo que declare su cuerpo; si no se puede leer, como `confidential`.
+- Si la DLQ falla, se insiste con `WIP`: ~15 s si quedan entregas; en la última, hasta conseguirlo o hasta
+  que se cierre el servicio (ese consumo no avanza mientras tanto).
+- Un evento ajeno que no quepa se guarda con `data` = `{"omitido": "data", "stream", "seq", "bytes"}`.
+
+## Tu código no decide qué pasa con el evento
+
+Las métricas, `on_poison`, `on_dlq` y las reglas del clasificador que lancen se dicen en el log (la primera vez y
+una de cada mil) y nada más: el evento sigue su curso y una regla cede a la siguiente
+([04-errors.md §3.2](../specification/04-errors.md)). Un aviso o una métrica `async` se ejecutan sin
+esperarlos. Una regla `async` se rechaza al conectar.
 
 ## Errores
 
@@ -94,6 +133,10 @@ raise PermanentError("pedido ya cancelado", code="PEDIDO_YA_CANCELADO")  # term 
 | `RETRYABLE` | Timeout, ECONNRESET, HTTP 429/502/503/504 | `nak` + backoff canónico |
 | `PERMANENT` | Falla el schema, regla de negocio, HTTP 400/403/404/422 | `term()` + DLQ inmediato |
 | `POISON` | JSON malformado, falta un atributo CloudEvents o una extensión obligatoria del perfil flux | `term()` + DLQ + alerta |
+
+Un dato que el SDK no puede poner en el sobre —un `aggregate_id` vacío, una `dataclassification` que no
+existe, un `time` que no es una fecha— falla **al publicar** con `InvalidEnvelopeInputError` y su `.code`:
+nadie recibe un evento que todos los consumidores darían por `POISON`.
 
 **Lo desconocido es RETRYABLE con presupuesto acotado: 2 entregas, no 6**
 ([04-errors.md §2.1](../specification/04-errors.md)).
@@ -259,6 +302,8 @@ bus = await flux.connect(
 
 - **Reporta TODOS los errores, no solo el primero.** De uno en uno, arreglar un payload
   con tres campos mal cuesta tres despliegues.
+- Al **consumir**, un MINOR posterior del mismo contrato y mayor se valida con el más alto del bundle en
+  modo lector: acepta campos nuevos y valores de enums con `x-extensible-enum`; lo demás se exige igual.
 - Con `on_consume=True` el evento que incumple su contrato va a la DLQ como **PERMANENT**:
   es sintácticamente correcto, así que reintentarlo daría exactamente el mismo resultado
   ([04-errors.md §1.2](../specification/04-errors.md)). La clase la declara el propio
@@ -356,6 +401,27 @@ bus = await flux.connect(..., metrics=metrics)
 
 ---
 
+## Qué cambia si ya usabas este SDK
+
+- Requiere `nats-py>=2.12`.
+- Los streams necesitan `allow_msg_ttl` para publicar `confidential` o `restricted`: en los ya creados,
+  `flux provision`. Sin ello, `NOT_PROVISIONED`.
+- El código `SCHEMA_INVALID` pasa a ser `INVALID_SCHEMA`: revisa alertas y paneles.
+- `publish()` ya no guarda para después lo publicado sin conexión, y su tope baja de 1 MiB a 1 040 384 bytes.
+- El `Nats-Msg-Id` de la DLQ lleva la secuencia: `dlq-<id>-<consumidor>-<secuencia>`.
+- `dlqerror` se corta a 1024 **bytes** UTF-8; `NaN` e `Infinity` en un cuerpo son POISON.
+- `subscribe()` rechaza un durable existente con varios filtros o sin ninguno.
+- `bus.connected` es `False` mientras reconecta.
+
+## Qué no cumple
+
+- Solo declara `signing` y L3: no hay `security`, `state` ni `rpc`. Sin `security`, una denegación al
+  **consumir** o al crear un stream sale como el error de `nats-py`, sin `NOT_PROVISIONED` ni el tenant.
+- `publish()` no admite `external_key`: tras un `PUBLISH_UNKNOWN` no se puede repetir con el mismo `id`.
+- `publish()` y `subscribe()` no rechazan los dominios reservados (`RESERVED_DOMAIN`).
+- No hay opción `from: "new"` al suscribirse (un durable nuevo creado por el SDK empieza por el principio).
+- Un handler que no cede el control no tiene `WIP` (ver «Consumir»).
+
 ## Diferencias de port respecto al SDK de Node
 
 Ninguna cambia la semántica en el cable. Se documentan porque son los sitios donde un
@@ -367,7 +433,7 @@ lector que venga de Node se sorprendería.
 | Duraciones en **nanosegundos** (`nanos()`) | Duraciones en **segundos** (`seconds()`) | `nats-py` convierte a nanosegundos él mismo dentro de `ConsumerConfig.as_dict()`. Pasarle nanosegundos no da error: da un `ack_wait` de 950 años. |
 | `js.publish(subject, data, { msgID })` | `js.publish(subject, data, headers={"Nats-Msg-Id": id})` | `nats-py` no tiene parámetro `msg_id`; la cabecera es la misma. |
 | `js` + `jsm` (dos objetos) | Un solo `js` | En `nats-py`, `JetStreamContext` hereda de `JetStreamManager`. |
-| `consume()` (push) | `pull_subscribe_bind()` + `fetch(batch=1)` | `batch=1` no es una limitación: con `batch=N` los N-1 mensajes en espera gastan su `ack_wait` sin que nadie emita WIP por ellos, y JetStream los reentrega mientras el primero sigue en el handler. Justo la concurrencia que [03-delivery.md §2.1](../specification/03-delivery.md) obliga a evitar. |
+| `pull.ts` sobre `fetch()` | `flux/pull.py`, con su propia petición `CONSUMER.MSG.NEXT` | El `fetch()` de `nats-py` no permite devolver lo que aún viaja al parar. Para darse de baja sin dejar de escuchar usa `_send_unsubscribe` (privado) y dos `flush()`: `drain()` solo deja que su `PING` adelante a la baja. |
 | `reconnectJitter` | `reconnect_time_wait` aleatorizado por proceso | `nats-py` no expone jitter. Aleatorizar la espera al conectar consigue lo que el jitter persigue: que mil servicios no reconecten en el mismo milisegundo. |
 | `interface Classification { class }` | `Classification.error_class` | `class` es palabra reservada en Python. Es el único renombrado semántico del port. |
 | `uuid` (paquete) | `flux.protocol.uuid7` | Python < 3.14 no trae `uuid.uuid7()`. Se implementa con la stdlib, con contador en `rand_a` para conservar la monotonía intra-milisegundo de la que depende [01-envelope.md §2.2](../specification/01-envelope.md). |
@@ -425,7 +491,8 @@ Las tres reglas del medio son las que un port suele dar por hechas y no lo está
 python -m pytest sdk-python/tests -q
 ```
 
-No necesitan broker. Varios casos leen `protocol.json` directamente, de modo que una
+Las `test_broker_*` arrancan un `nats-server` por prueba: `NATS_SERVER=/ruta FLUX_REQUIRE_BROKER=1`
+(puertos en `FLUX_TEST_PORTS`, por defecto `9400-9499`); sin binario se saltan. Las demás no lo necesitan. Varios casos leen `protocol.json` directamente, de modo que una
 divergencia entre el SDK y el contrato falla en CI en vez de en producción — incluidos los
 **nombres y etiquetas de las siete métricas**, que son contrato.
 
@@ -437,6 +504,9 @@ divergencia entre el SDK y el contrato falla en CI en vez de en producción — 
 | `test_tenant.py` | Filtro de tenant y modo estricto |
 | `test_validation.py` | Validación L3: modos, todos los errores, bundle sin red, clasificación PERMANENT |
 | `test_client_l3.py` | Que `publish()` **no publica** lo que no valida, y que el `dataschema` sale del bundle |
+| `test_broker_entrega.py` | Lotes, `WIP`, reapertura, parada, métricas y `ack` que fallan |
+| `test_broker_publicar.py`, `test_broker_parar.py` | Publicar sin dudas; estado de la conexión y `close()` |
+| `test_broker_dlq.py`, `test_broker_sensibles.py`, `test_broker_lector.py` | DLQ, `Nats-TTL`, modo lector |
 | `test_consumer_pending.py` | Las dos fuentes de `flux_consumer_pending` y que un fallo del sondeo no mata el bucle |
 
 Los módulos que necesitan una dependencia que puede no estar —`cryptography` para la

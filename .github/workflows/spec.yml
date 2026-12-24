@@ -597,14 +597,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # nats-server 2.14.5 exige Go 1.25 (su go.mod): se compila la versión que la spec dice haber medido.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Compilar nats-server 2.14.5
+        run: |
+          GOBIN="$PWD/bin" go install github.com/nats-io/nats-server/v2@v2.14.5
+          echo "NATS_SERVER=$PWD/bin/nats-server" >> "$GITHUB_ENV"
       # `cryptography` es un extra OPCIONAL del SDK (la firma es una extensión
       # opcional de v1), pero en CI se instala a propósito: si no, los tests de firma
       # se saltan y el CI daría verde sin haberlos ejecutado NUNCA.
-      - run: pip install pytest cryptography
+      - run: pip install pytest ruff -e "sdk-python[signing,validation]"
+      # Python descubre un nombre que no existe al ejecutar esa línea, y las que casi nunca se ejecutan son las de los fallos.
+      - run: ruff check --select F sdk-python
+      # Sin `FLUX_REQUIRE_BROKER`, una prueba que no encuentra el broker se salta y el CI queda verde sin probar nada.
       - run: python -m pytest sdk-python/tests -q
+        env:
+          FLUX_REQUIRE_BROKER: '1'
       # Y sin el extra: el resto de la suite DEBE seguir pasando, saltando solo la
       # firma. Una dependencia opcional que rompe la recolección entera no es opcional.
       - name: La suite pasa también SIN el extra de firma
+        env:
+          FLUX_REQUIRE_BROKER: '1'
         run: |
           pip uninstall -y cryptography
           python -m pytest sdk-python/tests -q

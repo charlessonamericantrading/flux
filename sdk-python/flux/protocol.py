@@ -21,6 +21,8 @@ __all__ = [
     "STREAM_DEFAULTS",
     "DEFAULT_PENDING_POLL_MS",
     "MAX_MESSAGE_BYTES",
+    "MAX_EVENT_BYTES",
+    "RETENTION_SECONDS",
     "SUBJECT_PATTERN",
     "ParsedSubject",
     "InvalidSubjectError",
@@ -78,6 +80,13 @@ STREAM_DEFAULTS: Final = _StreamDefaults(
 )
 
 MAX_MESSAGE_BYTES: Final = 1_048_576
+
+#: `publish()` no deja pasar un evento mayor: con las extensiones `dlq*` ya no cabría en la DLQ
+#: (`protocol.json` → `publish.maxEventBytes`).
+MAX_EVENT_BYTES: Final = 1_040_384
+
+#: Cuánto vive un mensaje según su clasificación (`protocol.json` → `publish.ttlHeader`).
+RETENTION_SECONDS: Final[dict[str, int]] = {"confidential": 604_800, "restricted": 86_400}
 
 #: Cada cuánto se sondea `num_pending` de cada consumidor — 08-observability.md §2.3.
 #: Es el `observability.metrics.flux_consumer_pending.defaultPollMs` de protocol.json.
