@@ -23,6 +23,12 @@ final class Protocol
     /** Lo más que mide un evento al publicar: 1 MiB menos 8 KiB, el sitio de las extensiones `dlq*` — 04-errors.md §3.1. */
     public const MAX_EVENT_BYTES = self::MAX_MESSAGE_BYTES - 8_192;
 
+    /** Lo que `publish()` espera a que vuelva la conexión antes de fallar con `NOT_CONNECTED` — 03-delivery.md §6. */
+    public const PUBLISH_CONNECT_WAIT_MS = 5_000;
+
+    /** Hasta cuándo se repite una publicación sin acuse antes de `PUBLISH_UNKNOWN`: la mitad de `duplicate_window`. */
+    public const PUBLISH_REPEAT_MAX_MS = 60_000;
+
     public const TTL_HEADER = 'Nats-TTL';
 
     /** Retención que aplica el broker por mensaje, en segundos — 06-security.md §5. Lo que no está dura lo que el stream. */

@@ -453,6 +453,11 @@ final class StateClient
 
     private function dispatch(StateWatch $w, RawMessage $m): void
     {
+        if ($this->stopping !== null && ($this->stopping)() === true) {
+            $this->respond($m, Ack::NAK);
+
+            return;
+        }
         if (!$w->reopen->accepts(Ack::consumerSequence($m->replyTo))) {
             return; // sin ack ni term: no es de este watch
         }

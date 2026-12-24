@@ -75,6 +75,11 @@ final class HookedStateTransport implements StateTransport
         return $this->inner->streamConfig($name);
     }
 
+    public function awaitConnection(int $timeoutMs): bool
+    {
+        return $this->inner->awaitConnection($timeoutMs);
+    }
+
     public function isConnected(): bool
     {
         return $this->inner->isConnected();

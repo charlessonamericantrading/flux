@@ -58,4 +58,7 @@ interface StateTransport extends NatsTransport, ProbesPull
      * @return array<string,mixed>|null
      */
     public function streamConfig(string $name): ?array;
+
+    /** Espera hasta `$timeoutMs` a tener conexión, sin escribir nada. */
+    public function awaitConnection(int $timeoutMs): bool;
 }

@@ -489,15 +489,20 @@ final class RpcClient
         $conn = $this->t()->connection();
         $deadline = microtime(true) + $sliceMs / 1000;
         while (true) {
+            // Caída: se reconecta (las suscripciones vuelven solas). Solo cerrada a propósito no hay vuelta.
+            if (!$conn->isConnected() && !$conn->await($sliceMs)) {
+                if ($conn->isClosed()) {
+                    throw new ConnectionException('la conexión con el broker se cerró: las operaciones dejaron de atenderse');
+                }
+
+                return 0;
+            }
             $next = $this->nextQueued();
             if ($next !== null) {
                 [$state, $message] = $next;
                 $this->serve($state, $message);
 
                 return 1;
-            }
-            if (!$conn->isConnected()) {
-                throw new ConnectionException('la conexión con el broker se cerró: las operaciones dejaron de atenderse');
             }
             if (microtime(true) >= $deadline) {
                 $this->reportDenials();

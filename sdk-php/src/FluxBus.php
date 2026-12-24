@@ -73,6 +73,7 @@ final class FluxBus
     /** La señal de parada del `run()` en curso, y si ya se pidió cerrar. */
     private ?\Closure $shouldStop = null;
     private bool $closing = false;
+    private bool $running = false;
 
     /** @var array<string,true> Streams ya comprobados en esta conexión. */
     private array $ensured = [];
@@ -106,6 +107,12 @@ final class FluxBus
         // descubrirlo al publicar el primer evento.
         $this->validator = Validator::fromOptions($options->validation, $options->logger);
 
+        if ($transport instanceof Transport\SocketTransport) {
+            $transport->connection()->onState = function (bool $connected): void {
+                $this->metrics->connectionState($connected ? ConnectionState::Connected : ConnectionState::Reconnecting);
+                $this->log('warning', $connected ? '[flux] conexión con el broker recuperada.' : '[flux] se cayó la conexión con el broker: se reconecta.');
+            };
+        }
         $this->metrics->connectionState(
             $transport->isConnected() ? ConnectionState::Connected : ConnectionState::Disconnected
         );
@@ -302,11 +309,10 @@ final class FluxBus
             // `duplicate_window`. NO deduplica reentregas de consumo — 03-delivery.md §3.
             // Es el malentendido más común del protocolo y nunca sustituye a la
             // idempotencia del consumidor.
-            $this->send(
+            $this->sendUntilKnown(
                 $subject,
                 Envelope::serialize($event, Protocol::MAX_EVENT_BYTES),
-                [Protocol::MSG_ID_HEADER => $event->id],
-                $event->dataclassification,
+                $event,
                 Protocol::streamName($parsed->domain),
             );
         } catch (\Throwable $e) {
@@ -318,6 +324,43 @@ final class FluxBus
         $this->metrics->eventPublished($subject, PublishOutcome::Ok);
 
         return $event;
+    }
+
+    /**
+     * «Un `publish()` que falla no ha publicado» — 03-delivery.md §6. Sin conexión no se entrega nada a nadie; y si el acuse
+     * se pierde, se repiten los MISMOS bytes con el mismo `Nats-Msg-Id` hasta saberlo.
+     */
+    private function sendUntilKnown(string $subject, string $bytes, FluxEvent $event, string $stream): void
+    {
+        if ($this->transport instanceof Transport\StateTransport && !$this->transport->awaitConnection(Protocol::PUBLISH_CONNECT_WAIT_MS)) {
+            throw PublishError::notConnected($subject);
+        }
+
+        $deadline = microtime(true) + Protocol::PUBLISH_REPEAT_MAX_MS / 1000;
+        $doubt = null;
+        for ($pauseMs = 100;; $pauseMs = min($pauseMs * 2, 5_000)) {
+            try {
+                $this->send($subject, $bytes, [Protocol::MSG_ID_HEADER => $event->id], $event->dataclassification, $stream);
+
+                return;
+            } catch (Nats\NoRespondersException $e) {
+                if ($doubt === null) {
+                    throw $e;
+                }
+            } catch (Nats\ConnectionException $e) {
+                $doubt = $e;
+            } catch (\RuntimeException $e) {
+                // Un «no» del broker sin duda previa: no está guardado. Con ella, no dice nada del primer envío.
+                if ($doubt === null) {
+                    throw $e;
+                }
+            }
+            if (microtime(true) >= $deadline || $this->stopping()) {
+                throw PublishError::unknown($subject, $event->id, $doubt);
+            }
+            $this->log('warning', "[flux] sin acuse de {$subject} (id {$event->id}): se repite con el mismo Nats-Msg-Id.");
+            usleep($pauseMs * 1000);
+        }
     }
 
     /**
@@ -643,6 +686,20 @@ final class FluxBus
         bool $stopWhenIdle = false,
     ): int {
         $this->shouldStop = $shouldStop === null ? null : \Closure::fromCallable($shouldStop);
+        $this->running = true;
+        try {
+            return $this->loop($maxMessages, $maxSeconds, $idleTimeoutMs, $stopWhenIdle);
+        } finally {
+            $this->running = false;
+            $this->shouldStop = null;
+            if ($this->closing) {
+                $this->shutdown();
+            }
+        }
+    }
+
+    private function loop(?int $maxMessages, ?float $maxSeconds, int $idleTimeoutMs, bool $stopWhenIdle): int
+    {
         $processed = 0;
         $deadline = $maxSeconds !== null ? microtime(true) + $maxSeconds : null;
 
@@ -653,7 +710,7 @@ final class FluxBus
             if ($deadline !== null && microtime(true) >= $deadline) {
                 return $processed;
             }
-            if ($shouldStop !== null && $shouldStop()) {
+            if ($this->stopping()) {
                 return $processed;
             }
 
@@ -713,6 +770,11 @@ final class FluxBus
 
                 foreach ($messages as $message) {
                     $gotSomething = true;
+                    if ($this->stopping()) {
+                        // Pedido y sin empezar: se devuelve ya, en vez de dejar que venza su `ack_wait` (03-delivery.md §2.5).
+                        $this->acknowledge($message, Ack::NAK);
+                        continue;
+                    }
                     if ($reopen !== null && !$reopen->accepts(Ack::consumerSequence($message->replyTo))) {
                         continue; // sin ack ni term: no es de esta suscripción
                     }
@@ -731,7 +793,7 @@ final class FluxBus
                 }
             }
 
-            if ($watching) {
+            if ($watching && !$this->stopping()) {
                 $fromState = $this->state->poll($sliceMs);
                 if ($fromState > 0) {
                     $gotSomething = true;
@@ -739,7 +801,7 @@ final class FluxBus
                 }
             }
 
-            if ($serving) {
+            if ($serving && !$this->stopping()) {
                 // Una petición a la vez (el límite de concurrencia es 1): la señal de parada se mira entre dos.
                 $fromRpc = $this->rpc->poll($sliceMs);
                 if ($fromRpc > 0) {
@@ -1252,6 +1314,20 @@ final class FluxBus
      */
     public function close(): void
     {
+        $this->closing = true;
+        // Desde un handler o una señal durante `run()`: el handler en curso termina y se confirma, y `run()` cierra después.
+        // PHP es un solo hilo: no hay forma de cortar un handler a los 25 s.
+        if (!$this->running) {
+            $this->shutdown();
+        }
+    }
+
+    private function shutdown(): void
+    {
+        // Sin broker no hay nada que drenar ni a quién esperar: cerrar ya la conexión evita que cada paso reintente.
+        if (!$this->transport->isConnected()) {
+            $this->transport->close();
+        }
         // La parada ordenada de petición/respuesta (§5.5): dejar de escuchar cada operación, atender lo que ya había llegado y SOLO después cerrar.
         // Cerrar la conexión de golpe pierde lo que se atiende (A-62).
         $this->rpc->stopAll();

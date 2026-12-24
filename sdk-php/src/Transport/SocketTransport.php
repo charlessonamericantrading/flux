@@ -9,6 +9,7 @@ use Flux\NotProvisionedException;
 use Flux\PermissionDeniedException;
 use Flux\Protocol;
 use Flux\Nats\Connection;
+use Flux\Nats\ConnectionException;
 use Flux\Nats\ConnectionOptions;
 use Flux\Nats\Credentials;
 use Flux\Nats\Denial;
@@ -98,6 +99,11 @@ final class SocketTransport implements StateTransport
     public function isConnected(): bool
     {
         return $this->conn->isConnected();
+    }
+
+    public function awaitConnection(int $timeoutMs): bool
+    {
+        return $this->conn->await($timeoutMs);
     }
 
     public function close(): void
@@ -413,6 +419,7 @@ final class SocketTransport implements StateTransport
         $inbox = $this->conn->pullInbox();
         $sid = $this->conn->subscribe($inbox);
         $messages = [];
+        $ended = false;
         try {
             $this->conn->publish(
                 $subject,
@@ -427,6 +434,7 @@ final class SocketTransport implements StateTransport
                     break; // el servidor no terminó el pull a tiempo: se deja
                 }
                 if ($m->status !== null) {
+                    $ended = true;
                     // 404 «no hay mensajes», 408 «el pull expiró», 409 «consumidor borrado / límite», 400 «petición mal formada».
                     if ($m->status === 409 || $m->status === 503) {
                         // El consumidor se borró (409) o no existe (503, `no responders`): no es un consumidor ocioso.
@@ -442,11 +450,30 @@ final class SocketTransport implements StateTransport
                 throw new PermissionDeniedException($this->service, 'publish', $subject);
             }
         } finally {
+            // El broker no dio el pull por terminado: lo que aún viaje se devuelve en vez de dejarlo vencer (A-274).
+            if (!$ended && count($messages) < $batch) {
+                $this->returnInFlight($sid);
+            }
             $this->conn->unsubscribe($sid);
             $this->reportDenials();
         }
 
         return $messages;
+    }
+
+    private function returnInFlight(int $sid): void
+    {
+        try {
+            $this->conn->drain($sid, 1_000);
+            while ($this->conn->pendingCount($sid) > 0) {
+                $m = $this->conn->nextMessage($sid, 0);
+                if ($m !== null && $m->status === null && $m->reply !== null) {
+                    $this->conn->publish($m->reply, \Flux\Ack::NAK);
+                }
+            }
+        } catch (ConnectionException) {
+            // sin conexión no hay a quién devolverlo: vencerá su `ack_wait`
+        }
     }
 
     // ─── Publicar ─────────────────────────────────────────────────────────────

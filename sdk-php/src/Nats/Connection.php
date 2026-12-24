@@ -57,6 +57,11 @@ final class Connection
     private int $generation = 0;
     private ?string $server = null;
     private bool $tlsActive = false;
+    /** @var (\Closure(bool):void)|null avisa cuando la conexión se cae (`false`) y cuando vuelve (`true`). */
+    public ?\Closure $onState = null;
+
+    /** Lo que una operación espera a que vuelva la conexión caída: nunca para siempre, a diferencia del arranque. */
+    private const RECONNECT_LIMIT_MS = 5_000;
 
     public function __construct(private readonly ConnectionOptions $options)
     {
@@ -72,10 +77,10 @@ final class Connection
      * @throws ConnectionRejectedException credenciales rechazadas (`auth`) o un TLS que no encaja (`tls`)
      * @throws ConnectionException         el broker no apareció en `waitForBrokerMs`
      */
-    public function connect(): void
+    public function connect(?int $limitMs = null): void
     {
         $this->closed = false;
-        $limit = $this->options->waitForBrokerMs;
+        $limit = $limitMs ?? $this->options->waitForBrokerMs;
         $deadline = $limit !== null ? microtime(true) + $limit / 1000 : null;
         $servers = $this->options->servers;
         $last = null;
@@ -226,7 +231,9 @@ final class Connection
         }
 
         $this->connected = true;
-        $this->generation++;
+        if ($this->generation++ > 0 && $this->onState !== null) {
+            ($this->onState)(true);
+        }
         $this->denials = [];
 
         // Tras una reconexión: las suscripciones y el buzón único vuelven a abrirse con los mismos sid.
@@ -328,7 +335,23 @@ final class Connection
         return [strtolower($p['scheme'] ?? 'nats'), $p['host'], $p['port'] ?? 4222];
     }
 
+    /** Conectada AHORA: antes de contestar se lee lo que haya, que es donde se ve que el broker colgó. */
     public function isConnected(): bool
+    {
+        if ($this->connected && !$this->closed && $this->fill(0.0)) {
+            $this->parse();
+        }
+
+        return $this->connected && !$this->closed;
+    }
+
+    public function isClosed(): bool
+    {
+        return $this->closed;
+    }
+
+    /** Sin leer nada: dentro de una espera, leer aquí se llevaría lo esperado y luego se aguardaría al plazo entero. */
+    private function open(): bool
     {
         return $this->connected && !$this->closed;
     }
@@ -415,7 +438,7 @@ final class Connection
     /** Se da de baja de golpe: lo que aún viaja se descarta. Para parar sin perder nada, `drain()`. */
     public function unsubscribe(int $sid): void
     {
-        if (isset($this->subs[$sid]) && $this->isConnected()) {
+        if (isset($this->subs[$sid]) && $this->open()) {
             try {
                 $this->write("UNSUB {$sid}\r\n");
             } catch (ConnectionException) {
@@ -472,7 +495,7 @@ final class Connection
             if (isset($this->subs[$sid]) && !$this->subs[$sid]['messages']->isEmpty()) {
                 return $this->subs[$sid]['messages']->dequeue();
             }
-            if (!$this->isConnected()) {
+            if (!$this->open()) {
                 throw new ConnectionException('la conexión con el broker está cerrada');
             }
             if (microtime(true) >= $deadline) {
@@ -566,7 +589,7 @@ final class Connection
                     null,
                 );
             }
-            if (!$this->isConnected()) {
+            if (!$this->open()) {
                 throw new ConnectionException('la conexión con el broker se cerró esperando la respuesta');
             }
             if (microtime(true) >= $deadline) {
@@ -587,7 +610,7 @@ final class Connection
             if ($q !== null && !$q->isEmpty()) {
                 return $q->dequeue();
             }
-            if (!$this->isConnected()) {
+            if (!$this->open()) {
                 throw new ConnectionException('la conexión con el broker se cerró esperando la respuesta');
             }
             if (microtime(true) >= $deadline) {
@@ -646,7 +669,7 @@ final class Connection
         $this->write("PING\r\n");
         $deadline = microtime(true) + $timeoutMs / 1000;
         while ($this->pongs === $before) {
-            if (!$this->isConnected()) {
+            if (!$this->open()) {
                 throw new ConnectionException('la conexión con el broker se cerró esperando el PONG');
             }
             if (microtime(true) >= $deadline) {
@@ -659,7 +682,7 @@ final class Connection
     /** Lee lo que haya, hasta `$timeoutMs`, y lo reparte. Devuelve si leyó algo. */
     public function pump(int $timeoutMs = 0): bool
     {
-        if (!$this->isConnected()) {
+        if (!$this->open()) {
             return false;
         }
 
@@ -669,10 +692,6 @@ final class Connection
     private function pumpUntil(float $deadline): bool
     {
         if (!$this->fill($deadline)) {
-            if (!$this->isConnected()) {
-                return false;
-            }
-
             return false;
         }
         $this->parse();
@@ -730,20 +749,42 @@ final class Connection
 
     private function teardown(): void
     {
+        $dropped = $this->connected && !$this->closed;
         $this->connected = false;
         if (is_resource($this->socket)) {
             @fclose($this->socket);
         }
         $this->socket = null;
         $this->buf = '';
+        if ($dropped && $this->onState !== null) {
+            ($this->onState)(false);
+        }
     }
 
     /** Reabre la conexión (con la misma espera con jitter) y vuelve a suscribirse. */
-    public function reconnect(): void
+    public function reconnect(int $limitMs = self::RECONNECT_LIMIT_MS): void
     {
         $this->teardown();
         $this->replies = [];
-        $this->connect();
+        $this->connect($limitMs);
+    }
+
+    /** Espera hasta `$timeoutMs` a tener conexión, sin escribir nada. */
+    public function await(int $timeoutMs): bool
+    {
+        if ($this->closed) {
+            return false;
+        }
+        if ($this->isConnected()) {
+            return true;
+        }
+        try {
+            $this->reconnect($timeoutMs);
+        } catch (ConnectionException) {
+            return false;
+        }
+
+        return true;
     }
 
     private function ensureConnected(): void
