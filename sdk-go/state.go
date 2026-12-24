@@ -146,11 +146,17 @@ type StateSubscription struct {
 	TenantID string
 
 	stop func()
+	pull *puller
 	once sync.Once
 }
 
-// Unsubscribe detiene el `Watch`.
-func (s *StateSubscription) Unsubscribe() { s.once.Do(s.stop) }
+// Unsubscribe detiene el `Watch` y espera al handler en curso.
+func (s *StateSubscription) Unsubscribe() {
+	s.once.Do(s.stop)
+	deadline, cancel := s.pull.b.shutdownDeadline()
+	defer cancel()
+	s.pull.wait(deadline)
+}
 
 // StateMetricsSink es la extensión OPCIONAL de MetricsSink de la capacidad `state` (08-observability.md §2.4): un
 // MetricsSink escrito antes de la capacidad sigue compilando y funcionando. `contract` es lo ÚNICO que el estado
@@ -200,7 +206,7 @@ func (s *State) countWrite(contract, outcome string) {
 }
 
 // stopAll para todos los `Watch` vivos: lo que hace Bus.Close() antes de drenar.
-func (s *State) stopAll() {
+func (s *State) stopAll() (pullers []*puller) {
 	s.mu.Lock()
 	ws := make([]*StateSubscription, 0, len(s.watches))
 	for w := range s.watches {
@@ -208,8 +214,10 @@ func (s *State) stopAll() {
 	}
 	s.mu.Unlock()
 	for _, w := range ws {
-		w.Unsubscribe()
+		w.once.Do(w.stop)
+		pullers = append(pullers, w.pull)
 	}
+	return pullers
 }
 
 // tenantFor resuelve el tenant de una escritura o una lectura: la opción de la llamada, el evento en curso y
@@ -891,22 +899,26 @@ func (s *State) Watch(ctx context.Context, contract string, handler StateHandler
 		w.sync.immediate()
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
 	sub := &StateSubscription{Contract: c.Contract, Durable: durable, TenantID: tenant}
-	done := make(chan struct{})
+	p, err := s.bus.startPuller(stream, durable, "el watch de "+w.subjectLabel,
+		func(stopped <-chan struct{}, m pulled) { s.dispatch(stopped, m, w) },
+		func(cfg jetstream.ConsumerConfig) error { return assertStateConfigHonored(durable, w.requested, cfg) })
+	if err != nil {
+		return nil, fmt.Errorf("flux: no se pudo iniciar el consumo de %q: %w", durable, err)
+	}
+	sub.pull = p
+	var pollStop chan struct{}
 	sub.stop = func() {
-		cancel()
-		<-done
+		p.stop()
+		if pollStop != nil {
+			close(pollStop)
+		}
 		s.dropPending(w)
 		s.mu.Lock()
 		delete(s.watches, sub)
 		s.mu.Unlock()
 	}
-	s.mu.Lock()
-	s.watches[sub] = struct{}{}
-	s.mu.Unlock()
 
-	var pollStop chan struct{}
 	if every := s.bus.pendingPollInterval(); every > 0 {
 		pollStop = make(chan struct{})
 		go pollPending(every, pollStop,
@@ -919,113 +931,18 @@ func (s *State) Watch(ctx context.Context, contract string, handler StateHandler
 				}
 				return i.NumPending, nil
 			},
-			func(p uint64) { s.notePending(w, int(p)) },
+			func(n uint64) { s.notePending(w, int(n)) },
 			func(err error) { s.bus.logf(slog.LevelWarn, "no se pudo sondear num_pending de %s: %v", durable, err) })
 	}
-	go func() {
-		defer close(done)
-		if pollStop != nil {
-			defer close(pollStop)
-		}
-		s.consumeLoop(runCtx, w, consumer)
-	}()
+	s.mu.Lock()
+	s.watches[sub] = struct{}{}
+	s.mu.Unlock()
 	return sub, nil
-}
-
-// consumeLoop es el bucle de un `Watch`: entrega cada mensaje a `process` y, si el durable se BORRA mientras el watch vive
-// (`flux state resync`: borrar y recrear), REABRE el consumo.
-//
-// Por qué hace falta. Al borrar el durable, el broker contesta al pull pendiente `409 Consumer Deleted` y la librería
-// PARA el consumo ella misma (`ErrConsumerDeleted` al `ErrHandler`, medido en ~1 ms): no vuelve a pedir. Aquí se vuelve a
-// consultar el durable por su nombre —`CONSUMER.INFO`, que el observador ya tiene; NO hace falta `CONSUMER.CREATE`— y se
-// vuelve a consumir. `onSynced` no se invoca de nuevo.
-func (s *State) consumeLoop(ctx context.Context, w *watchState, consumer jetstream.Consumer) {
-	for ctx.Err() == nil {
-		deleted := make(chan struct{}, 1)
-		cc, err := consumer.Consume(func(m jetstream.Msg) { s.dispatch(ctx.Done(), m, w) },
-			jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-				if errors.Is(err, jetstream.ErrConsumerDeleted) {
-					select {
-					case deleted <- struct{}{}:
-					default:
-					}
-					return
-				}
-				s.bus.logf(slog.LevelWarn, "el consumo de %s avisó de: %v", w.subjectLabel, err)
-			}))
-		if err != nil {
-			s.bus.logf(slog.LevelError, "no se pudo iniciar el consumo de %s: %v", w.durable, err)
-			if next := s.reopen(ctx, w); next != nil {
-				consumer = next
-				continue
-			}
-			return
-		}
-		select {
-		case <-ctx.Done():
-			// Drain y no Stop: lo que ya está en el búfer se entrega antes de parar, y no se reentrega.
-			cc.Drain()
-			<-cc.Closed()
-			return
-		case <-deleted:
-			cc.Stop()
-			next := s.reopen(ctx, w)
-			if next == nil {
-				return
-			}
-			consumer = next
-		case <-cc.Closed():
-			// La librería paró el consumo por su cuenta (no por haberse borrado el durable): se reabre.
-			if ctx.Err() != nil {
-				return
-			}
-			next := s.reopen(ctx, w)
-			if next == nil {
-				return
-			}
-			consumer = next
-		}
-	}
-}
-
-// reopen vuelve a abrir el consumo de un durable que se borró bajo el watch. Reintenta con backoff (100 ms … 5 s) hasta que
-// el durable exista —`flux state resync` lo recrea a continuación— o el watch pare. Comprueba la configuración como al abrir:
-// un durable recreado con otro filtro entregaría las claves de otro tenant sin ningún error, y ese no se consume.
-func (s *State) reopen(ctx context.Context, w *watchState) jetstream.Consumer {
-	s.bus.logf(slog.LevelWarn, "el durable %s se borró con el watch de %s abierto (¿`flux state resync`?): se vuelve a abrir el "+
-		"consumo cuando exista de nuevo.", w.durable, w.subjectLabel)
-	ultimo := ""
-	for intento := 1; ctx.Err() == nil; intento++ {
-		c, err := s.bus.js.Consumer(ctx, w.stream, w.durable) // CONSUMER.INFO
-		if err == nil {
-			err = assertStateConfigHonored(w.durable, w.requested, c.CachedInfo().Config)
-		}
-		if err == nil {
-			s.bus.logf(slog.LevelWarn, "consumo de %s reabierto (intento %d): se entregará la foto otra vez.", w.durable, intento)
-			return c
-		}
-		// `consumer not found` (10014): el resync está entre el borrado y la creación. Se espera. Se avisa la primera vez, cada
-		// 10 intentos y SIEMPRE que la causa cambia (un durable recreado con otra configuración no es «aún no existe»).
-		if motivo := err.Error(); intento == 1 || intento%10 == 0 || motivo != ultimo {
-			s.bus.logf(slog.LevelWarn, "no se pudo reabrir el consumo de %s (intento %d): %s. Se reintenta.", w.durable, intento, motivo)
-			ultimo = motivo
-		}
-		espera := 100 * time.Millisecond << min(intento-1, 6)
-		if espera > 5*time.Second {
-			espera = 5 * time.Second
-		}
-		select {
-		case <-time.After(espera):
-		case <-ctx.Done():
-		}
-	}
-	s.bus.logf(slog.LevelWarn, "el watch de %s se detuvo sin haber podido reabrir el consumo de %s", w.subjectLabel, w.durable)
-	return nil
 }
 
 // ─── despacho de una entrada ─────────────────────────────────────────────────
 
-func (s *State) dispatch(stopped <-chan struct{}, m jetstream.Msg, w *watchState) {
+func (s *State) dispatch(stopped <-chan struct{}, m pulled, w *watchState) {
 	md, mdErr := m.Metadata()
 	pending := uint64(1)
 	if mdErr == nil {
@@ -1044,7 +961,7 @@ func (s *State) dispatch(stopped <-chan struct{}, m jetstream.Msg, w *watchState
 	s.process(stopped, m, md, mdErr, w)
 }
 
-func (s *State) process(stopped <-chan struct{}, m jetstream.Msg, md *jetstream.MsgMetadata, mdErr error, w *watchState) {
+func (s *State) process(stopped <-chan struct{}, m pulled, md *nats.MsgMetadata, mdErr error, w *watchState) {
 	b := s.bus
 	attempt := 1
 	var revision uint64
@@ -1061,8 +978,6 @@ func (s *State) process(stopped <-chan struct{}, m jetstream.Msg, md *jetstream.
 		tenant, key = partes[4], partes[5]
 	}
 	inicio := time.Now()
-
-	defer b.keepAlive(m)()
 
 	var parsed Event
 	d, err := s.decode(m.Data(), decodeCtx{contract: w.contract, tenant: tenant, key: key, revision: revision, subject: m.Subject()}, &parsed)

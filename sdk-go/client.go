@@ -269,21 +269,17 @@ type Subscription struct {
 	// Durable name del consumidor.
 	Durable string
 
-	consume jetstream.ConsumeContext
-	// stopped se cierra al parar: quien insiste con la DLQ deja de hacerlo.
-	stopped chan struct{}
+	pull *puller
 	// stopPoll para el sondeo de num_pending. Nil si el sondeo está desactivado.
 	stopPoll chan struct{}
 	bus      *Bus
 	once     sync.Once
 }
 
-// Unsubscribe detiene la entrega. Los mensajes ya en el búfer se descartan y se
-// reentregarán: eso es correcto, y es exactamente el caso que cubre la idempotencia.
+// Unsubscribe deja de pedir y devuelve con `nak` lo pedido sin empezar. No espera al handler en curso (Close sí).
 func (s *Subscription) Unsubscribe() {
 	s.once.Do(func() {
-		close(s.stopped)
-		s.consume.Stop()
+		s.pull.stop()
 		if s.stopPoll != nil {
 			// Dentro del once: cerrar dos veces un canal es un pánico, y Close() llama a
 			// Unsubscribe de todas las suscripciones vivas.
@@ -539,10 +535,19 @@ func (b *Bus) Close() error {
 	}
 	b.mu.Unlock()
 
+	// Primero dejan de pedir todos, y después se espera a los handlers con un tope común — 03-delivery.md §2.5.
 	for _, s := range subs {
 		s.Unsubscribe()
 	}
-	b.state.stopAll()
+	watches := b.state.stopAll()
+	deadline, cancel := b.shutdownDeadline()
+	defer cancel()
+	for _, s := range subs {
+		s.pull.wait(deadline)
+	}
+	for _, p := range watches {
+		p.wait(deadline)
+	}
 	b.metrics.ConnectionState(StateDisconnected)
 	// Drain y no Close: los acks pendientes no se pierden en silencio.
 	return b.nc.Drain()
@@ -803,9 +808,9 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		// ack_wait DEBE ser backoff[0]: JetStream lo sobrescribe con ese valor sin
 		// avisar. Ver 03-delivery.md §2.1 y CanonicalBackOff.
-		AckWait:       DefaultAckWait,
+		AckWait:       b.ackWait(),
 		MaxDeliver:    DefaultMaxDeliver,
-		BackOff:       CanonicalBackOff(),
+		BackOff:       b.backOff(),
 		MaxAckPending: maxAckPending,
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 		ReplayPolicy:  jetstream.ReplayInstantPolicy,
@@ -839,15 +844,14 @@ func (b *Bus) Subscribe(ctx context.Context, subject string, handler Handler, op
 		return nil, delTenant(err, note)
 	}
 
-	sub := &Subscription{Subject: subject, Durable: durable, bus: b, stopped: make(chan struct{})}
+	sub := &Subscription{Subject: subject, Durable: durable, bus: b}
 
-	consumeCtx, err := consumer.Consume(func(msg jetstream.Msg) {
-		b.dispatch(sub.stopped, msg, subject, durable, handler, cfg)
-	})
+	sub.pull, err = b.startPuller(stream, durable, "la suscripción a "+subject,
+		func(stopped <-chan struct{}, m pulled) { b.dispatch(stopped, m, subject, durable, handler, cfg) },
+		func(c jetstream.ConsumerConfig) error { return assertConfigHonored(durable, requested, c) })
 	if err != nil {
 		return nil, fmt.Errorf("flux: no se pudo iniciar el consumo de %q: %w", durable, err)
 	}
-	sub.consume = consumeCtx
 
 	// Sondeo de num_pending. Sin él, flux_consumer_pending solo se alimenta de los
 	// metadatos de los mensajes entregados — y si el bucle muere dejan de llegar
@@ -1009,7 +1013,7 @@ func pollPending(
 
 // ─── despacho ────────────────────────────────────────────────────────────────
 
-func (b *Bus) dispatch(stopped <-chan struct{}, msg jetstream.Msg, subject, durable string, handler Handler, cfg subscribeConfig) {
+func (b *Bus) dispatch(stopped <-chan struct{}, msg pulled, subject, durable string, handler Handler, cfg subscribeConfig) {
 	attempt := 1
 	var seq uint64
 	if md, err := msg.Metadata(); err == nil {
@@ -1028,8 +1032,6 @@ func (b *Bus) dispatch(stopped <-chan struct{}, msg jetstream.Msg, subject, dura
 	// POISON se detecta ANTES del handler: el mensaje no es interpretable, así que el
 	// handler nunca llega a verlo — 04-errors.md §1.3.
 	event, err := ParseEvent(msg.Data())
-	stopWIP := b.keepAlive(msg)
-	defer stopWIP()
 	if err != nil {
 		b.handlePoison(stopped, subject, durable, msg, seq, attempt, err)
 		return
@@ -1177,26 +1179,6 @@ func outcomeFor(reason DLQReason, code string) ConsumeOutcome {
 	}
 }
 
-// keepAlive envía WIP cada ack_wait/2 mientras no se llame a la función que devuelve: resetea el temporizador de
-// reentrega del servidor, y evita que el mismo evento se ejecute en concurrencia consigo mismo — 03-delivery.md §2.1.
-func (b *Bus) keepAlive(msg jetstream.Msg) (stop func()) {
-	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(DefaultAckWait / 2)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				// Un error aquí significa que el mensaje ya está resuelto.
-				_ = msg.InProgress()
-			}
-		}
-	}()
-	return func() { close(done) }
-}
-
 // firmaODe: en `warn`, `invalid_signature` ocupa el sitio del resultado.
 func firmaODe(aviso bool, outcome ConsumeOutcome) ConsumeOutcome {
 	if aviso {
@@ -1221,7 +1203,7 @@ func (b *Bus) invoke(ctx context.Context, handler Handler, event Event, d Delive
 	return handler(ctx, event, d)
 }
 
-func (b *Bus) handlePoison(stopped <-chan struct{}, subject, durable string, msg jetstream.Msg, seq uint64, attempt int, err error) {
+func (b *Bus) handlePoison(stopped <-chan struct{}, subject, durable string, msg pulled, seq uint64, attempt int, err error) {
 	if b.opts.OnPoison != nil {
 		b.opts.OnPoison(PoisonInfo{Subject: subject, Err: err, Raw: msg.Data()})
 	}

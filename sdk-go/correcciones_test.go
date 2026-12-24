@@ -475,3 +475,111 @@ func TestC_ElTamanoMaximoYLoQueNoCabeEnLaDLQ(t *testing.T) {
 		t.Errorf("data = %s, se esperaba %s", got, want)
 	}
 }
+
+// ─── D. Pedir solo lo que cabe ───────────────────────────────────────────────
+
+func TestD_ElTamanoDelLote(t *testing.T) {
+	p := protocolJSON(t)["consumer"].(map[string]any)["pull"].(map[string]any)
+	if float64(pullMaxBatch) != p["maxBatch"] || float64(pullInitialBatch) != p["initialBatch"] ||
+		float64(pullTargetBatch.Milliseconds()) != p["targetBatchMs"] {
+		t.Errorf("constantes distintas de protocol.json: %v", p)
+	}
+	for _, c := range []struct {
+		avg   time.Duration
+		known bool
+		want  int
+	}{{0, false, 1}, {0, true, 100}, {time.Microsecond, true, 100}, {100 * time.Millisecond, true, 10}, {800 * time.Millisecond, true, 1}, {20 * time.Second, true, 1}} {
+		if got := nextBatch(c.avg, c.known); got != c.want {
+			t.Errorf("nextBatch(%v, %v) = %d, se esperaba %d", c.avg, c.known, got, c.want)
+		}
+	}
+}
+
+func TestD_UnHandlerLentoNoProvocaReentregas(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	bus, _ := conecta(t, b.URL, "facturacion-api", nil)
+	bus.tune = tuning{ackWait: time.Second}
+	publica(t, bus, 1) // crea el stream
+	publica(t, bus, 11)
+	var n, repetidas atomic.Int32
+	suscribe(t, bus, func(_ context.Context, _ Event, d Delivery) error {
+		n.Add(1)
+		if d.Attempt > 1 {
+			repetidas.Add(1)
+		}
+		time.Sleep(300 * time.Millisecond)
+		return nil
+	})
+	time.Sleep(700 * time.Millisecond)
+	if p := info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending; p > 3 {
+		t.Errorf("num_ack_pending = %d: se pidió más de lo que cabe en 1 s", p)
+	}
+	esperaHasta(t, 20*time.Second, "12 procesados", func() bool {
+		return info(t, js, "EVT_PEDIDOS", durablePedidos).NumPending == 0 && info(t, js, "EVT_PEDIDOS", durablePedidos).NumAckPending == 0
+	})
+	if n.Load() != 12 || repetidas.Load() != 0 {
+		t.Errorf("%d ejecuciones para 12 eventos, %d reentregas", n.Load(), repetidas.Load())
+	}
+}
+
+// Un lote ya pedido tras handlers rápidos, y uno que de pronto tarda más que ack_wait.
+func TestD_WIPPorTodoLoQueSeTieneEnLaMano(t *testing.T) {
+	b := jsBroker(t)
+	_, js := opsJS(t, b.URL)
+	bus, _ := conecta(t, b.URL, "facturacion-api", nil)
+	bus.tune = tuning{ackWait: time.Second}
+	publica(t, bus, 60)
+	var n, repetidas atomic.Int32
+	suscribe(t, bus, func(_ context.Context, _ Event, d Delivery) error {
+		if d.Attempt > 1 {
+			repetidas.Add(1)
+		}
+		if n.Add(1) == 20 {
+			time.Sleep(3 * time.Second)
+		}
+		return nil
+	})
+	esperaHasta(t, 20*time.Second, "60 procesados", func() bool {
+		i := info(t, js, "EVT_PEDIDOS", durablePedidos)
+		return i.NumPending == 0 && i.NumAckPending == 0
+	})
+	if n.Load() != 60 || repetidas.Load() != 0 {
+		t.Errorf("%d ejecuciones para 60 eventos, %d reentregas", n.Load(), repetidas.Load())
+	}
+}
+
+func TestD_UnDurableBorradoSeVuelveAAbrirYSeAvisa(t *testing.T) {
+	for _, enReposo := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enReposo=%v", enReposo), func(t *testing.T) {
+			b := jsBroker(t)
+			_, js := opsJS(t, b.URL)
+			bus, log := conecta(t, b.URL, "facturacion-api", nil)
+			var n atomic.Int32
+			suscribe(t, bus, func(context.Context, Event, Delivery) error {
+				n.Add(1)
+				if !enReposo {
+					time.Sleep(500 * time.Millisecond) // el borrado llega sin ninguna petición abierta
+				}
+				return nil
+			})
+			cfg := info(t, js, "EVT_PEDIDOS", durablePedidos).Config
+			publica(t, bus, 1)
+			esperaHasta(t, 10*time.Second, "el primero", func() bool { return n.Load() == 1 })
+			if enReposo {
+				time.Sleep(200 * time.Millisecond)
+			}
+			if err := js.DeleteConsumer(context.Background(), "EVT_PEDIDOS", durablePedidos); err != nil {
+				t.Fatal(err)
+			}
+			esperaHasta(t, 10*time.Second, "el aviso", func() bool { return log.Contains("se borró") })
+			cfg.DeliverPolicy = jetstream.DeliverNewPolicy
+			if _, err := js.CreateConsumer(context.Background(), "EVT_PEDIDOS", cfg); err != nil {
+				t.Fatal(err)
+			}
+			esperaHasta(t, 10*time.Second, "reabierto", func() bool { return log.Contains("reabierto") })
+			publica(t, bus, 1)
+			esperaHasta(t, 10*time.Second, "el segundo", func() bool { return n.Load() == 2 })
+		})
+	}
+}

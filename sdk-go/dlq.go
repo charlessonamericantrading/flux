@@ -19,6 +19,8 @@ import (
 type tuning struct {
 	dlqBudget  time.Duration
 	maxDeliver int
+	ackWait    time.Duration
+	shutdown   time.Duration
 }
 
 func (b *Bus) maxDeliver() int {
