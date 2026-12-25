@@ -68,6 +68,7 @@ from . import publish
 from .publish import publish_until_known
 from .user_code import isolate, unwrapped_sink
 from .pull import Disposition, PullLoop
+from .rpc import Responder, RpcClient, RpcHandler
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
@@ -408,6 +409,61 @@ class FluxBus:
         self._validation = options.validation or ValidationOptions()
         self._validate: Validator | None = create_validator(self._validation, options.logger)
         self._metrics.connection_state(ConnectionState.CONNECTED)
+        self._rpc = RpcClient(self)
+
+    # ─── petición/respuesta ───────────────────────────────────────────────────
+
+    async def request(
+        self,
+        operation: str,
+        data: Mapping[str, Any],
+        *,
+        timeout_ms: int | None = None,
+        aggregate_id: str | None = None,
+        tenant_id: str | None = None,
+        classification: DataClassification | None = None,
+        retries: int = 0,
+    ) -> dict[str, Any]:
+        """
+        Una orden o un cálculo con respuesta inmediata (11-request-reply.md). Devuelve el `data` de
+        la respuesta. `operation` es `<dominio>.<agregado>.v<major>.<operacion>`, sin `rpc.`.
+
+        `timeout_ms` es el de UN intento (5000 por defecto, 25000 como máximo). `retries` repite solo
+        ante `RPC_UNAVAILABLE` y `RPC_TIMEOUT`, con el mismo `id`: quien responde debe deduplicar.
+        """
+        return await self._rpc.request(
+            operation,
+            data,
+            timeout_ms=timeout_ms,
+            aggregate_id=aggregate_id,
+            tenant_id=tenant_id,
+            classification=classification,
+            retries=retries,
+        )
+
+    async def respond(
+        self,
+        operation: str,
+        handler: RpcHandler,
+        *,
+        classification: DataClassification | None = None,
+        max_concurrent: int = 256,
+        max_pending: int = 65_536,
+    ) -> Responder:
+        """
+        Atiende una operación con `handler(data, ctx)`, síncrono o `async`, que devuelve un objeto.
+        `RetryableError`/`PermanentError` contestan un error con su código. Las instancias del mismo
+        servicio se reparten las peticiones.
+
+        Un handler síncrono corre en el bucle de eventos: lo lento, `async` con `asyncio.to_thread`.
+        """
+        return await self._rpc.respond(
+            operation,
+            handler,
+            classification=classification,
+            max_concurrent=max_concurrent,
+            max_pending=max_pending,
+        )
 
     @cached_property
     def state(self) -> "StateClient":
@@ -1224,6 +1280,8 @@ class FluxBus:
         return self._nc.is_connected and not self._nc.is_closed
 
     async def close(self) -> None:
+        # Primero quien responde: deja terminar lo aceptado, con la conexión todavía abierta.
+        await self._rpc.stop_all()
         self._closing.set()
         await asyncio.gather(*(loop.stop() for loop in list(self._loops)))
         self._loops.clear()

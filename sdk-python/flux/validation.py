@@ -46,9 +46,9 @@ _LOGGER = logging.getLogger("flux")
 #: contrato y mayor, el MINOR más alto en **modo lector** — 05-compatibility.md §2.
 ValidationUse = Literal["write", "read"]
 
-#: Validador de eventos: `(evento, subject, uso="write", *, redact=False) -> None`.
-#: Lanza en modo `strict`.
-Validator = Callable[..., None]
+#: Validador de eventos: `(evento, subject, uso="write", *, redact=False)`. Lanza en modo `strict`; en
+#: `warn` devuelve el fallo. `redact` deja fuera del mensaje los valores del payload.
+Validator = Callable[..., "Exception | None"]
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,8 @@ class SchemaBundle:
     subjects: Mapping[str, str] = field(default_factory=dict)
     #: URI → JSON Schema.
     schemas: Mapping[str, Any] = field(default_factory=dict)
+    #: operación → `{"request": URI, "reply": URI}` — 11-request-reply.md §11.1.
+    rpc: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     #: Contrato de estado (`clientes.cliente.v1`) → URI, como `subjects` — 10-state.md §10.
     state: Mapping[str, str] = field(default_factory=dict)
 
@@ -84,6 +86,7 @@ class SchemaBundle:
         return cls(
             subjects=dict(raw.get("subjects") or {}),
             schemas=dict(raw.get("schemas") or {}),
+            rpc=dict(raw.get("rpc") or {}),
             state=dict(raw.get("state") or {}),
         )
 
@@ -355,7 +358,7 @@ def create_validator(
 
     def validar(
         event: FluxEvent[Any], subject: str, use: ValidationUse = "write", *, redact: bool = False
-    ) -> None:
+    ) -> Exception | None:
         validador = compilados.get(event.dataschema)
         if validador is None and use == "read":
             validador = lector(event.dataschema)
@@ -363,7 +366,7 @@ def create_validator(
             if mode == "strict":
                 raise SchemaNotFoundError(subject, event.dataschema)
             log.warning("[flux] sin esquema para %s (%s)", subject, event.dataschema)
-            return
+            return SchemaNotFoundError(subject, event.dataschema)
 
         try:
             errores = _errores(validador, event.data, redact)
@@ -373,7 +376,7 @@ def create_validator(
             raise ValueError(_mensaje_sin_red(getattr(cause, "ref", cause))) from cause
 
         if not errores:
-            return
+            return None
 
         error = SchemaValidationError(subject, event.dataschema, errores)
         if mode == "strict":
@@ -381,6 +384,7 @@ def create_validator(
         # `warn` existe porque adoptar la validación en un ecosistema en marcha exige un
         # periodo en el que unos productores ya cumplen y otros todavía no.
         log.warning("[flux] %s", error)
+        return error
 
     return validar
 

@@ -63,6 +63,16 @@ from .metrics import (
     NoMetrics,
     PublishOutcome,
 )
+from .rpc_errors import (
+    InvalidRpcCallError,
+    RpcInvalidReplyError,
+    RpcMessageTooLargeError,
+    RpcPermanentError,
+    RpcRetryableError,
+    RpcTimeoutError,
+    RpcUnavailableError,
+    StaleRequestError,
+)
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
@@ -149,6 +159,7 @@ if TYPE_CHECKING:  # pragma: no cover - solo para los type checkers
         TlsOptions,
         connect,
     )
+    from .rpc import Responder, RpcContext, RpcSchemaError
 
 __version__ = "0.1.0"
 
@@ -168,6 +179,8 @@ _LAZY_CLIENT_EXPORTS = frozenset(
     }
 )
 
+_LAZY_RPC_EXPORTS = frozenset({"Responder", "RpcContext", "RpcSchemaError"})
+
 _LAZY_STATE_EXPORTS = frozenset(
     {
         "StateClient",
@@ -180,6 +193,18 @@ _LAZY_STATE_EXPORTS = frozenset(
 )
 
 __all__ = [
+    # petición/respuesta (11-request-reply.md)
+    "Responder",
+    "RpcContext",
+    "RpcSchemaError",
+    "RpcUnavailableError",
+    "RpcTimeoutError",
+    "StaleRequestError",
+    "RpcInvalidReplyError",
+    "RpcMessageTooLargeError",
+    "InvalidRpcCallError",
+    "RpcRetryableError",
+    "RpcPermanentError",
     # estado replicado (10-state.md)
     "StateClient",
     "StateEntry",
@@ -307,6 +332,10 @@ def __getattr__(name: str) -> Any:
         from . import client
 
         return getattr(client, name)
+    if name in _LAZY_RPC_EXPORTS:
+        from . import rpc
+
+        return getattr(rpc, name)
     if name in _LAZY_STATE_EXPORTS:
         from . import state
 

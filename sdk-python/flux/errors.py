@@ -78,6 +78,8 @@ class Classification:
     #: sabemos transitorios (ECONNRESET, HTTP 503), que deben conservar sus 6 intentos.
     #: Ver 04-errors.md §2.1.
     max_attempts: int | None = None
+    #: `False` si ninguna regla lo reconoció y manda la política de lo desconocido.
+    recognized: bool = True
 
 
 class FluxError(Exception):

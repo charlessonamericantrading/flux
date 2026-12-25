@@ -241,6 +241,50 @@ bus = await flux.connect(
 )
 ```
 
+## Petición/respuesta
+
+Para una orden o un cálculo que necesita respuesta ya ([11-request-reply.md](../specification/11-request-reply.md)).
+Va por core NATS: no hay stream, reintento automático ni DLQ.
+
+```python
+# Quien responde: el dueño del dominio.
+async def calcular(data: dict, ctx: flux.RpcContext) -> dict:
+    if await ya_cancelado(data["clienteId"]):
+        raise flux.PermanentError("el cliente está de baja", code="CLIENTE_DE_BAJA")
+    # `ctx.id` es la clave de deduplicación: una orden puede llegar dos veces.
+    return {"descuentoCents": 500, "moneda": data["moneda"]}
+
+await bus.respond("clientes.cliente.v1.calcular-descuento", calcular)
+
+# Quien llama.
+try:
+    r = await bus.request(
+        "clientes.cliente.v1.calcular-descuento",
+        {"clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR"},
+        timeout_ms=2000,   # 5000 por defecto; 25000 como máximo
+        retries=1,         # solo ante RPC_UNAVAILABLE y RPC_TIMEOUT, con el mismo id
+    )
+except flux.RpcUnavailableError:  # nadie escucha: se sabe en milisegundos
+    ...
+except flux.RpcTimeoutError:      # PUEDE haberse ejecutado
+    ...
+```
+
+- **Un handler síncrono corre en el bucle de eventos**: mientras no vuelva, este proceso no lee,
+  no contesta ni mantiene vivo nada más. Lo que bloquee (un driver síncrono, CPU) va así:
+
+  ```python
+  async def lento(data, ctx):
+      return await asyncio.to_thread(consulta_bloqueante, data)  # conserva el contexto
+  ```
+
+- Un handler atiende como mucho `max_concurrent` (256) peticiones a la vez; las instancias del
+  mismo servicio se las reparten. `bus.close()` deja de escuchar, espera a lo aceptado y contesta.
+- Los errores del handler viajan con su clase y su `code` (`RpcRetryableError`,
+  `RpcPermanentError`). Los que no son de flux llegan con un mensaje genérico, sin su texto.
+- Permisos (`gen-acl.mjs`): `calls` en quien llama, `owns` y `serves` en quien responde.
+- Con `validation`, los esquemas salen del índice `rpc` del bundle.
+
 ## Propagación de contexto
 
 `correlationid`, `causationid` y `traceparent` se propagan solos por `contextvars`: un
@@ -402,7 +446,7 @@ instalar, `connect()` falla al arrancar con el `pip install` exacto en el mensaj
 
 ## Métricas
 
-Siete métricas con nombres y etiquetas fijados por el protocolo
+Las métricas, con nombres y etiquetas fijados por el protocolo
 ([08-observability.md](../specification/08-observability.md)). No son una decisión del
 SDK: si Python y Go nombraran distinto la tasa de DLQ, un panel del ecosistema sería
 imposible.
@@ -426,6 +470,9 @@ bus = await flux.connect(..., metrics=metrics)
 | `flux_events_retried_total` | Counter | `subject`, `consumer`, `attempt` |
 | `flux_consumer_pending` | Gauge | `subject`, `consumer` |
 | `flux_connection_state` | Gauge | — |
+| `flux_rpc_client_requests_total` | Counter | `operation`, `outcome` |
+| `flux_rpc_server_requests_total` | Counter | `operation`, `outcome` |
+| `flux_rpc_duration_seconds` | Histogram | `operation`, `role` |
 | `flux_state_writes_total` | Counter | `contract`, `outcome` (`ok`, `stale`, `conflict`, `invalid_schema`) |
 
 - El default es **no-op**: un SDK no debe imponer un backend. `InMemoryMetrics` es una
@@ -486,7 +533,6 @@ bus = await flux.connect(..., metrics=metrics)
 
 ## Qué no cumple
 
-- No hay `rpc`.
 - `publish()` no admite `external_key`: tras un `PUBLISH_UNKNOWN` no se puede repetir con el mismo `id`.
 - No hay opción `from: "new"` al suscribirse (un durable nuevo creado por el SDK empieza por el principio).
 - Un handler que no cede el control no tiene `WIP` (ver «Consumir»).
