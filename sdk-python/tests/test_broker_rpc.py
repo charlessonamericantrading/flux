@@ -934,6 +934,7 @@ def test_permisos_una_denegada_no_tumba_a_las_que_van_a_la_vez():
 
 
 def test_permisos_sin_inbox_privado_no_se_publica_a_ciegas():
+    pytest.importorskip("cryptography")
     from secure import Variante
 
     async def caso():
@@ -961,6 +962,7 @@ def test_permisos_sin_inbox_privado_no_se_publica_a_ciegas():
 
 
 def test_permisos_un_dueno_sin_suscripcion_se_entera_al_registrar():
+    pytest.importorskip("cryptography")
     from secure import Variante
 
     async def caso():
@@ -975,6 +977,7 @@ def test_permisos_un_dueno_sin_suscripcion_se_entera_al_registrar():
 
 
 def test_permisos_sin_allow_responses_quien_llama_agota_el_plazo():
+    pytest.importorskip("cryptography")
     from secure import Variante
 
     async def caso():
