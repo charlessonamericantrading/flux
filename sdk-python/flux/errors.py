@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 __all__ = [
     "ErrorClass",
@@ -142,10 +142,37 @@ class NotProvisionedError(PermanentError):
 
 
 class PermissionDeniedError(PermanentError):
-    """El broker deniega la operación por permisos — 04-errors.md §5. El código es fijo."""
+    """
+    El broker denegó una operación por permisos — 04-errors.md §5. Reintentar da la misma denegación. El
+    código es fijo.
+    """
 
-    def __init__(self, message: str, *, cause: BaseException | None = None) -> None:
-        super().__init__(message, code="PERMISSION_DENIED", cause=cause)
+    def __init__(
+        self,
+        service: str,
+        operation: Literal["publish", "subscribe"],
+        subject: str,
+        *,
+        hint: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        accion = "publicar en" if operation == "publish" else "suscribirse a"
+        if hint is None:
+            hint = (
+                "Es un permiso de JetStream y se concede exacto por durable: genera la ACL con "
+                "`node scripts/gen-acl.mjs`."
+                if subject.upper().startswith("$JS.")
+                else "Revisa la ACL del servicio."
+            )
+        super().__init__(
+            f'el broker denegó {accion} "{subject}" a "{service}": su ACL no concede ese permiso. '
+            f"{hint} (06-security.md §3)",
+            code="PERMISSION_DENIED",
+            cause=cause,
+        )
+        self.service = service
+        self.operation = operation
+        self.subject = subject
 
 
 class PoisonError(FluxError):

@@ -18,7 +18,6 @@ import json
 import logging
 import math
 import random
-import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -55,6 +54,7 @@ from .envelope import (
     to_dlq_event,
 )
 from .dlq import dlq_limit, dlq_msg_id, fit_dlq_event, store_in_dlq
+from .denials import DenialHub
 from .errors import Classification, ErrorClass, NotProvisionedError, PoisonError
 from .metrics import NO_METRICS, ConnectionState, ConsumeOutcome, MetricsSink
 from . import publish
@@ -129,9 +129,6 @@ _SIGNING_CODES: Final[frozenset[str]] = frozenset(
 #: Son dos incidentes con dos dueños distintos.
 _SCHEMA_CODES: Final[frozenset[str]] = frozenset({"INVALID_SCHEMA", "SCHEMA_NOT_FOUND"})
 
-
-#: El texto del `-ERR` del broker ante una publicación denegada.
-_DENEGADA: Final = re.compile(r'permissions violation for publish to "([^"]+)"', re.IGNORECASE)
 
 
 #: Tope del cierre de la conexión: con el broker parado, el socket puede no terminar de cerrarse.
@@ -375,15 +372,14 @@ class FluxBus:
         nc: nats.NATS,
         js: JetStreamContext,
         options: ConnectOptions,
-        denied: dict[str, float] | None = None,
+        denials: DenialHub | None = None,
     ) -> None:
         self._nc = nc
         # En `nats-py` el contexto de JetStream hereda de `JetStreamManager`, así que
         # no hay dos objetos como en Node (`js` + `jsm`): este único `js` sirve para
         # publicar y para administrar streams y consumidores.
         self._js = js
-        #: subject → cuándo lo denegó el broker. Solo llega por el aviso de la conexión.
-        self._denied = denied if denied is not None else {}
+        self._denials = denials or DenialHub(options.service, self._log)
         self._closing = asyncio.Event()
         options = isolate(options)
         self._opts = options
@@ -493,7 +489,7 @@ class FluxBus:
                 subject=subject,
                 connected=lambda: self.connected,
                 closing=self._closing,
-                denied_since=lambda s, t: self._denied.get(s, -1.0) >= t,
+                denials=self._denials,
                 log=self._log,
             )
         except Exception as e:
@@ -1231,15 +1227,15 @@ async def connect(
     if creds.password:
         auth["password"] = creds.password
 
-    denied: dict[str, float] = {}
+    def _log(level: str, message: str, *args: Any) -> None:
+        if logger is not None:
+            getattr(logger, level)(message, *args)
+
+    denials = DenialHub(service, _log)
 
     async def _aviso(e: Exception) -> None:
-        texto = str(e)
-        encontrado = _DENEGADA.search(texto)
-        if encontrado:
-            denied[encontrado.group(1)] = time.monotonic()
-        if logger is not None:
-            logger.warning("[flux] aviso de la conexión: %s", texto or type(e).__name__)
+        if not denials.handle(e):
+            _log("warning", "[flux] aviso de la conexión: %s", str(e) or type(e).__name__)
 
     nc = await nats.connect(
         servers=list(servers) if not isinstance(servers, str) else servers,
@@ -1257,4 +1253,4 @@ async def connect(
         **auth,
     )
     nc_ref.append(nc)
-    return FluxBus(nc, nc.jetstream(), options, denied)
+    return FluxBus(nc, nc.jetstream(), options, denials)

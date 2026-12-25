@@ -15,6 +15,7 @@ from nats.js.errors import APIError, NoStreamResponseError  # noqa: E402
 import flux.publish  # noqa: E402
 from broker import until  # noqa: E402
 from flux.client import Credentials  # noqa: E402
+from flux.denials import DenialHub  # noqa: E402
 from flux.errors import PermissionDeniedError, RetryableError  # noqa: E402
 from helpers import STREAM, SUBJECT, Registro, bus, crudo, cuantos, servidor  # noqa: E402
 
@@ -214,7 +215,7 @@ def test_nadie_contesta_solo_se_repite_tras_un_acuse_perdido():
             subject=SUBJECT,
             connected=lambda: True,
             closing=asyncio.Event(),
-            denied_since=lambda _s, _t: False,
+            denials=DenialHub("pedidos-api", lambda *_: None),
             log=lambda *_: None,
         )
         return intentos
