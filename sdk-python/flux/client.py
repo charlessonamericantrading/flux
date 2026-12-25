@@ -21,7 +21,8 @@ import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Final, Mapping, Sequence
+from functools import cached_property
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Final, Mapping, Sequence
 
 import nats
 import nats.errors
@@ -103,6 +104,9 @@ from .validation import (
     schema_uri_for,
 )
 
+if TYPE_CHECKING:
+    from .state import StateClient
+
 __all__ = [
     "Credentials",
     "TlsOptions",
@@ -173,8 +177,9 @@ class ConnectOptions:
     environment: str
     #: SemVer del servicio. Va en `producerversion`.
     version: str
-    #: Tenant por defecto de los eventos publicados, y filtro por defecto al consumir.
-    tenant_id: str = "system"
+    #: Tenant por defecto de los eventos publicados (sin él, `system`), y filtro por defecto al
+    #: consumir. `None` es «no dicho»: en estado no hay tenant por defecto — 10-state.md §2.4.
+    tenant_id: str | None = None
     #: Aislamiento entre tenants — 09-multitenancy.md §3.
     #:
     #: `"strict"`: toda suscripción filtra por tenant, y suscribirse sin tenant
@@ -459,6 +464,13 @@ class FluxBus:
             max_concurrent=max_concurrent,
             max_pending=max_pending,
         )
+
+    @cached_property
+    def state(self) -> "StateClient":
+        """Estado replicado: `put`, `delete`, `get` y `watch` — 10-state.md."""
+        from .state import StateClient  # `state.py` importa de este módulo
+
+        return StateClient(self)
 
     # ─── publish ──────────────────────────────────────────────────────────────
 
@@ -1307,7 +1319,7 @@ async def connect(
     service: str,
     environment: str,
     version: str,
-    tenant_id: str = "system",
+    tenant_id: str | None = None,
     tenant_isolation: TenantIsolation = "off",
     classification: DataClassification = "internal",
     schemas: Mapping[str, str] | None = None,

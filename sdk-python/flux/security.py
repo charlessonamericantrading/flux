@@ -11,8 +11,8 @@ Medido con `nats-py` 2.12 y 2.17 contra nats-server 2.14.5; es la razón de `Cli
 - 2.12 con `tls=` contra un broker sin TLS CONECTA en texto plano (y manda ahí las credenciales).
 - Sin certificado de cliente donde se exige, el corte llega como `BrokenPipeError`, `reset` o la
   alerta TLS, según la vez; el `INFO` del broker sí dice `tls_verify`.
-- Un `Authorization Violation` con la conexión ya hecha (al recargar el broker sin la clave con la
-  que se conectó) CIERRA la conexión para siempre: rotar una credencial dejaba al servicio sordo.
+- 2.12: cuando caduca el JWT del usuario, el broker avisa con `-ERR` y la conexión se CIERRA para
+  siempre (2.17 reconecta en ese caso, pero no con los demás avisos de credencial).
 """
 
 from __future__ import annotations
@@ -379,7 +379,7 @@ def _rejection(
     if isinstance(e, ssl.SSLCertVerificationError):
         return rechazo(
             "tls",
-            f"no se pudo verificar el certificado del servidor ({e.verify_message}). Con una CA "
+            f"no se pudo verificar el certificado del servidor ({getattr(e, 'verify_message', None) or e}). Con una CA "
             f"propia, indícala en `tls.ca_file`; revisa que los SAN cubran el host",
         )
     if requires_cert:
@@ -391,7 +391,7 @@ def _rejection(
     if isinstance(e, ssl.SSLError):
         return rechazo(
             "tls",
-            f"falló el handshake TLS ({e.reason or e}). Si el broker exige certificado de cliente "
+            f"falló el handshake TLS ({getattr(e, 'reason', None) or e}). Si el broker exige certificado de cliente "
             f"(mTLS), indica `tls.cert_file` y `tls.key_file` firmados por una CA que reconozca",
         )
     texto = str(e).lower()

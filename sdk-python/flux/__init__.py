@@ -111,6 +111,18 @@ from .signing import (
     generate_key_pair,
 )
 
+# Estado replicado (10-state.md). Los errores no dependen de `nats-py`; `bus.state`, sí, y se
+# importa de forma perezosa.
+from .state_errors import (
+    InvalidStateContractError,
+    InvalidStateKeyError,
+    InvalidTenantForStateError,
+    MissingAggregateVersionError,
+    RestrictedStateEntryError,
+    StateConflictError,
+    StateSubjectMismatchError,
+)
+
 # Validación L3 — extensión opt-in y `jsonschema` una dependencia opcional: el módulo se
 # importa siempre (es barato) pero no toca `jsonschema` hasta que alguien valida de
 # verdad. Ver flux/validation.py.
@@ -126,6 +138,14 @@ from .validation import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - solo para los type checkers
+    from .state import (
+        StateClient,
+        StateEntry,
+        StateHandler,
+        StateHandlerContext,
+        StateSubscription,
+        StateWriteResult,
+    )
     from .client import (
         ConnectOptions,
         ConsumerConfigMismatchError,
@@ -161,6 +181,17 @@ _LAZY_CLIENT_EXPORTS = frozenset(
 
 _LAZY_RPC_EXPORTS = frozenset({"Responder", "RpcContext", "RpcSchemaError"})
 
+_LAZY_STATE_EXPORTS = frozenset(
+    {
+        "StateClient",
+        "StateEntry",
+        "StateHandler",
+        "StateHandlerContext",
+        "StateSubscription",
+        "StateWriteResult",
+    }
+)
+
 __all__ = [
     # petición/respuesta (11-request-reply.md)
     "Responder",
@@ -174,6 +205,20 @@ __all__ = [
     "InvalidRpcCallError",
     "RpcRetryableError",
     "RpcPermanentError",
+    # estado replicado (10-state.md)
+    "StateClient",
+    "StateEntry",
+    "StateHandler",
+    "StateHandlerContext",
+    "StateSubscription",
+    "StateWriteResult",
+    "InvalidStateContractError",
+    "InvalidStateKeyError",
+    "InvalidTenantForStateError",
+    "MissingAggregateVersionError",
+    "RestrictedStateEntryError",
+    "StateConflictError",
+    "StateSubjectMismatchError",
     # cliente
     "connect",
     "FluxBus",
@@ -291,6 +336,10 @@ def __getattr__(name: str) -> Any:
         from . import rpc
 
         return getattr(rpc, name)
+    if name in _LAZY_STATE_EXPORTS:
+        from . import state
+
+        return getattr(state, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

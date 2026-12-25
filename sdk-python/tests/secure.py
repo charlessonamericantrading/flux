@@ -126,7 +126,13 @@ def _b64(datos: bytes) -> str:
     return base64.urlsafe_b64encode(datos).decode().rstrip("=")
 
 
-def _jwt(emisor: Clave, sujeto: Clave, nombre: str, nats_claims: Mapping[str, Any]) -> str:
+def _jwt(
+    emisor: Clave,
+    sujeto: Clave,
+    nombre: str,
+    nats_claims: Mapping[str, Any],
+    caduca_en: int | None = None,
+) -> str:
     cuerpo = {
         "jti": secrets.token_hex(16),
         "iat": int(time.time()),
@@ -135,6 +141,8 @@ def _jwt(emisor: Clave, sujeto: Clave, nombre: str, nats_claims: Mapping[str, An
         "sub": sujeto.publica,
         "nats": {**nats_claims, "version": 2},
     }
+    if caduca_en is not None:
+        cuerpo["exp"] = int(time.time()) + caduca_en
     cabecera = {"typ": "JWT", "alg": "ed25519-nkey"}
     firmado = f"{_b64(json.dumps(cabecera).encode())}.{_b64(json.dumps(cuerpo).encode())}"
     return f"{firmado}.{_b64(emisor.firma(firmado.encode()))}"
@@ -371,7 +379,9 @@ class Entorno:
             f"  {sistema.publica}: {sys_jwt}\n}}\n"
         )
 
-    def jwt_de(self, nombre: str, clave: Clave | None = None) -> str:
+    def jwt_de(
+        self, nombre: str, clave: Clave | None = None, caduca_en: int | None = None
+    ) -> str:
         """El contenido de un `.creds` con los permisos de `nombre`; `clave` para rotar."""
         clave = clave or self.claves[nombre]
         claims: dict[str, Any] = {"type": "user", "subs": -1, "data": -1, "payload": -1}
@@ -381,7 +391,7 @@ class Entorno:
             claims["sub"] = {"allow": p["subscribe"]}
             if p.get("allowResponses"):
                 claims["resp"] = {"max": 1, "ttl": 30_000_000_000}
-        return texto_creds(_jwt(self._cuenta, clave, nombre, claims), clave.seed)
+        return texto_creds(_jwt(self._cuenta, clave, nombre, claims, caduca_en), clave.seed)
 
     def creds(self, nombre: str) -> str:
         """La ruta de un `.creds`. Sin `jwt`, el JWT es de relleno: solo sirve a la CLI."""
@@ -496,12 +506,13 @@ class Entorno:
             contexto.load_cert_chain(*self.pki.cliente)
         clave = self.claves["ops"]
         opciones: dict[str, Any] = {"tls": contexto} if self.tls else {}
-        if self.jwt:
-            opciones["user_credentials"] = self.creds("ops")
+        opciones["signature_cb"] = lambda n: base64.b64encode(clave.firma(n.encode()))
         nc = nats.NATS()
-        if not self.jwt:
+        if self.jwt:
+            jwt = self.jwt_de("ops").splitlines()[1].encode()
+            opciones["user_jwt_cb"] = lambda: jwt
+        else:
             nc._public_nkey = clave.publica
-            opciones["signature_cb"] = lambda n: base64.b64encode(clave.firma(n.encode()))
         await nc.connect(self.url, inbox_prefix="_INBOX.ops", **opciones)
         try:
             yield nc

@@ -71,6 +71,8 @@ class SchemaBundle:
     schemas: Mapping[str, Any] = field(default_factory=dict)
     #: operación → `{"request": URI, "reply": URI}` — 11-request-reply.md §11.1.
     rpc: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    #: Contrato de estado (`clientes.cliente.v1`) → URI, como `subjects` — 10-state.md §10.
+    state: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> SchemaBundle:
@@ -85,6 +87,7 @@ class SchemaBundle:
             subjects=dict(raw.get("subjects") or {}),
             schemas=dict(raw.get("schemas") or {}),
             rpc=dict(raw.get("rpc") or {}),
+            state=dict(raw.get("state") or {}),
         )
 
 
@@ -241,7 +244,8 @@ _VALORES = (
 def reader_schema(schema: Any) -> Any:
     """
     El mismo esquema, como lo lee quien puede recibir un MINOR posterior al suyo: acepta las
-    propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo. Todo
+    propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo.
+    Todo
     lo demás se exige igual. Recorre por palabras clave: un campo de `data` puede llamarse `enum`.
     """
     if not isinstance(schema, Mapping):
