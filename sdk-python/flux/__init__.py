@@ -39,12 +39,17 @@ from .envelope import (
 )
 from .errors import (
     Classification,
+    ConnectionRejectedError,
     ErrorClass,
     FluxError,
+    InvalidCredentialsError,
+    InvalidTlsOptionsError,
+    InvalidDataClassificationError,
     NotProvisionedError,
     PermanentError,
     PermissionDeniedError,
     PoisonError,
+    ReservedDomainError,
     RetryableError,
     is_classified_error,
 )
@@ -58,6 +63,16 @@ from .metrics import (
     NoMetrics,
     PublishOutcome,
 )
+from .rpc_errors import (
+    InvalidRpcCallError,
+    RpcInvalidReplyError,
+    RpcMessageTooLargeError,
+    RpcPermanentError,
+    RpcRetryableError,
+    RpcTimeoutError,
+    RpcUnavailableError,
+    StaleRequestError,
+)
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
@@ -65,6 +80,7 @@ from .protocol import (
     MAX_MESSAGE_BYTES,
     STREAM_DEFAULTS,
     SUBJECT_PATTERN,
+    InvalidServiceNameError,
     InvalidSubjectError,
     ParsedSubject,
     dlq_stream_name,
@@ -95,6 +111,18 @@ from .signing import (
     generate_key_pair,
 )
 
+# Estado replicado (10-state.md). Los errores no dependen de `nats-py`; `bus.state`, sí, y se
+# importa de forma perezosa.
+from .state_errors import (
+    InvalidStateContractError,
+    InvalidStateKeyError,
+    InvalidTenantForStateError,
+    MissingAggregateVersionError,
+    RestrictedStateEntryError,
+    StateConflictError,
+    StateSubjectMismatchError,
+)
+
 # Validación L3 — extensión opt-in y `jsonschema` una dependencia opcional: el módulo se
 # importa siempre (es barato) pero no toca `jsonschema` hasta que alguien valida de
 # verdad. Ver flux/validation.py.
@@ -110,6 +138,14 @@ from .validation import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - solo para los type checkers
+    from .state import (
+        StateClient,
+        StateEntry,
+        StateHandler,
+        StateHandlerContext,
+        StateSubscription,
+        StateWriteResult,
+    )
     from .client import (
         ConnectOptions,
         ConsumerConfigMismatchError,
@@ -120,8 +156,10 @@ if TYPE_CHECKING:  # pragma: no cover - solo para los type checkers
         HandlerContext,
         PoisonInfo,
         Subscription,
+        TlsOptions,
         connect,
     )
+    from .rpc import Responder, RpcContext, RpcSchemaError
 
 __version__ = "0.1.0"
 
@@ -131,6 +169,7 @@ _LAZY_CLIENT_EXPORTS = frozenset(
         "FluxBus",
         "ConnectOptions",
         "Credentials",
+        "TlsOptions",
         "ConsumerConfigMismatchError",
         "HandlerContext",
         "Handler",
@@ -140,12 +179,52 @@ _LAZY_CLIENT_EXPORTS = frozenset(
     }
 )
 
+_LAZY_RPC_EXPORTS = frozenset({"Responder", "RpcContext", "RpcSchemaError"})
+
+_LAZY_STATE_EXPORTS = frozenset(
+    {
+        "StateClient",
+        "StateEntry",
+        "StateHandler",
+        "StateHandlerContext",
+        "StateSubscription",
+        "StateWriteResult",
+    }
+)
+
 __all__ = [
+    # petición/respuesta (11-request-reply.md)
+    "Responder",
+    "RpcContext",
+    "RpcSchemaError",
+    "RpcUnavailableError",
+    "RpcTimeoutError",
+    "StaleRequestError",
+    "RpcInvalidReplyError",
+    "RpcMessageTooLargeError",
+    "InvalidRpcCallError",
+    "RpcRetryableError",
+    "RpcPermanentError",
+    # estado replicado (10-state.md)
+    "StateClient",
+    "StateEntry",
+    "StateHandler",
+    "StateHandlerContext",
+    "StateSubscription",
+    "StateWriteResult",
+    "InvalidStateContractError",
+    "InvalidStateKeyError",
+    "InvalidTenantForStateError",
+    "MissingAggregateVersionError",
+    "RestrictedStateEntryError",
+    "StateConflictError",
+    "StateSubjectMismatchError",
     # cliente
     "connect",
     "FluxBus",
     "ConnectOptions",
     "Credentials",
+    "TlsOptions",
     "ConsumerConfigMismatchError",
     "TenantIsolationError",
     "TenantIsolation",
@@ -163,6 +242,12 @@ __all__ = [
     "PoisonError",
     "NotProvisionedError",
     "PermissionDeniedError",
+    "ConnectionRejectedError",
+    "InvalidCredentialsError",
+    "InvalidTlsOptionsError",
+    "InvalidServiceNameError",
+    "ReservedDomainError",
+    "InvalidDataClassificationError",
     "Classification",
     "is_classified_error",
     # clasificación
@@ -247,6 +332,14 @@ def __getattr__(name: str) -> Any:
         from . import client
 
         return getattr(client, name)
+    if name in _LAZY_RPC_EXPORTS:
+        from . import rpc
+
+        return getattr(rpc, name)
+    if name in _LAZY_STATE_EXPORTS:
+        from . import state
+
+        return getattr(state, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

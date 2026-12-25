@@ -13,7 +13,8 @@ from typing import Any, Awaitable, Callable, Final
 import nats.errors
 from nats.js.errors import APIError, NoStreamResponseError
 
-from .errors import PermissionDeniedError, RetryableError
+from .denials import DenialHub
+from .errors import RetryableError
 
 __all__ = ["publish_until_known"]
 
@@ -62,7 +63,7 @@ async def publish_until_known(
     subject: str,
     connected: Callable[[], bool],
     closing: asyncio.Event,
-    denied_since: Callable[[str, float], bool],
+    denials: DenialHub,
     log: Callable[..., None],
 ) -> None:
     """
@@ -112,11 +113,7 @@ async def publish_until_known(
             if not enviado:
                 raise
         except Exception as e:
-            if denied_since(subject, antes):
-                raise PermissionDeniedError(
-                    f'el broker denegó publicar en "{subject}": no se ha publicado. Revisa la ACL '
-                    f"del servicio (06-security.md §3)."
-                ) from e
+            denials.check("publish", subject, antes)
             enviado = True
             if intento == 0:
                 log(

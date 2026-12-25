@@ -1,7 +1,7 @@
 /**
  * Los AGENTES de los escenarios con SDKs reales: procesos hijos que hablan con el broker SOLO por la API pública de un SDK
  * de flux (`security/participante-node.mjs` con el de Node; `sdk-rust/examples/rpc_participant.rs` con el de Rust;
- * `sdk-go/cmd/rpc-participant` con el de Go) y que un
+ * `sdk-go/cmd/rpc-participant` con el de Go; `sdk-python/rpc_participant.py` con el de Python) y que un
  * orquestador gobierna por stdin/stdout con líneas JSON.
  *
  * Por qué procesos y no hilos o funciones: lo que mide un escenario es lo que el SDK hace con SU conexión (qué
@@ -9,7 +9,7 @@
  * conexiones independientes, con su reloj y su bucle de eventos. Un orquestador que ejecutara los SDKs en su propio
  * proceso mediría la carga del orquestador.
  *
- * El protocolo es el mismo para los tres SDKs, y el orquestador no sabe cuál es cuál:
+ * El protocolo es el mismo para los cuatro SDKs, y el orquestador no sabe cuál es cuál:
  *   entra  {"id": n, "cmd": "<orden>", …}             una línea por orden
  *   sale   {"id": 0, "ready": true, "sdk": …}          cuando ya está conectado (o {"ok": false, "error": …} si no pudo)
  *          {"id": n, …}                                una línea por orden, con el mismo `id`
@@ -80,12 +80,18 @@ export function binarioDeGo() {
   return binarioGo;
 }
 
+/** El participante de Python. `FLUX_SDK_PYTHON_DIR` apunta a otra copia de `sdk-python` (una estropeada a propósito). */
+function participanteDePython() {
+  const dir = process.env.FLUX_SDK_PYTHON_DIR ? path.resolve(process.env.FLUX_SDK_PYTHON_DIR) : path.join(RAIZ, "sdk-python");
+  return ["python", [path.join(dir, "rpc_participant.py")]];
+}
+
 /** Un proceso participante y la conversación con él. */
 export class Agente {
   /**
    * @param {object} o
    * @param {string} o.id        cómo lo llama el escenario
-   * @param {"node"|"rust"|"go"} o.sdk
+   * @param {"node"|"rust"|"go"|"python"} o.sdk
    * @param {object} o.env       FLUX_P_*
    */
   constructor({ id, sdk, env }) {
@@ -108,6 +114,8 @@ export class Agente {
           ? [binarioDeRust(), []]
           : this.sdk === "go"
             ? [binarioDeGo(), []]
+            : this.sdk === "python"
+            ? participanteDePython()
             : (() => {
               throw new Error(`SDK desconocido «${this.sdk}»`);
             })();

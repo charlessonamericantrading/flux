@@ -186,7 +186,7 @@ sobre un `nats-server` real con la configuración segura. Se publica lo que sale
 | SDK | Nivel | Tests | Verificado | Capacidades |
 |---|---|---|---|---|
 | [Node / TypeScript](sdk-node/) | **L3** | 784 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
-| [Python](sdk-python/) | **L3** | 357 | ✅ incl. integración contra NATS real | `signing` |
+| [Python](sdk-python/) | **L3** | 839 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
 | [Go](sdk-go/) | **L3** | 246 | ✅ incl. integración contra NATS real (también con `-race`) | `signing` `security` `state` `rpc` |
 | [Java](sdk-java/) | **L3** | 373 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
 | [.NET](sdk-dotnet/) | **L3** | 725 | ✅ incl. integración contra NATS real | `signing` `security` `state` `rpc` |
@@ -274,4 +274,4 @@ propaga `correlationid` / `traceparent`. El desarrollador nunca los escribe a ma
 | **3 — Operación** | CLI `flux`: doctor, tail, triaje y replay de DLQ | ✅ |
 | **4 — Gobierno** | Validación L3, verificador de compatibilidad, generador de ACLs | ✅ |
 | **5 — Confianza** | Firma Ed25519 ✅ · observabilidad ✅ · multi-tenant ✅ | ✅ |
-| **v1.1 — Integración** | Seguridad ejecutada contra un broker real ✅ · estado replicado ✅ · petición/respuesta ✅ · gateway de borde ✅ · ejemplo de ecosistema, guía de migración y `flux new` ✅ · medición reproducible (`bench/`) — en curso · paridad de los otros cinco SDKs (Fase 6) — pendiente | ✅ / ⏳ |
+| **v1.1 — Integración** | Seguridad ejecutada contra un broker real ✅ · estado replicado ✅ · petición/respuesta ✅ · gateway de borde ✅ · ejemplo de ecosistema, guía de migración y `flux new` ✅ · medición reproducible (`bench/`) — en curso · paridad de los siete SDKs ✅ | ✅ / ⏳ |

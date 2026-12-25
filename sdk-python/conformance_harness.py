@@ -17,7 +17,21 @@ from dataclasses import replace
 from typing import Any
 
 from flux.envelope import FluxEvent, build_event, parse_event, serialize, to_dlq_event
+from flux.rpc_protocol import (
+    RpcRequestRef,
+    build_rpc_error,
+    build_rpc_reply,
+    build_rpc_request,
+    resolve_rpc_timeout,
+    rpc_subject,
+)
 from flux.signing import Signer, SigningOptions, create_signer, create_verifier
+from flux.state_protocol import (
+    build_state_event,
+    build_state_tombstone,
+    state_subject,
+    to_state_dlq_event,
+)
 
 
 def _construir(e: dict[str, Any]) -> FluxEvent[Any]:
@@ -54,6 +68,84 @@ def _firmante(signing: dict[str, Any]) -> Signer:
 
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
+
+
+def _rpc(op: str, e: dict[str, Any]) -> dict[str, Any]:
+    """Las cinco operaciones de `rpc`. Solo el subject y el timeout no construyen un sobre."""
+    if op == "rpc-operation":
+        return {"ok": True, "subject": rpc_subject(e.get("operation"))}
+    if op == "rpc-timeout":
+        dado = (e["timeoutMs"],) if "timeoutMs" in e else ()
+        return {"ok": True, "effectiveMs": resolve_rpc_timeout(*dado)}
+    if op == "rpc-request":
+        evento = build_rpc_request(
+            operation=e["operation"],
+            data=e.get("data"),
+            tenantid=e.get("tenantId"),
+            id=e.get("id"),
+            source=e.get("source"),
+            time=e.get("time"),
+            correlationid=e.get("correlationid"),
+            producerversion=e.get("producerversion"),
+            classification=e.get("classification"),
+            aggregate_id=e.get("aggregateId"),
+            causationid=e.get("causationid"),
+            dataschema=e.get("dataschema"),
+            traceparent=e.get("traceparent"),
+            tracestate=e.get("tracestate"),
+        )
+        return {"ok": True, "bytes": _b64(serialize(evento))}
+    r = e["request"]
+    comun: dict[str, Any] = {
+        "request": RpcRequestRef(
+            operation=r.get("operation"),
+            id=r.get("id"),
+            correlationid=r.get("correlationid"),
+            tenantid=r.get("tenantid"),
+            subject=r.get("subject"),
+            partitionkey=r.get("partitionkey"),
+        ),
+        "id": e.get("id"),
+        "source": e.get("source"),
+        "time": e.get("time"),
+        "producerversion": e.get("producerversion"),
+        "traceparent": e.get("traceparent"),
+    }
+    if op == "rpc-reply":
+        evento = build_rpc_reply(
+            data=e.get("data"),
+            classification=e.get("classification"),
+            dataschema=e.get("dataschema"),
+            **comun,
+        )
+    else:
+        evento = build_rpc_error(error=e.get("error"), **comun)
+    return {"ok": True, "bytes": _b64(serialize(evento))}
+
+
+def _atributos_de_estado(e: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "contract": e.get("contract"),
+        "tenant_id": e.get("tenantId"),
+        "key": e.get("key"),
+        "id": e.get("id"),
+        "source": e.get("source"),
+        "time": e.get("time"),
+        "correlationid": e.get("correlationid"),
+        "producerversion": e.get("producerversion"),
+        "causationid": e.get("causationid"),
+        "traceparent": e.get("traceparent"),
+        "tracestate": e.get("tracestate"),
+    }
+
+
+def _entrada_de_estado(e: dict[str, Any]) -> FluxEvent[Any]:
+    return build_state_event(
+        **_atributos_de_estado(e),
+        data=e.get("data"),
+        classification=e.get("classification"),
+        dataschema=e.get("dataschema"),
+    )
 
 
 def _ejecutar(entrada: dict[str, Any]) -> dict[str, Any]:
@@ -100,6 +192,41 @@ def _ejecutar(entrada: dict[str, Any]) -> dict[str, Any]:
     if op == "parse":
         parse_event(base64.b64decode(entrada["bytes"]))
         return {"ok": True}
+
+    if op in ("rpc-request", "rpc-reply", "rpc-error", "rpc-operation", "rpc-timeout"):
+        return _rpc(op, entrada)
+
+    if op == "state-subject":
+        return {
+            "ok": True,
+            "subject": state_subject(
+                entrada.get("contract"), entrada.get("tenantId"), entrada.get("key")
+            ),
+        }
+
+    if op == "state-build":
+        return {"ok": True, "bytes": _b64(serialize(_entrada_de_estado(entrada)))}
+
+    if op == "state-tombstone":
+        lapida = build_state_tombstone(
+            **_atributos_de_estado(entrada), aggregate_version=entrada.get("aggregateVersion")
+        )
+        return {"ok": True, "bytes": _b64(serialize(lapida))}
+
+    if op == "state-dlq":
+        original = entrada["original"]
+        d = entrada["dlq"]
+        muerto = to_state_dlq_event(
+            _entrada_de_estado(original),
+            key=original["key"],
+            revision=entrada["revision"],
+            reason=d["reason"],
+            attempts=d["attempts"],
+            consumer=d["consumer"],
+            error=d["error"],
+            dlqtime=d["dlqtime"],
+        )
+        return {"ok": True, "bytes": _b64(serialize(muerto))}
 
     return {"ok": False, "code": "UNSUPPORTED_OP", "detail": op}
 

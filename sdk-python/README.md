@@ -11,7 +11,7 @@ las piezas de plataforma que no existen igual en Python — todas anotadas más 
 
 ```bash
 pip install -e sdk-python                # requiere Python >= 3.11
-pip install -e "sdk-python[signing]"     # + firma Ed25519 (extensión opcional)
+pip install -e "sdk-python[signing]"     # + firma Ed25519, y las nkeys y `.creds` de producción
 pip install -e "sdk-python[validation]"  # + validación L3 de esquema (opt-in)
 ```
 
@@ -53,6 +53,36 @@ mano, está mal ([01-envelope.md §5](../specification/01-envelope.md)).
 > subject de NATS. Son dos cosas distintas con el mismo nombre y confundirlas es el error
 > más frecuente al adoptar CloudEvents sobre NATS.
 
+## Seguridad: conectarse en producción
+
+```python
+bus = await flux.connect(
+    servers="tls://nats.interno:4222",
+    service="pedidos-api",                      # fija el inbox privado `_INBOX.pedidos-api`
+    environment="produccion",
+    version="3.4.1",
+    schema_base_url="https://schemas.internal",
+    credentials=flux.Credentials(creds="/run/secrets/pedidos-api.creds"),
+    tls=flux.TlsOptions(ca_file="/etc/flux/ca.pem"),
+    logger=logging.getLogger("flux"),           # sin él, un `ack` denegado no deja rastro
+)
+```
+
+Las nkeys y los `.creds` necesitan `cryptography`: instala el extra `signing`. No hace falta el paquete `nkeys`.
+
+- **Credenciales**, un solo método: `creds` (ruta; se relee en cada reconexión, así que rotar no exige
+  reiniciar), `creds_content`, `nkey_seed`, `token`, o `user` y `password`. Un campo en `None` es «no dado»:
+  `Credentials(creds=os.environ.get("NATS_CREDS"))` sin la variable conecta sin credenciales, y un broker
+  seguro lo rechaza.
+- **TLS**: `TlsOptions()` lo exige con las CA del sistema; `ca_file` fija la propia y `cert_file` + `key_file`
+  son mTLS. Se verifican certificado y host, y nunca se baja a texto plano.
+- **Primera conexión**: un broker que aún no está se espera sin límite. Lo que no cambia por esperar falla en
+  el acto: `CONNECTION_REJECTED` (`reason` `"auth"` o `"tls"`), `INVALID_CREDENTIALS` o `INVALID_TLS_OPTIONS`.
+- **Permisos**: los streams y los durables los crea `flux provision`, con credenciales de operación; la ACL,
+  `node scripts/gen-acl.mjs`. Falta un recurso y no se puede crear: `NOT_PROVISIONED`. El broker deniega una
+  operación: `PERMISSION_DENIED`, también `subscribe()` sin permiso de pull. Un `ack` denegado solo sale en el
+  `logger`.
+
 ## Consumir
 
 ```python
@@ -76,6 +106,42 @@ await bus.subscribe("pedidos.pedido.v1.creado", handler)
   marcha**. Con trabajo bloqueante, `await asyncio.to_thread(...)` dentro de un handler `async` (mismo
   caso: una sola entrega). El SDK no lo manda solo a un hilo: rompería lo que está atado al hilo
   (una conexión de `sqlite3`, por ejemplo).
+
+## Estado replicado
+
+El valor **actual** de un agregado, que su dueño publica y los demás observan
+([10-state.md](../specification/10-state.md)).
+
+```python
+# El dueño (crm-api). `aggregateVersion` es obligatorio y lo pone el dueño.
+await bus.state.put(
+    "clientes.cliente.v1", "cli-1",
+    {"clienteId": "cli-1", "nombre": nombre, "email": email, "aggregateVersion": 7},
+    tenant_id="acme",
+)
+await bus.state.delete("clientes.cliente.v1", "cli-1", aggregate_version=8, tenant_id="acme")
+
+# El observador (tienda-web): foto completa y después cambios.
+async def copiar(entrada, ctx):
+    if entrada.deleted:
+        await repo.borrar(entrada.tenant_id, entrada.key, entrada.aggregate_version)
+    else:
+        await repo.upsert(entrada.tenant_id, entrada.data)  # … WHERE aggregate_version < $n
+
+await bus.state.watch("clientes.cliente.v1", copiar, on_synced=lambda: listo.set())
+entrada = await bus.state.get("clientes.cliente.v1", "cli-1", tenant_id="acme")  # o None
+```
+
+- `put` y `delete` devuelven `applied` y `outcome` (`ok` o `stale`). `stale` **no es un error**:
+  había una versión igual o posterior. Tres conflictos seguidos son `StateConflictError`.
+- **No hay tenant por defecto**: el de la llamada, el del evento en curso o el de `connect()`.
+  `watch` no mira el evento en curso, y sin tenant observa todos.
+- `data` puede llevar datos personales (el valor es borrable), pero **nunca `restricted`**.
+- Los logs y la DLQ no copian `data` ni el mensaje de una excepción ajena a flux.
+- Sin acuse, el SDK relee la clave hasta saber qué pasó; a los 60 s, `PUBLISH_UNKNOWN`, y repetir
+  el `put` es seguro.
+
+---
 
 ## La entrega, en concreto
 
@@ -174,6 +240,50 @@ bus = await flux.connect(
     ),
 )
 ```
+
+## Petición/respuesta
+
+Para una orden o un cálculo que necesita respuesta ya ([11-request-reply.md](../specification/11-request-reply.md)).
+Va por core NATS: no hay stream, reintento automático ni DLQ.
+
+```python
+# Quien responde: el dueño del dominio.
+async def calcular(data: dict, ctx: flux.RpcContext) -> dict:
+    if await ya_cancelado(data["clienteId"]):
+        raise flux.PermanentError("el cliente está de baja", code="CLIENTE_DE_BAJA")
+    # `ctx.id` es la clave de deduplicación: una orden puede llegar dos veces.
+    return {"descuentoCents": 500, "moneda": data["moneda"]}
+
+await bus.respond("clientes.cliente.v1.calcular-descuento", calcular)
+
+# Quien llama.
+try:
+    r = await bus.request(
+        "clientes.cliente.v1.calcular-descuento",
+        {"clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR"},
+        timeout_ms=2000,   # 5000 por defecto; 25000 como máximo
+        retries=1,         # solo ante RPC_UNAVAILABLE y RPC_TIMEOUT, con el mismo id
+    )
+except flux.RpcUnavailableError:  # nadie escucha: se sabe en milisegundos
+    ...
+except flux.RpcTimeoutError:      # PUEDE haberse ejecutado
+    ...
+```
+
+- **Un handler síncrono corre en el bucle de eventos**: mientras no vuelva, este proceso no lee,
+  no contesta ni mantiene vivo nada más. Lo que bloquee (un driver síncrono, CPU) va así:
+
+  ```python
+  async def lento(data, ctx):
+      return await asyncio.to_thread(consulta_bloqueante, data)  # conserva el contexto
+  ```
+
+- Un handler atiende como mucho `max_concurrent` (256) peticiones a la vez; las instancias del
+  mismo servicio se las reparten. `bus.close()` deja de escuchar, espera a lo aceptado y contesta.
+- Los errores del handler viajan con su clase y su `code` (`RpcRetryableError`,
+  `RpcPermanentError`). Los que no son de flux llegan con un mensaje genérico, sin su texto.
+- Permisos (`gen-acl.mjs`): `calls` en quien llama, `owns` y `serves` en quien responde.
+- Con `validation`, los esquemas salen del índice `rpc` del bundle.
 
 ## Propagación de contexto
 
@@ -336,7 +446,7 @@ instalar, `connect()` falla al arrancar con el `pip install` exacto en el mensaj
 
 ## Métricas
 
-Siete métricas con nombres y etiquetas fijados por el protocolo
+Las métricas, con nombres y etiquetas fijados por el protocolo
 ([08-observability.md](../specification/08-observability.md)). No son una decisión del
 SDK: si Python y Go nombraran distinto la tasa de DLQ, un panel del ecosistema sería
 imposible.
@@ -360,6 +470,10 @@ bus = await flux.connect(..., metrics=metrics)
 | `flux_events_retried_total` | Counter | `subject`, `consumer`, `attempt` |
 | `flux_consumer_pending` | Gauge | `subject`, `consumer` |
 | `flux_connection_state` | Gauge | — |
+| `flux_rpc_client_requests_total` | Counter | `operation`, `outcome` |
+| `flux_rpc_server_requests_total` | Counter | `operation`, `outcome` |
+| `flux_rpc_duration_seconds` | Histogram | `operation`, `role` |
+| `flux_state_writes_total` | Counter | `contract`, `outcome` (`ok`, `stale`, `conflict`, `invalid_schema`) |
 
 - El default es **no-op**: un SDK no debe imponer un backend. `InMemoryMetrics` es una
   comodidad sin dependencias; si ya usas `prometheus_client`, implementa `MetricsSink`
@@ -404,6 +518,10 @@ bus = await flux.connect(..., metrics=metrics)
 ## Qué cambia si ya usabas este SDK
 
 - Requiere `nats-py>=2.12`.
+- `connect()` valida el nombre del servicio (`^[a-z0-9]+(-[a-z0-9]+)*$`) y usa el inbox `_INBOX.<servicio>`:
+  una ACL propia debe conceder `_INBOX.<servicio>.>`.
+- `subscribe()` consulta el durable antes de crearlo, y lo crea por `CONSUMER.CREATE.<stream>.<durable>.<filtro>`
+  (antes, `CONSUMER.DURABLE.CREATE`, que ninguna ACL concede).
 - Los streams necesitan `allow_msg_ttl` para publicar `confidential` o `restricted`: en los ya creados,
   `flux provision`. Sin ello, `NOT_PROVISIONED`.
 - El código `SCHEMA_INVALID` pasa a ser `INVALID_SCHEMA`: revisa alertas y paneles.
@@ -415,10 +533,7 @@ bus = await flux.connect(..., metrics=metrics)
 
 ## Qué no cumple
 
-- Solo declara `signing` y L3: no hay `security`, `state` ni `rpc`. Sin `security`, una denegación al
-  **consumir** o al crear un stream sale como el error de `nats-py`, sin `NOT_PROVISIONED` ni el tenant.
 - `publish()` no admite `external_key`: tras un `PUBLISH_UNKNOWN` no se puede repetir con el mismo `id`.
-- `publish()` y `subscribe()` no rechazan los dominios reservados (`RESERVED_DOMAIN`).
 - No hay opción `from: "new"` al suscribirse (un durable nuevo creado por el SDK empieza por el principio).
 - Un handler que no cede el control no tiene `WIP` (ver «Consumir»).
 
@@ -439,6 +554,8 @@ lector que venga de Node se sorprendería.
 | `uuid` (paquete) | `flux.protocol.uuid7` | Python < 3.14 no trae `uuid.uuid7()`. Se implementa con la stdlib, con contador en `rand_a` para conservar la monotonía intra-milisegundo de la que depende [01-envelope.md §2.2](../specification/01-envelope.md). |
 | `import { connect } from "@flux/sdk"` | `flux.connect` se resuelve de forma diferida | Así los tests de naming y envelope no necesitan tener `nats-py` instalado. |
 | — | `extract_syscall_code` normaliza el prefijo `WSA` | En Windows `errno.errorcode[10054]` es `WSAECONNRESET`. Sin normalizar, el mismo corte de red sería RETRYABLE en Linux y PERMANENT en Windows. |
+| `nkeys`/`credsAuthenticator` de `@nats-io` | Firmantes propios sobre `cryptography` | El paquete `nkeys` sería otra dependencia: se usan `signature_cb` y `user_jwt_cb`. Para una `nkey_seed` hay que fijar `_public_nkey` (privado). |
+| `waitOnFirstConnect: false` en un bucle | `allow_reconnect=False` solo en la primera conexión | Con `max_reconnect_attempts=-1`, `connect()` de `nats-py` no falla nunca ante un rechazo. |
 | `node:crypto` (sin dependencias) | `cryptography`, extra `[signing]` | La stdlib de Python no trae Ed25519. Es la única pieza de la fase que no sale gratis: se importa de forma diferida, así que un servicio que no firma no la necesita instalada. |
 | `ajv/dist/2020`, dependencia opcional | `jsonschema>=4.18`, extra `[validation]` | Mismo trato: L3 es opt-in, así que su coste también. Node elige el build 2020-12 a mano; aquí se elige el validador leyendo el `$schema` de cada esquema, que resiste mejor a que alguien añada un esquema con otro draft. Los `$ref` se resuelven contra un `Registry` construido con el bundle entero, sin `retrieve` de red. |
 | `SchemaValidationError extends Error` | `SchemaValidationError(PermanentError)` | En Node la clasificación PERMANENT al consumir depende de la política del clasificador para errores desconocidos; aquí la declara el propio error. Un evento que nunca podrá validar no debe gastar reintentos antes de llegar a la DLQ ([00-protocol.md §5](../specification/00-protocol.md)). |
@@ -492,7 +609,8 @@ python -m pytest sdk-python/tests -q
 ```
 
 Las `test_broker_*` arrancan un `nats-server` por prueba: `NATS_SERVER=/ruta FLUX_REQUIRE_BROKER=1`
-(puertos en `FLUX_TEST_PORTS`, por defecto `9400-9499`); sin binario se saltan. Las demás no lo necesitan. Varios casos leen `protocol.json` directamente, de modo que una
+(puertos en `FLUX_TEST_PORTS`, por defecto `9400-9499`); sin binario se saltan. Las de seguridad (`tests/secure.py`)
+necesitan además `node`, `(cd cli && npm install)` y `cryptography`. Las demás no lo necesitan. Varios casos leen `protocol.json` directamente, de modo que una
 divergencia entre el SDK y el contrato falla en CI en vez de en producción — incluidos los
 **nombres y etiquetas de las siete métricas**, que son contrato.
 
@@ -506,7 +624,10 @@ divergencia entre el SDK y el contrato falla en CI en vez de en producción — 
 | `test_client_l3.py` | Que `publish()` **no publica** lo que no valida, y que el `dataschema` sale del bundle |
 | `test_broker_entrega.py` | Lotes, `WIP`, reapertura, parada, métricas y `ack` que fallan |
 | `test_broker_publicar.py`, `test_broker_parar.py` | Publicar sin dudas; estado de la conexión y `close()` |
+| `test_security.py`, `test_broker_security.py` | Credenciales, TLS, primera conexión, permisos generados por `gen-acl.mjs` e inbox privado |
 | `test_broker_dlq.py`, `test_broker_sensibles.py`, `test_broker_lector.py` | DLQ, `Nats-TTL`, modo lector |
+| `test_state.py`, `test_broker_state.py`, `test_broker_state_semantics.py` | `put`, `delete`, `get` y `watch`; con los permisos generados y contra el SDK de Node; los casos de `state-semantics.json` |
+| `test_rpc.py`, `test_broker_rpc.py` | `request` y `respond`: cada código en los dos sentidos, permisos, firma y parada |
 | `test_consumer_pending.py` | Las dos fuentes de `flux_consumer_pending` y que un fallo del sondeo no mata el bucle |
 
 Los módulos que necesitan una dependencia que puede no estar —`cryptography` para la
