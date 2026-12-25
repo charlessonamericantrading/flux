@@ -286,3 +286,7 @@ el otro lado.
 - **El payload de eventos `confidential` o `restricted` en logs.** El SDK **DEBE**
   redactarlo.
 - **Una métrica por tenant.** Ver §2.2.
+
+Lo que **sí** va en el log es el **motivo** de cada reintento, no solo su código: un handler roto dejaba `RETRYABLE UNKNOWN`
+y nada más hasta agotar el presupuesto (A-331). En un evento `confidential` o `restricted` el SDK **DEBE** omitir el texto de
+la excepción, que puede citar `data`; el tipo del error basta. En estado se omite siempre ([10-state.md §6](10-state.md)).

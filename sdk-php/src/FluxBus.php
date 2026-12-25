@@ -1047,12 +1047,16 @@ final class FluxBus
             $delayMs = $classification->retryAfterMs ?? $this->backoffFor($attempt);
 
             $this->log('warning', sprintf(
-                '[flux] RETRYABLE %s en %s (intento %d/%d), reintento en %d ms',
+                '[flux] RETRYABLE %s en %s (intento %d/%d), reintento en %d ms: %s',
                 $classification->code,
                 $subscription->subject,
                 $attempt,
                 $budget,
                 (int) $delayMs,
+                // El texto de la excepción puede citar `data` — 08-observability.md §6.
+                in_array($event->dataclassification, ['confidential', 'restricted'], true)
+                    ? sprintf('%s (el mensaje se omite: el evento es %s)', $error::class, $event->dataclassification)
+                    : $detail,
             ));
 
             $this->metrics->eventRetried($subscription->subject, $subscription->durable, $attempt);

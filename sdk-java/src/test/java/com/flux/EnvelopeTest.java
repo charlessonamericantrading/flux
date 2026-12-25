@@ -61,6 +61,18 @@ class EnvelopeTest {
                 .correlationId("01924f8e-7c3a-7b2d-9e14-3f8a1c9d0e55");
     }
 
+    // ─── log ─────────────────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("el aviso de un reintento dice el motivo, y en un evento confidential solo el tipo de error (A-331)")
+    void avisoDeUnReintento() {
+        Exception e = new IllegalStateException("la tarjeta 4111 no vale");
+        assertEquals("IllegalStateException (el mensaje se omite: el evento es confidential)",
+                FluxBus.retryCause(entradaValida().build(), e));
+        assertEquals("la tarjeta 4111 no vale", FluxBus.retryCause(
+                entradaValida().dataClassification(FluxEvent.DataClassification.INTERNAL).build(), e));
+    }
+
     // ─── time ────────────────────────────────────────────────────────────────
 
     @Test

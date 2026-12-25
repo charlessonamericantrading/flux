@@ -86,6 +86,11 @@ export const RPC_STOP_TIMEOUT_MS = RPC_TIMEOUT_MAX_MS;
  * timeout en vez de recibir `no responders` (A-70: 4 de 10 sin esperar, 0 de 10 a los 5 ms).
  */
 export const RPC_STOP_MARGIN_MS = 25;
+/**
+ * Cuántas respuestas se juntan en una escritura de red. Sin tope —todas las de la vuelta— quien llama con pocas peticiones en
+ * vuelo espera a la última y su ritmo cae un 38 %; con 4 se ahorra menos (A-330).
+ */
+const REPLY_BATCH = 8;
 /** Pausa entre los intentos de un `retries` tras `RPC_UNAVAILABLE` (que falla al instante): no es un temporizador de la spec. */
 const RETRY_PAUSE_MS = 50;
 
@@ -662,6 +667,9 @@ interface ResponderState {
 export class RpcClient {
   readonly #h: RpcHost;
   readonly #responders = new Map<string, ResponderState>();
+  /** Las respuestas que salen en la próxima vuelta del bucle, y la promesa de que ya salieron. Ver `#publish`. */
+  readonly #porSalir: Array<{ replySubject: string; bytes: Uint8Array; op: string }> = [];
+  #salientes: Promise<void> | undefined;
 
   constructor(host: RpcHost) {
     this.#h = host;
@@ -1288,7 +1296,7 @@ export class RpcClient {
       await this.#sendError(reply, r, event, undefined, { class: "permanent", code: "RPC_MESSAGE_TOO_LARGE", message: e.message });
       return "permanent";
     }
-    this.#publish(reply, bytes, op);
+    await this.#publish(reply, bytes, op);
     return schemaWarned ? "invalid_schema" : "ok";
   }
 
@@ -1413,10 +1421,33 @@ export class RpcClient {
       h.options.logger?.error(`[flux] no se pudo contestar con un error a "${op}": ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
-    this.#publish(replySubject, bytes, op);
+    await this.#publish(replySubject, bytes, op);
   }
 
-  #publish(replySubject: string, bytes: Uint8Array, op: string): void {
+  /**
+   * Publica la respuesta junto con las que terminan en la misma vuelta del bucle de eventos, de `REPLY_BATCH` en `REPLY_BATCH`. La
+   * librería solo agrupa lo que se publica en la misma microtarea, y cada petición llega aquí tras un número distinto de `await`:
+   * salía una escritura de red —y un despertar de `nats-server`— por respuesta (A-330). Resuelve cuando la respuesta ya está en la
+   * librería: hasta entonces la petición sigue en vuelo y `stop()` la espera.
+   */
+  #publish(replySubject: string, bytes: Uint8Array, op: string): Promise<void> {
+    this.#porSalir.push({ replySubject, bytes, op });
+    if (this.#porSalir.length >= REPLY_BATCH) this.#publishPending();
+    this.#salientes ??= new Promise((listo) => {
+      setImmediate(() => {
+        this.#salientes = undefined;
+        this.#publishPending();
+        listo();
+      });
+    });
+    return this.#salientes;
+  }
+
+  #publishPending(): void {
+    for (const r of this.#porSalir.splice(0)) this.#publishNow(r.replySubject, r.bytes, r.op);
+  }
+
+  #publishNow(replySubject: string, bytes: Uint8Array, op: string): void {
     try {
       this.#h.nc.publish(replySubject, bytes);
     } catch (e) {

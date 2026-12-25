@@ -1650,7 +1650,7 @@ public final class FluxBus implements AutoCloseable {
                     ? classification.retryAfter()
                     : backoffFor(attempt);
             log(System.Logger.Level.WARNING, "RETRYABLE " + classification.code() + " en " + subject
-                    + " (intento " + attempt + "/" + budget + "), reintento en " + delay);
+                    + " (intento " + attempt + "/" + budget + "), reintento en " + delay + ": " + retryCause(event, handlerError));
             metrics.eventRetried(subject, durable, attempt);
             msg.nakWithDelay(delay);
             return;
@@ -1732,6 +1732,18 @@ public final class FluxBus implements AutoCloseable {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    /**
+     * El motivo que lleva el aviso de un reintento. El texto de la excepcion puede citar {@code data}: en un evento
+     * {@code confidential} o {@code restricted} se omite — 08-observability.md §6.
+     */
+    static String retryCause(FluxEvent event, Throwable e) {
+        return switch (event.dataclassification()) {
+            case CONFIDENTIAL, RESTRICTED -> e.getClass().getSimpleName() + " (el mensaje se omite: el evento es "
+                    + event.dataclassification().wire() + ")";
+            default -> messageOf(e);
+        };
     }
 
     private static String messageOf(Throwable t) {

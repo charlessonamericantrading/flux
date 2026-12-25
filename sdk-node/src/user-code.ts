@@ -51,3 +51,12 @@ export function isolateUserCode(opts: ConnectOptions): ConnectOptions {
     }),
   };
 }
+
+/**
+ * Un handler que no es una función se rechaza al suscribirse. Sin esto —basta con dar las opciones y el handler al revés, desde
+ * JavaScript— el durable se crea, cada evento falla y la historia entera acaba en la DLQ (A-331).
+ */
+export function assertHandler(handler: unknown, firma: string): void {
+  if (typeof handler === "function") return;
+  throw new TypeError(`${firma}: el handler debe ser una función, y llegó ${handler === null ? "null" : typeof handler}.`);
+}

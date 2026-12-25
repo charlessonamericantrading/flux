@@ -403,3 +403,38 @@ def test_un_handler_colgado_no_impide_parar(monkeypatch):
             assert registro.dice("sigue en marcha")
 
     asyncio.run(caso())
+
+
+def test_un_handler_que_no_es_una_funcion_se_rechaza_al_suscribirse():
+    async def caso():
+        async with servidor() as srv, crudo(srv) as nc, bus(srv) as b:
+            with pytest.raises(TypeError, match="debe ser una función, y llegó dict"):
+                await b.subscribe(SUBJECT, {"durable": "x"})
+            assert await nc.jetstream().streams_info() == []
+
+    asyncio.run(caso())
+
+
+@pytest.mark.parametrize(
+    ("clase", "motivo"),
+    [
+        ("internal", "ms: la tarjeta 4111 no vale"),
+        ("confidential", "ms: KeyErrorPropio (el mensaje se omite: el evento es confidential)"),
+    ],
+)
+def test_el_aviso_de_un_reintento_dice_el_motivo_sin_copiar_lo_confidencial(clase, motivo):
+    class KeyErrorPropio(Exception):
+        pass
+
+    async def falla(_evento, _ctx):
+        raise KeyErrorPropio("la tarjeta 4111 no vale")
+
+    async def caso():
+        registro = Registro()
+        async with servidor() as srv, bus(srv, logger=registro.logger, classification=clase) as b:
+            await b.subscribe(SUBJECT, falla)
+            await _publica(b, 0, 1)
+            await until(lambda: registro.dice(motivo), 10, "el motivo")
+            assert clase == "internal" or not registro.dice("4111")
+
+    asyncio.run(caso())

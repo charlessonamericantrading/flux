@@ -56,7 +56,7 @@ import {
 } from "./rpc.js";
 import { createClassifier, createDetailedClassifier, type ClassifierOptions } from "./classify.js";
 import { NO_METRICS, type MetricsSink } from "./metrics.js";
-import { isolateUserCode } from "./user-code.js";
+import { assertHandler, isolateUserCode } from "./user-code.js";
 import { truncateUtf8Bytes } from "./text.js";
 import {
   createSigner,
@@ -696,6 +696,7 @@ export class FluxBus {
     options: SubscribeOptions = {},
   ): Promise<Subscription> {
     const { domain } = parseSubject(subject);
+    assertHandler(handler, "subscribe(subject, handler, options)");
 
     // El filtro efectivo: el de la suscripción gana sobre el de la conexión.
     const tenantFilter = options.tenantId ?? this.#tenantFilter();
@@ -958,6 +959,8 @@ export class FluxBus {
       const budget = Math.min(maxAttempts, c.maxAttempts ?? maxAttempts);
 
       if (c.class === ErrorClass.RETRYABLE && attempt < budget) {
+        // El texto de la excepción puede citar `data` — 08-observability.md §6.
+        const reservado = event.dataclassification === "confidential" || event.dataclassification === "restricted";
         // Retraso explícito según el backoff canónico, en vez de dejar expirar
         // ack_wait: no retiene la ranura de ack_pending 30 s de más.
         const delay =
@@ -966,7 +969,8 @@ export class FluxBus {
             Math.min(attempt - 1, CONSUMER_DEFAULTS.backoffMs.length - 1)
           ];
         this.#opts.logger?.warn(
-          `[flux] RETRYABLE ${c.code} en ${subject} (intento ${attempt}/${budget}), reintento en ${delay}ms`,
+          `[flux] RETRYABLE ${c.code} en ${subject} (intento ${attempt}/${budget}), reintento en ${delay}ms: ` +
+            (reservado ? `${e instanceof Error ? e.name : typeof e} (el mensaje se omite: el evento es ${event.dataclassification})` : message),
         );
         this.#metrics.eventRetried(subject, label, attempt);
         m.nak(delay);
@@ -1215,6 +1219,10 @@ export function natsOptionsFor(options: ConnectOptions): ConnectionOptions {
     reconnectJitterTLS: 1000,
     // Inbox PRIVADO, siempre y no configurable: ver inboxPrefixFor().
     inboxPrefix,
+    // Sin esto la librería construye DOS errores con su traza por cada petición (y uno por cada publicación), por si falla:
+    // era el 31 % de la CPU de quien llama (A-329). El fallo llega igual —mismo tipo y misma `cause`—, y el error de flux que
+    // lo envuelve se crea al fallar, con la traza `async` de quien llamó.
+    noAsyncTraces: true,
     ...(authenticator && { authenticator }),
     ...(tls && { tls }),
   };

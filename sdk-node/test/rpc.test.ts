@@ -2066,6 +2066,53 @@ describe("respond() — límite de handlers concurrentes (§5.6): el exceso espe
   });
 });
 
+describe("respond() — las respuestas salen agrupadas (A-330)", () => {
+  /** Los bloques SÍNCRONOS en que se llamó a `publish`: la librería hace una sola escritura de red con cada uno. */
+  const bloques = (nc: Awaited<ReturnType<typeof atiende>>["nc"]) => {
+    const tandas: number[] = [];
+    let abierta = false;
+    const publish = nc.publish.bind(nc);
+    nc.publish = (...args: Parameters<typeof publish>) => {
+      if (!abierta) {
+        abierta = true;
+        tandas.push(0);
+        queueMicrotask(() => (abierta = false));
+      }
+      tandas[tandas.length - 1]++;
+      publish(...args);
+    };
+    return tandas;
+  };
+  /** Cada petición termina tras un número distinto de `await`, como en un servicio de verdad. */
+  const desigual = () => {
+    let n = 0;
+    return async () => {
+      for (let i = n++ % 5; i > 0; i--) await null;
+      return { descuentoCents: 1, moneda: "EUR" };
+    };
+  };
+
+  test("las que terminan en la misma vuelta del bucle salen juntas, de ocho en ocho, y no falta ninguna", async () => {
+    const s = await atiende(desigual());
+    const tandas = bloques(s.nc);
+    for (let i = 0; i < 20; i++) s.nc.entrega(SUBJECT, peticion({ id: `req-${i}` }), `_INBOX.llama.g${i}`);
+    for (let i = 0; i < 20; i++) assert.ok(await esperaPublicada(s.nc, `_INBOX.llama.g${i}`, 1000), `la ${i}`);
+    assert.deepEqual(tandas, [8, 8, 4]);
+  });
+
+  test("una respuesta que no se puede publicar no se lleva por delante a las demás del grupo", async () => {
+    const s = await atiende(desigual());
+    const publish = s.nc.publish.bind(s.nc);
+    s.nc.publish = (subject: string, ...resto: [Uint8Array]) => {
+      if (subject === "_INBOX.llama.h1") throw new Error("no cabe");
+      publish(subject, ...resto);
+    };
+    for (let i = 0; i < 4; i++) s.nc.entrega(SUBJECT, peticion({ id: `req-${i}` }), `_INBOX.llama.h${i}`);
+    for (const i of [0, 2, 3]) assert.ok(await esperaPublicada(s.nc, `_INBOX.llama.h${i}`, 1000), `la ${i}`);
+    assert.ok(!s.nc.publicadas.some((p) => p.subject === "_INBOX.llama.h1"));
+  });
+});
+
 describe("respond() — parada ordenada (§5.5): dejar de escuchar, esperar a lo que está en vuelo, cerrar", () => {
   /** Un handler que tarda hasta que se le abre la puerta. */
   const lento = () => {

@@ -51,8 +51,8 @@ Ejecución: 2026-11-26T18:53:03.690Z · duración 83 min · 5 repetición(es) po
 Se apoya en lo que es **robusto a la carga** —segundos de CPU de cada proceso, bytes, mensajes— y cita las latencias y las llamadas por segundo solo como orden de magnitud.
 Una corrida con la máquina tranquila la debe confirmar o corregir.
 
-> **El escenario C es anterior a una corrección del SDK.** El `import()` por llamada (A-170) ya está corregido: en tres corridas del modo rápido, HTTP con keep-alive pasa de hacer 10–12×, 4.1–5.8× y 2.9–3.7× más
-> llamadas por segundo que flux (concurrencia 1, 16 y 256) a **3.2–4.0×, 1.6–2.1× y ~1×**, y la CPU por llamada de flux queda en **3.7–4.7×, 2.2–2.8× y 1.4–1.6×** la de HTTP (A-327). Lo que sigue describe la corrida completa.
+> **El escenario C es anterior a varias correcciones del SDK** (A-170, A-329 y A-330). Repetido con la máquina tranquila (A-332), a concurrencia 1, 16 y 256 la CPU por llamada de flux es **3.6×, 2.2× y 1.2×** la de HTTP con
+> keep-alive; HTTP hace **3.0× y 2.0×** más llamadas por segundo con 1 y 16, y con 256 las hace flux (**1.28×**). Lo que sigue describe la corrida completa, con el SDK anterior.
 
 **Dónde flux gana**
 

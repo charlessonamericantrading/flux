@@ -1208,6 +1208,16 @@ public sealed class FluxBus : IAsyncDisposable
         Stopwatch.GetElapsedTime(since).TotalSeconds;
 
 
+    /// <summary>
+    /// El motivo que lleva el aviso de un reintento. El texto de la excepción puede citar <c>data</c>: en un evento
+    /// <c>confidential</c> o <c>restricted</c> se omite — 08-observability.md §6.
+    /// </summary>
+    internal static string RetryCause(FluxEvent evento, Exception error) =>
+        evento.DataClassification is DataClassification.Confidential or DataClassification.Restricted
+            ? error.GetType().Name + " (el mensaje se omite: el evento es " +
+              evento.DataClassification.ToString().ToLowerInvariant() + ")"
+            : error.Message;
+
     private async Task ResolveFailureAsync(
         PulledMessage message,
         string subject,
@@ -1238,7 +1248,7 @@ public sealed class FluxBus : IAsyncDisposable
                 "[flux] RETRYABLE " + classification.Code + " en " + subject +
                 " (intento " + attempt.ToString(CultureInfo.InvariantCulture) + "/" +
                 budget.ToString(CultureInfo.InvariantCulture) + "), reintento en " +
-                delay.ToString(null, CultureInfo.InvariantCulture));
+                delay.ToString(null, CultureInfo.InvariantCulture) + ": " + RetryCause(evento, handlerError));
 
             _metrics.EventRetried(subject, durable, attempt);
             await message.NakAsync(delay: delay).ConfigureAwait(false);
