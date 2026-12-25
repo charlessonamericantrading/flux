@@ -161,7 +161,7 @@ final class Protocol
             );
         }
 
-        if (preg_match('/' . self::SUBJECT_PATTERN . '/', $subject) !== 1) {
+        if (preg_match('/' . self::SUBJECT_PATTERN . '/D', $subject) !== 1) {
             $tokens = count(explode('.', $subject));
             throw new InvalidSubjectException(
                 $subject,
@@ -277,7 +277,7 @@ final class Protocol
     /** @throws \InvalidArgumentException */
     public static function assertServiceName(string $service): void
     {
-        if (preg_match('/' . self::SERVICE_PATTERN . '/', $service) !== 1) {
+        if (preg_match('/' . self::SERVICE_PATTERN . '/D', $service) !== 1) {
             throw new \InvalidArgumentException(
                 "nombre de servicio inválido \"{$service}\": debe ser kebab-case en minúsculas "
                 . '(^[a-z0-9]+(-[a-z0-9]+)*$). NATS aceptaría el durable resultante sin error, '

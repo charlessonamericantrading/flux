@@ -35,7 +35,8 @@
       "invalid": [
         "pedidos.crear-pedido",
         "Pedidos.Pedido.V1.Creado",
-        "pedidos.pedido.v1.creado.retry"
+        "pedidos.pedido.v1.creado.retry",
+        "pedidos.pedido.v1.creado\n"
       ]
     },
     "type": {

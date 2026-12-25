@@ -14,7 +14,9 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
+
+from .errors import ReservedDomainError
 
 __all__ = [
     "CONSUMER_DEFAULTS",
@@ -23,10 +25,12 @@ __all__ = [
     "MAX_MESSAGE_BYTES",
     "MAX_EVENT_BYTES",
     "RETENTION_SECONDS",
+    "RESERVED_DOMAINS",
     "SUBJECT_PATTERN",
     "ParsedSubject",
     "InvalidSubjectError",
     "seconds",
+    "assert_not_reserved_domain",
     "parse_subject",
     "is_valid_subject",
     "subject_to_type",
@@ -135,8 +139,23 @@ class InvalidSubjectError(ValueError):
         self.reason = reason
 
 
+#: Espacios de nombres del protocolo: un dominio que se llame igual colisiona con ellos en el broker —
+#: 10-state.md §2.7.
+RESERVED_DOMAINS: Final = ("dlq", "state", "rpc", "system")
+
+
+def assert_not_reserved_domain(
+    name: str, what: Literal["subject", "contrato", "operación"] = "subject"
+) -> None:
+    """Se comprueba ANTES que la forma: «debe tener cuatro tokens» no diría qué pasa de verdad."""
+    domain = name.split(".", 1)[0]
+    if domain in RESERVED_DOMAINS:
+        raise ReservedDomainError(domain, what)
+
+
 def parse_subject(subject: str) -> ParsedSubject:
     """Valida y descompone un subject de NATS. Lanza `InvalidSubjectError` si no cumple."""
+    assert_not_reserved_domain(subject)
     if subject != subject.lower():
         # Se comprueba antes que el patrón para dar un mensaje útil: los subjects de NATS
         # son case-sensitive y una mayúscula crea un subject fantasma SIN ningún error.
@@ -145,7 +164,7 @@ def parse_subject(subject: str) -> ParsedSubject:
             "debe ir todo en minúsculas — NATS es case-sensitive y una mayúscula crea "
             "un subject al que nadie está suscrito, sin producir error",
         )
-    if not SUBJECT_PATTERN.match(subject):
+    if not SUBJECT_PATTERN.fullmatch(subject):  # `match` + `$` aceptaría un salto de línea al final
         n = len(subject.split("."))
         raise InvalidSubjectError(
             subject,
@@ -164,7 +183,7 @@ def is_valid_subject(subject: str) -> bool:
     try:
         parse_subject(subject)
         return True
-    except InvalidSubjectError:
+    except (InvalidSubjectError, ReservedDomainError):
         return False
 
 

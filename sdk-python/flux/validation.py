@@ -261,7 +261,7 @@ def _familias(uris: Any) -> dict[str, str]:
     """Contrato y mayor → su versión más alta del bundle."""
     altas: dict[str, tuple[int, int, str]] = {}
     for uri in uris:
-        m = _FAMILIA.match(uri)
+        m = _FAMILIA.fullmatch(uri)
         if m:
             version = (int(m[2]), int(m[3]), uri)
             altas[m[1]] = max(version, altas.get(m[1], version))
@@ -321,7 +321,7 @@ def create_validator(
     lectores: dict[str, Any] = {}
 
     def lector(dataschema: str) -> Any:
-        m = _FAMILIA.match(dataschema)
+        m = _FAMILIA.fullmatch(dataschema)
         alta = familias.get(m[1]) if m else None
         if alta is None:
             return None

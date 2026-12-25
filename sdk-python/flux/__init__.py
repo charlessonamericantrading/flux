@@ -41,10 +41,12 @@ from .errors import (
     Classification,
     ErrorClass,
     FluxError,
+    InvalidDataClassificationError,
     NotProvisionedError,
     PermanentError,
     PermissionDeniedError,
     PoisonError,
+    ReservedDomainError,
     RetryableError,
     is_classified_error,
 )
@@ -163,6 +165,8 @@ __all__ = [
     "PoisonError",
     "NotProvisionedError",
     "PermissionDeniedError",
+    "ReservedDomainError",
+    "InvalidDataClassificationError",
     "Classification",
     "is_classified_error",
     # clasificación

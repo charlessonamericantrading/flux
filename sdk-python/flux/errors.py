@@ -18,6 +18,8 @@ __all__ = [
     "PoisonError",
     "NotProvisionedError",
     "PermissionDeniedError",
+    "ReservedDomainError",
+    "InvalidDataClassificationError",
     "is_classified_error",
 ]
 
@@ -173,6 +175,44 @@ class PermissionDeniedError(PermanentError):
         self.service = service
         self.operation = operation
         self.subject = subject
+
+
+class ReservedDomainError(PermanentError):
+    """Un subject, un contrato o una operación usa un dominio del protocolo — 10-state.md §2.7."""
+
+    def __init__(self, domain: str, what: Literal["subject", "contrato", "operación"]) -> None:
+        texto = (
+            f'el dominio "{domain}" está reservado al protocolo (reservados: dlq, state, rpc, system) y '
+            f"no puede usarse en {'una' if what == 'operación' else 'un'} {what}. Elige otro dominio "
+            f"(10-state.md §2.7)."
+        )
+        if what == "operación" and domain == "rpc":
+            texto += (
+                " Si lo que escribiste es el subject de NATS (`rpc.clientes.cliente.v1.obtener`), quita el "
+                "prefijo `rpc.`: lo pone el SDK (11-request-reply.md §2.2)."
+            )
+        super().__init__(texto, code="RESERVED_DOMAIN")
+        self.domain = domain
+        self.what = what
+
+
+class InvalidDataClassificationError(PermanentError):
+    """
+    La clasificación que da quien llama no vale: fuera del enum o, en estado, `restricted`. Es PERMANENT; en
+    un mensaje que LLEGA, el mismo código es POISON.
+    """
+
+    def __init__(self, classification: object, scope: Literal["estado", "rpc"]) -> None:
+        super().__init__(
+            f"la clasificación {str(classification)[:70]!r} no es válida: public, internal, confidential o "
+            f"restricted (01-envelope.md §3.1)."
+            if scope == "rpc"
+            else f"la clasificación {str(classification)[:70]!r} no se admite en estado: solo public, "
+            f"internal o confidential. `restricted` caduca a las 24 h y no cabe en un almacén que no "
+            f"caduca (10-state.md §7).",
+            code="INVALID_DATACLASSIFICATION",
+        )
+        self.classification = classification
 
 
 class PoisonError(FluxError):
