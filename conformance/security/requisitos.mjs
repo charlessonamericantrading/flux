@@ -38,6 +38,10 @@ export function falta(que) {
       return spawnSync("cargo", ["--version"], { encoding: "utf8" }).status === 0 ? undefined : "no hay `cargo` en el PATH (el SDK de Rust no se puede compilar)";
     case "go":
       return spawnSync("go", ["version"], { encoding: "utf8" }).status === 0 ? undefined : "no hay `go` en el PATH (el SDK de Go no se puede compilar)";
+    case "python":
+      return spawnSync("python", ["-c", "import nats, cryptography"], { encoding: "utf8" }).status === 0
+        ? undefined
+        : 'no hay `python` con las dependencias del SDK: pip install -e "sdk-python[signing]"';
     default:
       return `requisito desconocido «${que}»`;
   }

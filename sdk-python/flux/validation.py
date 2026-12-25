@@ -245,8 +245,8 @@ def reader_schema(schema: Any) -> Any:
     """
     El mismo esquema, como lo lee quien puede recibir un MINOR posterior al suyo: acepta las
     propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo.
-    Todo
-    lo demás se exige igual. Recorre por palabras clave: un campo de `data` puede llamarse `enum`.
+    Todo lo demás se exige igual. Recorre por palabras clave: un campo de `data` puede llamarse
+    `enum`.
     """
     if not isinstance(schema, Mapping):
         return schema
@@ -281,9 +281,8 @@ def _familias(uris: Any) -> dict[str, str]:
 
 def _sin_valores(e: Any) -> str:
     """
-    Ruta y regla, SIN el valor que la incumple: el mensaje de `jsonschema` lo cita, y en estado es
-    un
-    dato personal que acabaría en logs y en `dlqerror` — 10-state.md §3.6.
+    Ruta y regla, SIN el valor que la incumple: el mensaje de `jsonschema` lo cita, y puede ser
+    un dato personal que acabaría en logs y en `dlqerror` — 10-state.md §3.6.
     """
     if e.validator == "required":
         # El nombre que falta sale del esquema, no del dato.

@@ -626,6 +626,8 @@ divergencia entre el SDK y el contrato falla en CI en vez de en producción — 
 | `test_broker_publicar.py`, `test_broker_parar.py` | Publicar sin dudas; estado de la conexión y `close()` |
 | `test_security.py`, `test_broker_security.py` | Credenciales, TLS, primera conexión, permisos generados por `gen-acl.mjs` e inbox privado |
 | `test_broker_dlq.py`, `test_broker_sensibles.py`, `test_broker_lector.py` | DLQ, `Nats-TTL`, modo lector |
+| `test_state.py`, `test_broker_state.py`, `test_broker_state_semantics.py` | `put`, `delete`, `get` y `watch`; con los permisos generados y contra el SDK de Node; los casos de `state-semantics.json` |
+| `test_rpc.py`, `test_broker_rpc.py` | `request` y `respond`: cada código en los dos sentidos, permisos, firma y parada |
 | `test_consumer_pending.py` | Las dos fuentes de `flux_consumer_pending` y que un fallo del sondeo no mata el bucle |
 
 Los módulos que necesitan una dependencia que puede no estar —`cryptography` para la
