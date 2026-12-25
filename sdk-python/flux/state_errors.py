@@ -2,7 +2,8 @@
 Errores de la capacidad `state`.
 Contrato normativo: specification/04-errors.md §6 y specification/10-state.md
 
-La lista es CERRADA (siete códigos, `RESERVED_DOMAIN` incluido) y el código es fijo: la aplicación no
+La lista es CERRADA (siete códigos, `RESERVED_DOMAIN` incluido) y el código es fijo: la
+aplicación no
 puede sustituirlo. Ningún mensaje lleva valores de `data`: acaba en logs y en `dlqerror`.
 """
 
@@ -36,7 +37,8 @@ class InvalidStateContractError(PermanentError):
     def __init__(self, contract: object, motivo: str) -> None:
         super().__init__(
             f"contrato de estado inválido {_citar(contract)}: {motivo}. Un contrato es "
-            f"`<dominio>.<agregado>.v<major>` —el subject del estado sin `state.`, sin tenant y sin "
+            f"`<dominio>.<agregado>.v<major>` —el "
+            f"subject del estado sin `state.`, sin tenant y sin "
             f"clave—, en minúsculas y kebab-case: `clientes.cliente.v1` (10-state.md §2.2).",
             code="INVALID_STATE_CONTRACT",
         )
@@ -65,7 +67,8 @@ class InvalidStateKeyError(PermanentError):
 
     def __init__(self, key: object) -> None:
         super().__init__(
-            f"la clave {_citar(key)} no es válida: debe cumplir ^[A-Za-z0-9][A-Za-z0-9_-]{{0,127}}$ "
+            f"la clave {_citar(key)} no es válida: debe cumplir "
+            f"^[A-Za-z0-9][A-Za-z0-9_-]{{0,127}}$ "
             f"(un único token de NATS, sin puntos, comodines ni espacios, y sin empezar por «_», "
             f"reservado al protocolo). El broker NO la valida y no se escapa sola. Usa un "
             f"identificador opaco, nunca un email (10-state.md §2.3).",
@@ -90,8 +93,10 @@ class MissingAggregateVersionError(PermanentError):
         else:
             que = f"llegó un valor de tipo {type(received).__name__}"
         super().__init__(
-            f"`data.aggregateVersion` debe ser un entero ≥ 1 y ≤ 9007199254740991 (2^53 − 1); {que}. "
-            f"Lo pone el DUEÑO del agregado: el SDK ni lo inventa ni lo incrementa (10-state.md §3.4).",
+            f"`data.aggregateVersion` debe ser un entero ≥ 1 y ≤ 9007199254740991 (2^53 − 1); "
+            f"{que}. "
+            f"Lo pone el DUEÑO del agregado: el SDK ni lo inventa "
+            f"ni lo incrementa (10-state.md §3.4).",
             code="MISSING_AGGREGATE_VERSION",
         )
 
@@ -101,8 +106,10 @@ class StateSubjectMismatchError(PoisonError):
 
     def __init__(self, attribute: str, envelope_value: object, subject_value: str) -> None:
         super().__init__(
-            f"el atributo `{attribute}` del sobre ({_citar(envelope_value)}) no coincide con el del "
-            f"subject de NATS en el que llegó la entrada ({_citar(subject_value)}). La entrada NO se "
+            f"el atributo `{attribute}` del sobre ({_citar(envelope_value)}) no coincide "
+            f"con el del "
+            f"subject de NATS en el que llegó la entrada ({_citar(subject_value)}). La entrada "
+            f"NO se "
             f"aplica: la clave conserva su valor anterior (10-state.md §5.4).",
             code="STATE_SUBJECT_MISMATCH",
         )

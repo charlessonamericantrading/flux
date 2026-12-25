@@ -376,9 +376,9 @@ def build_unreadable_state_dlq_event(
     dlqtime: datetime | str,
     dataschema: str | None = None,
 ) -> FluxEvent[Any]:
-    """Un mensaje ilegible no se copia: se sintetiza un sobre con lo único fiable, el subject (§6)."""
+    """Un mensaje ilegible no se copia: se sintetiza un sobre con lo fiable, el subject (§6)."""
     c = parse_state_contract(contract)
-    # La clave y el tenant del subject van tal cual, aunque no cumplan las reglas: son los del broker.
+    # Clave y tenant van tal cual, aunque no cumplan las reglas: son los del broker.
     sintetico = _sobre(
         type=state_type(c.contract),
         id=id,

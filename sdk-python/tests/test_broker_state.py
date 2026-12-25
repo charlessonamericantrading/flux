@@ -2,8 +2,8 @@
 Estado replicado contra un broker real.
 
 Arriba, con el entorno seguro (`secure.py`): TLS, los permisos EXACTOS que genera `gen-acl.mjs` para
-`examples/services.json` y lo que crea `flux provision`; la contraparte es el SDK de Node. Abajo, con un
-broker abierto, lo que no depende de los permisos.
+`examples/services.json` y lo que crea `flux provision`; la contraparte es el SDK de Node.
+Abajo, con un broker abierto, lo que no depende de los permisos.
 """
 
 from __future__ import annotations
@@ -135,7 +135,8 @@ def test_ciclo_node_escribe_y_python_observa():
             node = await _node(env, "escribir", "crm-api", keys=CLAVES)
             assert await _salida(node) == {"outcomes": {"ok": 100}, "delete": "ok"}
             vistas, todas = _Recoge(), _Recoge()
-            async with env.connect_as("tienda-web") as tienda, env.connect_as("informes-api") as inf:
+            web, informes = env.connect_as("tienda-web"), env.connect_as("informes-api")
+            async with web as tienda, informes as inf:
                 await vistas.abrir(tienda, tenant_id="acme")
                 await todas.abrir(inf)
                 assert (vistas.foto, todas.foto) == (100, 100)
@@ -302,7 +303,8 @@ def test_dlq_y_poison_sin_copiar_ni_un_dato():
                     producerversion="1.0.0",
                 )  # fmt: skip
                 await js.publish(f"state.{C}.acme.cruzado", serialize(ajeno))
-                propio = serialize(ajeno).replace(b"globex", b"acme").replace(b"cruzado", b"secreto")
+                propio = serialize(ajeno).replace(b"globex", b"acme")
+                propio = propio.replace(b"cruzado", b"secreto")
                 await js.publish(
                     f"state.{C}.acme.secreto", propio.replace(b"confidential", b"restricted")
                 )
@@ -580,7 +582,8 @@ def test_al_leer_se_exigen_la_version_y_el_esquema():
         )  # fmt: skip
         bueno = {"clienteId": "a", "nombre": "Ana", "email": PII, "aggregateVersion": 1}
         async with abierto() as (bus, js, _):
-            for key, data in (("bien", bueno), ("esquema", {**bueno, "nombre": "", "email": "secreto-sin-arroba"})):
+            malo = {**bueno, "nombre": "", "email": "secreto-sin-arroba"}
+            for key, data in (("bien", bueno), ("esquema", malo)):
                 evento = build_state_event(key=key, data=data, id=key, **base)
                 await js.publish(f"state.{C}.acme.{key}", serialize(evento))
             sin = serialize(build_state_event(key="version", data=bueno, id="v", **base))
@@ -594,7 +597,8 @@ def test_al_leer_se_exigen_la_version_y_el_esquema():
                 vistas.append(e.key)
 
             b = await bus(
-                validation=ValidationOptions(mode="strict", bundle=bundle), on_dlq=muertos.append
+                validation=ValidationOptions(mode="strict", bundle=bundle, on_consume=True),
+                on_dlq=muertos.append
             )
             await b.state.watch(C, handler)
             await until(lambda: len(muertos) == 2 and vistas, 20, "dlq")

@@ -1,4 +1,4 @@
-"""Estado replicado sin broker: lo puro (protocol.json y los vectores) y el algoritmo de escritura."""
+"""Estado replicado sin broker: lo puro (protocol.json, los vectores) y la escritura."""
 
 from __future__ import annotations
 
@@ -69,7 +69,9 @@ def test_contratos_validos(contrato):
     assert parse_state_contract(contrato).contract == contrato
 
 
-@pytest.mark.parametrize("contrato", [*ESTADO["contract"]["invalid"], "clientes.cliente.v1\n", None])
+@pytest.mark.parametrize(
+    "contrato", [*ESTADO["contract"]["invalid"], "clientes.cliente.v1\n", None]
+)
 def test_contratos_invalidos(contrato):
     # `state.…` es un dominio reservado, que se evalúa antes.
     reservado = isinstance(contrato, str) and contrato.startswith("state.")
@@ -208,7 +210,8 @@ def test_identidad():
 def test_restricted_es_permanent_al_escribir_y_poison_al_leer():
     with pytest.raises(InvalidDataClassificationError) as e:
         _entrada(classification="restricted")
-    assert (e.value.code, e.value.flux_class) == ("INVALID_DATACLASSIFICATION", ErrorClass.PERMANENT)
+    assert e.value.code == "INVALID_DATACLASSIFICATION"
+    assert e.value.flux_class is ErrorClass.PERMANENT
     assert _entrada().dataclassification == "confidential"
     assert _entrada(classification="public").dataclassification == "public"
     llegado = parse_event(
@@ -227,7 +230,7 @@ def _conflicto(err_code: int) -> APIError:
 
 
 class _Broker:
-    """La clave en memoria; `publish` sigue un guion y por defecto aplica el chequeo de secuencia."""
+    """La clave en memoria; `publish` sigue un guion y por defecto comprueba la secuencia."""
 
     def __init__(self, guion=()) -> None:
         self.guion = list(guion)
@@ -336,7 +339,8 @@ class TestTenant:
                 await bus.state.put(C, "a", DATOS, tenant_id="opcion")
 
         asyncio.run(caso())
-        assert [s.split(".")[4] for s, _, _ in broker.publicados] == ["conexion", "evento", "opcion"]
+        tenants = [s.split(".")[4] for s, _, _ in broker.publicados]
+        assert tenants == ["conexion", "evento", "opcion"]
         derivado = parse_event(broker.publicados[1][1])
         assert (derivado.correlationid, derivado.causationid) == ("corr", "causa")
         raiz = parse_event(broker.publicados[0][1])

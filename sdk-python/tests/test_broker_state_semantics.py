@@ -1,10 +1,11 @@
 """
-Los escenarios de `conformance/cases/state-semantics.json` con la API de Python contra un broker real.
+Los escenarios de `conformance/cases/state-semantics.json` con la API de Python contra un broker
+real.
 
-Los casos son datos: aquí solo se traduce su vocabulario a llamadas del SDK y se compara con `expect`, como
-hacen el runner de referencia y el SDK de Node. Los intentos, la propia escritura y los «ganchos» (un rival
-que escribe entre la lectura y la publicación; un acuse perdido) se miden y se inyectan desde fuera,
-envolviendo las conexiones que recibe el bus.
+Los casos son datos: aquí solo se traduce su vocabulario a llamadas del SDK y se compara con
+`expect`, como hacen el runner de referencia y el SDK de Node. Los intentos, la propia escritura y
+los «ganchos» (un rival que escribe entre la lectura y la publicación; un acuse perdido) se miden y
+se inyectan desde fuera, envolviendo las conexiones que recibe el bus.
 """
 
 from __future__ import annotations
@@ -35,7 +36,8 @@ from flux.client import connect  # noqa: E402
 REPO = Path(__file__).resolve().parents[2]
 CASOS = json.loads((REPO / "conformance/cases/state-semantics.json").read_text("utf-8"))["cases"]
 CONOCIDAS = {
-    "stream_add", "stream_state", "state_put", "state_delete", "state_get", "state_watch", "state_race",
+    "stream_add", "stream_state", "state_put", "state_delete", "state_get", "state_watch",
+    "state_race",
 }  # fmt: skip
 
 
@@ -319,7 +321,8 @@ class _Mundo:
                     r = await escribir(inst, v)
                     res[r.outcome] += 1
                 except Exception as e:
-                    res["conflict" if getattr(e, "code", None) == "STATE_CONFLICT" else "other"] += 1
+                    conflicto = getattr(e, "code", None) == "STATE_CONFLICT"
+                    res["conflict" if conflicto else "other"] += 1
 
         await asyncio.gather(*(una(n, i) for n, i in enumerate(instancias)))
         leer = instancias[0].bus.state.get

@@ -409,7 +409,8 @@ class StateClient:
     @staticmethod
     def _unknown(subject: str, cause: BaseException) -> RetryableError:
         return RetryableError(
-            f'la escritura en "{subject}" se quedó sin acuse: PUEDE haberse aplicado o no. Repetirla '
+            f'la escritura en "{subject}" se quedó sin acuse: PUEDE haberse aplicado o no. '
+            f"Repetirla "
             f"es seguro: si se aplicó, la misma versión devuelve `stale` (10-state.md §3.2).",
             code="PUBLISH_UNKNOWN",
             cause=cause,
@@ -512,8 +513,8 @@ class StateClient:
         on_synced: Callable[[], Any] | None = None,
     ) -> StateSubscription:
         """
-        Una foto completa del contrato y después los cambios, por el mismo canal. El handler debe ser
-        idempotente, no asumir orden (`… WHERE aggregate_version < $n`) y borrar su copia ante
+        Una foto completa del contrato y después los cambios, por el mismo canal. El handler debe
+        ser idempotente, no asumir orden (`… WHERE aggregate_version < $n`) y borrar su copia ante
         `entry.deleted`.
 
         `tenant_id` es el de esta llamada o el de `connect()`, nunca el del evento en curso; sin
@@ -544,7 +545,9 @@ class StateClient:
             durable=durable,
             subject=f"state.{c.contract}",
             consumer=state_durable_name(opts.service, c.contract, None, replica),
-            sync=_Sync(None if on_synced is None else _Isolated("on_synced", on_synced, opts.logger)),
+            sync=_Sync(
+                None if on_synced is None else _Isolated("on_synced", on_synced, opts.logger)
+            ),
         )
         # La DLQ se comprueba al abrir, no cuando muera el primer mensaje.
         await self._ensure_dlq(c.domain)
@@ -645,7 +648,7 @@ class StateClient:
     async def _poll_synced(
         self, stream: str, durable: str, w: _Watch, stopped: asyncio.Event
     ) -> None:
-        """Si lo pendiente lo termina otra copia, aquí no llega ninguna entrega con `pending == 0`."""
+        """Si lo pendiente lo termina otra copia, aquí no llega ninguna entrega con `pending` 0."""
         while not w.sync.done and not stopped.is_set():
             await asyncio.sleep(_SYNC_POLL_S)
             try:
@@ -753,7 +756,9 @@ class StateClient:
         if c.error_class is ErrorClass.POISON:
             bus._log("error", "[flux] POISON %s en %s (clave %s)", c.code, w.subject, key)
             if bus._opts.on_poison is not None:
-                poison = error if isinstance(error, PoisonError) else PoisonError(c.code, code=c.code)
+                poison = error
+                if not isinstance(poison, PoisonError):
+                    poison = PoisonError(c.code, code=c.code)
                 # La causa de un JSON roto lleva el cuerpo entero.
                 poison.__cause__ = poison.__context__ = None
                 # `raw` va vacío: el cuerpo de una entrada puede llevar datos personales.

@@ -46,7 +46,8 @@ _LOGGER = logging.getLogger("flux")
 #: contrato y mayor, el MINOR más alto en **modo lector** — 05-compatibility.md §2.
 ValidationUse = Literal["write", "read"]
 
-#: Validador de eventos: `(evento, subject, uso="write", *, redact=False) -> None`. Lanza en modo `strict`.
+#: Validador de eventos: `(evento, subject, uso="write", *, redact=False) -> None`.
+#: Lanza en modo `strict`.
 Validator = Callable[..., None]
 
 
@@ -240,7 +241,8 @@ _VALORES = (
 def reader_schema(schema: Any) -> Any:
     """
     El mismo esquema, como lo lee quien puede recibir un MINOR posterior al suyo: acepta las
-    propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo. Todo
+    propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo.
+    Todo
     lo demás se exige igual. Recorre por palabras clave: un campo de `data` puede llamarse `enum`.
     """
     if not isinstance(schema, Mapping):
@@ -276,7 +278,8 @@ def _familias(uris: Any) -> dict[str, str]:
 
 def _sin_valores(e: Any) -> str:
     """
-    Ruta y regla, SIN el valor que la incumple: el mensaje de `jsonschema` lo cita, y en estado es un
+    Ruta y regla, SIN el valor que la incumple: el mensaje de `jsonschema` lo cita, y en estado es
+    un
     dato personal que acabaría en logs y en `dlqerror` — 10-state.md §3.6.
     """
     if e.validator == "required":
