@@ -17,7 +17,9 @@ use Flux\Protocol;
 use Flux\RetryableError;
 use Flux\Transport\Ack;
 use Flux\Transport\InMemoryTransport;
+use Flux\Tests\Integration\ArrayLogger;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 
 /**
  * El runtime del consumidor, sin broker.
@@ -400,6 +402,29 @@ final class FluxBusTest extends TestCase
         self::assertSame([], $this->transport->publishedTo(self::DLQ));
     }
 
+    /** A-331: sin el motivo, un handler roto solo dejaba «RETRYABLE UNKNOWN» en el log. */
+    public function testElAvisoDeUnReintentoDiceElMotivoSinCopiarLoConfidencial(): void
+    {
+        $esperado = [
+            'internal' => 'ms: la tarjeta 4111 no vale',
+            'confidential' => 'ms: RuntimeException (el mensaje se omite: el evento es confidential)',
+        ];
+        foreach ($esperado as $clase => $motivo) {
+            $this->setUp();
+            $logger = new ArrayLogger();
+            $bus = $this->bus(logger: $logger);
+            $bus->subscribe(self::SUBJECT, static function (): void {
+                throw new \RuntimeException('la tarjeta 4111 no vale');
+            });
+
+            $this->deliver(ProtocolFixture::event(['dataclassification' => $clase]), attempt: 1);
+            $bus->run(stopWhenIdle: true);
+
+            self::assertCount(1, $logger->messages('warning'));
+            self::assertStringEndsWith($motivo, $logger->messages('warning')[0]);
+        }
+    }
+
     public function testLaPoliticaDeLoDesconocidoEsConfigurable(): void
     {
         $bus = $this->bus(new ClassifierOptions(unknownErrorPolicy: 'permanent'));
@@ -604,6 +629,7 @@ final class FluxBusTest extends TestCase
         ?ClassifierOptions $classifier = null,
         ?\Closure $onPoison = null,
         ?\Closure $onDlq = null,
+        ?LoggerInterface $logger = null,
     ): FluxBus {
         return FluxBus::connect(
             new ConnectOptions(
@@ -616,6 +642,7 @@ final class FluxBusTest extends TestCase
                 classifier: $classifier,
                 onPoison: $onPoison,
                 onDlq: $onDlq,
+                logger: $logger,
             ),
             $this->transport,
         );

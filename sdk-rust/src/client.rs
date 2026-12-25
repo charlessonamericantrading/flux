@@ -2077,8 +2077,10 @@ impl Bus {
             self.log(
                 LogLevel::Warn,
                 &format!(
-                    "RETRYABLE {} en {subject} (intento {attempt}/{budget}), reintento en {:?}",
-                    c.code, delay
+                    "RETRYABLE {} en {subject} (intento {attempt}/{budget}), reintento en {:?}: {}",
+                    c.code,
+                    delay,
+                    retry_cause(event.dataclassification, handler_err.as_ref())
                 ),
             );
             self.inner
@@ -3039,6 +3041,17 @@ impl Bus {
     }
 }
 
+/// El motivo que lleva el aviso de un reintento. El texto del error puede citar `data`: en un evento `confidential` o
+/// `restricted` se omite — 08-observability.md §6.
+fn retry_cause(clase: DataClassification, error: &(dyn std::error::Error + 'static)) -> String {
+    match clase {
+        DataClassification::Confidential | DataClassification::Restricted => {
+            format!("el mensaje se omite: el evento es {}", clase.as_str())
+        }
+        _ => describe(error),
+    }
+}
+
 /// El presupuesto de entregas de ESTE error: el **menor** entre el del consumidor y el
 /// que imponga su clasificación.
 ///
@@ -3549,6 +3562,25 @@ mod tests {
     fn un_error_reconocido_conserva_las_seis_entregas() {
         // Sin tope propio manda el max_deliver del consumidor.
         assert_eq!(effective_budget(None), 6);
+    }
+
+    /// A-331: sin el motivo, un handler roto solo dejaba «RETRYABLE UNKNOWN» en el log.
+    #[test]
+    fn el_aviso_de_un_reintento_dice_el_motivo_sin_copiar_lo_confidencial() {
+        let error = std::io::Error::other("la tarjeta 4111 no vale");
+        for clase in [DataClassification::Public, DataClassification::Internal] {
+            assert_eq!(retry_cause(clase, &error), "la tarjeta 4111 no vale");
+        }
+        for clase in [
+            DataClassification::Confidential,
+            DataClassification::Restricted,
+        ] {
+            let motivo = retry_cause(clase, &error);
+            assert_eq!(
+                motivo,
+                format!("el mensaje se omite: el evento es {}", clase.as_str())
+            );
+        }
     }
 
     #[test]

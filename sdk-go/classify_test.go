@@ -270,3 +270,18 @@ func TestErroresExponenSuCausa(t *testing.T) {
 		}
 	}
 }
+
+// A-331: sin el motivo, un handler roto solo dejaba «RETRYABLE UNKNOWN» en el log.
+func TestElAvisoDeUnReintentoDiceElMotivoSinCopiarLoConfidencial(t *testing.T) {
+	err := errors.New("la tarjeta 4111 no vale")
+	for clase, quiere := range map[DataClassification]string{
+		ClassificationPublic:       "la tarjeta 4111 no vale",
+		ClassificationInternal:     "la tarjeta 4111 no vale",
+		ClassificationConfidential: "*errors.errorString (el mensaje se omite: el evento es confidential)",
+		ClassificationRestricted:   "*errors.errorString (el mensaje se omite: el evento es restricted)",
+	} {
+		if tiene := retryCause(Event{DataClassification: clase}, err); tiene != quiere {
+			t.Errorf("%s: %q, quería %q", clase, tiene, quiere)
+		}
+	}
+}

@@ -1156,8 +1156,8 @@ func (b *Bus) dispatch(stopped <-chan struct{}, msg pulled, subject, durable str
 			}
 			delay = backoff[idx]
 		}
-		b.logf(slog.LevelWarn, "RETRYABLE en %s: %s (intento %d/%d), reintento en %s",
-			subject, c.Code, attempt, budget, delay)
+		b.logf(slog.LevelWarn, "RETRYABLE en %s: %s (intento %d/%d), reintento en %s: %s",
+			subject, c.Code, attempt, budget, delay, retryCause(event, handlerErr))
 		b.metrics.EventRetried(subject, durable, attempt)
 		// ⚠️ El delay solo se honra en la PRIMERA reentrega: con backoff configurado —y
 		// flux lo configura siempre— JetStream manda el array a partir de la segunda y
@@ -1193,6 +1193,15 @@ func (b *Bus) dispatch(stopped <-chan struct{}, msg pulled, subject, durable str
 	b.logf(slog.LevelError, "DLQ (%s) %s en %s tras %d intento(s): %v",
 		reason, c.Code, subject, attempt, handlerErr)
 	_ = msg.Term()
+}
+
+// retryCause es el motivo que lleva el aviso de un reintento. El texto del error puede citar `data`: en un evento
+// `confidential` o `restricted` se omite — 08-observability.md §6.
+func retryCause(event Event, err error) string {
+	if event.DataClassification == ClassificationConfidential || event.DataClassification == ClassificationRestricted {
+		return fmt.Sprintf("%T (el mensaje se omite: el evento es %s)", err, event.DataClassification)
+	}
+	return err.Error()
 }
 
 // verify aplica la política de firma, o nil si la extensión está apagada.

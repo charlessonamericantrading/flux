@@ -22,6 +22,19 @@ public class EventContextTests
         TraceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
     });
 
+    /// <summary>A-331: sin el motivo, un handler roto solo dejaba «RETRYABLE UNKNOWN» en el log.</summary>
+    [Fact]
+    public void ElAvisoDeUnReintentoDiceElMotivoSinCopiarLoConfidencial()
+    {
+        var error = new InvalidOperationException("la tarjeta 4111 no vale");
+        var interno = Entrante();
+
+        Assert.Equal("la tarjeta 4111 no vale", FluxBus.RetryCause(interno, error));
+        Assert.Equal(
+            "InvalidOperationException (el mensaje se omite: el evento es restricted)",
+            FluxBus.RetryCause(interno with { DataClassification = DataClassification.Restricted }, error));
+    }
+
     [Fact]
     public void FromEventEncadenaLaCausalidad()
     {

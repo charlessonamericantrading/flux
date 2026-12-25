@@ -567,6 +567,11 @@ class FluxBus:
         parsed = parse_subject(subject)
         # ANTES de tocar el broker: un error de configuración debe romper el arranque,
         # no dejar un consumidor a medio crear.
+        if not callable(handler):
+            raise TypeError(
+                "subscribe(subject, handler): el handler debe ser una función, y llegó "
+                f"{type(handler).__name__}. Con otra cosa, cada evento fallaría y acabaría en la DLQ."
+            )
         tenant_filter = resolve_tenant_filter(
             subject, self._opts.tenant_id, tenant_id, self._opts.tenant_isolation
         )
@@ -820,7 +825,8 @@ class FluxBus:
             raise
         except Exception as e:
             c = self._classify(e)
-            message = str(e) or type(e).__name__
+            tipo_error = type(e).__name__
+            message = str(e) or tipo_error
         else:
 
             def contar() -> None:
@@ -849,12 +855,16 @@ class FluxBus:
                 delay_ms = backoff[min(attempt - 1, len(backoff) - 1)]
             self._log(
                 "warning",
-                "[flux] RETRYABLE %s en %s (intento %d/%d), reintento en %dms",
+                "[flux] RETRYABLE %s en %s (intento %d/%d), reintento en %dms: %s",
                 c.code,
                 subject,
                 attempt,
                 budget,
                 delay_ms,
+                # El texto de la excepción puede citar `data` — 08-observability.md §6.
+                f"{tipo_error} (el mensaje se omite: el evento es {event.dataclassification})"
+                if event.dataclassification in ("confidential", "restricted")
+                else message,
             )
             # ⚠️ El delay solo se honra en la PRIMERA reentrega: con `backoff`
             # configurado —y flux lo configura siempre— JetStream manda el array a

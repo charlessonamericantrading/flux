@@ -157,6 +157,30 @@ describeBroker("entrega sin pérdidas silenciosas", () => {
 
   // ─── durables ──────────────────────────────────────────────────────────────
 
+  test("un handler que no es una función se rechaza al suscribirse, y no deja ningún consumidor creado (A-331)", { timeout: 30_000 }, async () => {
+    const bus = await abrir("facturacion-api");
+    const alReves = { from: "all" } as unknown as () => Promise<void>;
+    await assert.rejects(bus.subscribe(SUBJECT, alReves, {}), (e: unknown) => e instanceof TypeError && /debe ser una función, y llegó object/.test(e.message));
+    await assert.rejects(bus.state.watch("clientes.cliente.v1", undefined as never), TypeError);
+    const streams: string[] = [];
+    for await (const s of jsm.streams.list()) streams.push(s.config.name);
+    assert.deepEqual(streams, []);
+  });
+
+  test("el aviso de un reintento dice el motivo, y en un evento `confidential` solo el tipo de error (A-331)", { timeout: 30_000 }, async () => {
+    const { l, logger } = logs();
+    const bus = await abrir("pedidos-api", { logger });
+    await bus.subscribe(SUBJECT, async () => {
+      throw new RangeError("la tarjeta 4111 no vale");
+    });
+    await bus.publish(SUBJECT, { i: 1 });
+    assert.ok(await esperarHasta(() => l.some((m) => /RETRYABLE UNKNOWN .*reintento en \d+ms: la tarjeta 4111 no vale$/.test(m)), 10_000), l.join("\n"));
+    l.length = 0;
+    await bus.publish(SUBJECT, { i: 2 }, { classification: "confidential" });
+    assert.ok(await esperarHasta(() => l.some((m) => /: RangeError \(el mensaje se omite: el evento es confidential\)$/.test(m)), 10_000), l.join("\n"));
+    assert.ok(!l.some((m) => m.includes("4111")));
+  });
+
   test("el mismo `durable` para dos subjects se rechaza: el segundo no recibiría nada suyo (A-262)", { timeout: 30_000 }, async () => {
     const bus = await abrir("facturacion-api");
     await bus.subscribe(SUBJECT, async () => {}, { durable: "comun" });

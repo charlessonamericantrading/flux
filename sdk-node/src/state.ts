@@ -18,6 +18,7 @@
  * sí los lleva, pero es interno y no se exporta desde index.ts.
  */
 
+import { assertHandler } from "./user-code.js";
 import type { Msg, NatsConnection } from "@nats-io/transport-node";
 import {
   AckPolicy,
@@ -1005,6 +1006,7 @@ export class StateClient {
     options: StateWatchOptions = {},
   ): Promise<StateSubscription> {
     const c = parseStateContract(contract);
+    assertHandler(handler, "watch(contrato, handler, options)");
     const opts = this.#h.options;
     const tenant = this.#watchTenant(options.tenantId);
     if (opts.tenantIsolation === "strict" && tenant === undefined) {
