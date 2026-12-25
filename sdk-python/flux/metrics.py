@@ -115,6 +115,15 @@ class NoMetrics:
     def connection_state(self, state: ConnectionState) -> None:
         pass
 
+    def rpc_client_request(self, operation: str, outcome: str) -> None:
+        pass
+
+    def rpc_server_request(self, operation: str, outcome: str) -> None:
+        pass
+
+    def rpc_duration(self, operation: str, role: str, seconds: float) -> None:
+        pass
+
 
 NO_METRICS: Final[MetricsSink] = NoMetrics()
 
@@ -126,9 +135,12 @@ _COUNTERS: Final = (
     "flux_events_consumed_total",
     "flux_events_dlq_total",
     "flux_events_retried_total",
+    "flux_rpc_client_requests_total",
+    "flux_rpc_server_requests_total",
 )
 _GAUGES: Final = ("flux_consumer_pending", "flux_connection_state")
 _HISTOGRAM: Final = "flux_event_handler_duration_seconds"
+_RPC_HISTOGRAM: Final = "flux_rpc_duration_seconds"
 
 
 def _escape(value: str) -> str:
@@ -235,6 +247,16 @@ class InMemoryMetrics:
     def connection_state(self, state: ConnectionState) -> None:
         self._set("flux_connection_state", {}, int(state))
 
+    # Las de `rpc` son opcionales: un sumidero sin ellas sigue valiendo (08-observability.md §2.5).
+    def rpc_client_request(self, operation: str, outcome: str) -> None:
+        self._inc("flux_rpc_client_requests_total", {"operation": operation, "outcome": outcome})
+
+    def rpc_server_request(self, operation: str, outcome: str) -> None:
+        self._inc("flux_rpc_server_requests_total", {"operation": operation, "outcome": outcome})
+
+    def rpc_duration(self, operation: str, role: str, seconds: float) -> None:
+        self._observe(_RPC_HISTOGRAM, {"operation": operation, "role": role}, seconds)
+
     # ─── exposición ───────────────────────────────────────────────────────────
 
     def render(self) -> str:
@@ -257,19 +279,22 @@ class InMemoryMetrics:
                 out.append(f"# TYPE {name} {kind}")
                 out.extend(f"{k} {_fmt(v)}" for k, v in muestras)
 
-        if histograms:
-            out.append(f"# TYPE {_HISTOGRAM} histogram")
-            for key, (buckets, total, count) in sorted(histograms.items()):
-                labels = key[len(_HISTOGRAM) + 1 : -1] if "{" in key else ""
+        for histograma in (_HISTOGRAM, _RPC_HISTOGRAM):
+            muestras = sorted((k, v) for k, v in histograms.items() if _base(k) == histograma)
+            if not muestras:
+                continue
+            out.append(f"# TYPE {histograma} histogram")
+            for key, (buckets, total, count) in muestras:
+                labels = key[len(histograma) + 1 : -1] if "{" in key else ""
                 sep = "," if labels else ""
                 for limit, acumulado in zip(DURATION_BUCKETS, buckets):
                     out.append(
-                        f'{_HISTOGRAM}_bucket{{{labels}{sep}le="{_fmt(limit)}"}} {acumulado}'
+                        f'{histograma}_bucket{{{labels}{sep}le="{_fmt(limit)}"}} {acumulado}'
                     )
-                out.append(f'{_HISTOGRAM}_bucket{{{labels}{sep}le="+Inf"}} {count}')
+                out.append(f'{histograma}_bucket{{{labels}{sep}le="+Inf"}} {count}')
                 sufijo = f"{{{labels}}}" if labels else ""
-                out.append(f"{_HISTOGRAM}_sum{sufijo} {_fmt(total)}")
-                out.append(f"{_HISTOGRAM}_count{sufijo} {count}")
+                out.append(f"{histograma}_sum{sufijo} {_fmt(total)}")
+                out.append(f"{histograma}_count{sufijo} {count}")
 
         return "\n".join(out) + "\n" if out else ""
 

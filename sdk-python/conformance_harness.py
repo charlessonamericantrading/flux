@@ -17,6 +17,14 @@ from dataclasses import replace
 from typing import Any
 
 from flux.envelope import FluxEvent, build_event, parse_event, serialize, to_dlq_event
+from flux.rpc_protocol import (
+    RpcRequestRef,
+    build_rpc_error,
+    build_rpc_reply,
+    build_rpc_request,
+    resolve_rpc_timeout,
+    rpc_subject,
+)
 from flux.signing import Signer, SigningOptions, create_signer, create_verifier
 
 
@@ -54,6 +62,59 @@ def _firmante(signing: dict[str, Any]) -> Signer:
 
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
+
+
+def _rpc(op: str, e: dict[str, Any]) -> dict[str, Any]:
+    """Las cinco operaciones de `rpc`. Solo el subject y el timeout no construyen un sobre."""
+    if op == "rpc-operation":
+        return {"ok": True, "subject": rpc_subject(e.get("operation"))}
+    if op == "rpc-timeout":
+        dado = (e["timeoutMs"],) if "timeoutMs" in e else ()
+        return {"ok": True, "effectiveMs": resolve_rpc_timeout(*dado)}
+    if op == "rpc-request":
+        evento = build_rpc_request(
+            operation=e["operation"],
+            data=e.get("data"),
+            tenantid=e.get("tenantId"),
+            id=e.get("id"),
+            source=e.get("source"),
+            time=e.get("time"),
+            correlationid=e.get("correlationid"),
+            producerversion=e.get("producerversion"),
+            classification=e.get("classification"),
+            aggregate_id=e.get("aggregateId"),
+            causationid=e.get("causationid"),
+            dataschema=e.get("dataschema"),
+            traceparent=e.get("traceparent"),
+            tracestate=e.get("tracestate"),
+        )
+        return {"ok": True, "bytes": _b64(serialize(evento))}
+    r = e["request"]
+    comun: dict[str, Any] = {
+        "request": RpcRequestRef(
+            operation=r.get("operation"),
+            id=r.get("id"),
+            correlationid=r.get("correlationid"),
+            tenantid=r.get("tenantid"),
+            subject=r.get("subject"),
+            partitionkey=r.get("partitionkey"),
+        ),
+        "id": e.get("id"),
+        "source": e.get("source"),
+        "time": e.get("time"),
+        "producerversion": e.get("producerversion"),
+        "traceparent": e.get("traceparent"),
+    }
+    if op == "rpc-reply":
+        evento = build_rpc_reply(
+            data=e.get("data"),
+            classification=e.get("classification"),
+            dataschema=e.get("dataschema"),
+            **comun,
+        )
+    else:
+        evento = build_rpc_error(error=e.get("error"), **comun)
+    return {"ok": True, "bytes": _b64(serialize(evento))}
 
 
 def _ejecutar(entrada: dict[str, Any]) -> dict[str, Any]:
@@ -100,6 +161,9 @@ def _ejecutar(entrada: dict[str, Any]) -> dict[str, Any]:
     if op == "parse":
         parse_event(base64.b64decode(entrada["bytes"]))
         return {"ok": True}
+
+    if op in ("rpc-request", "rpc-reply", "rpc-error", "rpc-operation", "rpc-timeout"):
+        return _rpc(op, entrada)
 
     return {"ok": False, "code": "UNSUPPORTED_OP", "detail": op}
 

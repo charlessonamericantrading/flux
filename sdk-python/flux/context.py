@@ -18,6 +18,7 @@ trabajo a un worker de larga vida: ese worker publicará **sin** correlación.
 from __future__ import annotations
 
 import importlib
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -76,6 +77,9 @@ def context_from_event(event: Any) -> EventContext:
     )
 
 
+_without_otel = False
+
+
 def active_traceparent() -> str | None:
     """
     Lee `traceparent` de un span de OpenTelemetry activo, si lo hay.
@@ -86,10 +90,17 @@ def active_traceparent() -> str | None:
 
     A diferencia del SDK de Node, aquí es síncrona: `importlib` no necesita `await`.
     """
-    try:
-        trace = importlib.import_module("opentelemetry.trace")
-    except Exception:
-        return None
+    global _without_otel
+    trace = sys.modules.get("opentelemetry.trace")
+    if trace is None:
+        # Un import que falla no se cachea y recorre el path entero: se paga en cada mensaje.
+        if _without_otel:
+            return None
+        try:
+            trace = importlib.import_module("opentelemetry.trace")
+        except Exception:
+            _without_otel = True
+            return None
     try:
         span_context = trace.get_current_span().get_span_context()
         if span_context is None or not span_context.is_valid:

@@ -86,6 +86,11 @@ class DenialHub:
         self._warned: set[tuple[str, str]] = set()
         self._seen: dict[tuple[str, str], Denial] = {}
         self._watchers: dict[asyncio.Future[Denial], Callable[[Denial], bool]] = {}
+        self._listeners: list[Callable[[Denial], None]] = []
+
+    def listen(self, listener: Callable[[Denial], None]) -> None:
+        """Se llama con cada denegación mientras viva la conexión: para quien no puede pagar un futuro."""
+        self._listeners.append(listener)
 
     def handle(self, error: object) -> bool:
         """Reparte `error` si es una denegación; si no lo es, devuelve `False` y no hace nada."""
@@ -100,6 +105,8 @@ class DenialHub:
         for futuro, match in list(self._watchers.items()):
             if not futuro.done() and match(d):
                 futuro.set_result(d)
+        for listener in self._listeners:
+            listener(d)
         normal = (d.operation, _normalize(d.subject))
         if normal not in self._warned:
             self._warned.add(normal)

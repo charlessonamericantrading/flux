@@ -46,8 +46,9 @@ _LOGGER = logging.getLogger("flux")
 #: contrato y mayor, el MINOR más alto en **modo lector** — 05-compatibility.md §2.
 ValidationUse = Literal["write", "read"]
 
-#: Validador de eventos: `(evento, subject, uso="write") -> None`. Lanza en modo `strict`.
-Validator = Callable[..., None]
+#: Validador de eventos: `(evento, subject, uso="write", *, redact=False)`. Lanza en modo `strict`; en
+#: `warn` devuelve el fallo. `redact` deja fuera del mensaje los valores del payload.
+Validator = Callable[..., "Exception | None"]
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,8 @@ class SchemaBundle:
     subjects: Mapping[str, str] = field(default_factory=dict)
     #: URI → JSON Schema.
     schemas: Mapping[str, Any] = field(default_factory=dict)
+    #: operación → `{"request": URI, "reply": URI}` — 11-request-reply.md §11.1.
+    rpc: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> SchemaBundle:
@@ -78,7 +81,11 @@ class SchemaBundle:
         rechazarlas: son documentación del fichero, no del contrato, y añadir una no debe
         romper a los siete SDKs.
         """
-        return cls(subjects=dict(raw.get("subjects") or {}), schemas=dict(raw.get("schemas") or {}))
+        return cls(
+            subjects=dict(raw.get("subjects") or {}),
+            schemas=dict(raw.get("schemas") or {}),
+            rpc=dict(raw.get("rpc") or {}),
+        )
 
 
 def load_bundle(path: str | Path) -> SchemaBundle:
@@ -285,6 +292,32 @@ def _errores(validador: Any, data: Any) -> list[str]:
     return sorted(salida)
 
 
+def _errores_sin_valores(validador: Any, data: Any) -> list[str]:
+    """
+    Como `_errores`, pero solo con rutas y con lo que dice el ESQUEMA: el mensaje de `jsonschema` cita
+    el valor, y el de una petición o una respuesta acaba en logs ajenos (11-request-reply.md §5.2).
+    """
+    salida = []
+    for e in validador.iter_errors(data):
+        ruta = "/" + "/".join(str(p) for p in e.absolute_path) if e.absolute_path else "(raíz)"
+        regla, pide = e.validator, e.validator_value
+        if regla == "required":
+            faltan = [n for n in pide if not isinstance(e.instance, Mapping) or n not in e.instance]
+            motivo = f"le faltan propiedades obligatorias: {', '.join(faltan)}"
+        elif regla == "type":
+            motivo = f"debe ser de tipo {pide if isinstance(pide, str) else ' o '.join(pide)}"
+        elif regla in ("additionalProperties", "unevaluatedProperties"):
+            motivo = "no admite propiedades adicionales"
+        elif regla in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+                       "minLength", "maxLength", "minItems", "maxItems", "multipleOf",
+                       "pattern", "format"):
+            motivo = f"no cumple `{regla}: {pide}`"
+        else:
+            motivo = f"no cumple `{regla}`"
+        salida.append(f"{ruta} {motivo}")
+    return sorted(set(salida))
+
+
 def create_validator(
     options: ValidationOptions, logger: logging.Logger | None = None
 ) -> Validator | None:
@@ -330,7 +363,9 @@ def create_validator(
             lectores[alta] = estricto.evolve(schema=reader_schema(options.bundle.schemas[alta]))
         return lectores[alta]
 
-    def validar(event: FluxEvent[Any], subject: str, use: ValidationUse = "write") -> None:
+    def validar(
+        event: FluxEvent[Any], subject: str, use: ValidationUse = "write", *, redact: bool = False
+    ) -> Exception | None:
         validador = compilados.get(event.dataschema)
         if validador is None and use == "read":
             validador = lector(event.dataschema)
@@ -338,17 +373,17 @@ def create_validator(
             if mode == "strict":
                 raise SchemaNotFoundError(subject, event.dataschema)
             log.warning("[flux] sin esquema para %s (%s)", subject, event.dataschema)
-            return
+            return SchemaNotFoundError(subject, event.dataschema)
 
         try:
-            errores = _errores(validador, event.data)
+            errores = (_errores_sin_valores if redact else _errores)(validador, event.data)
         except no_resoluble as cause:
             # Un `$ref` a un esquema que no está en el bundle. NO se sale a la red a
             # buscarlo: se dice qué regenerar (00-protocol.md §5).
             raise ValueError(_mensaje_sin_red(getattr(cause, "ref", cause))) from cause
 
         if not errores:
-            return
+            return None
 
         error = SchemaValidationError(subject, event.dataschema, errores)
         if mode == "strict":
@@ -356,6 +391,7 @@ def create_validator(
         # `warn` existe porque adoptar la validación en un ecosistema en marcha exige un
         # periodo en el que unos productores ya cumplen y otros todavía no.
         log.warning("[flux] %s", error)
+        return error
 
     return validar
 
