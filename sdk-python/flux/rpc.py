@@ -8,13 +8,13 @@ construye `rpc_protocol.py`; aquí está lo que habla con el broker.
 Medido con `nats-py` 2.17 contra nats-server 2.14.5:
 
 - `nc.request` a un subject denegado agota su plazo: la denegación solo llega al `error_cb`. Por eso
-  el
-  aviso cancela la tarea que espera la respuesta (ver `_on_denial`).
-- `no responders` llega como `NoRespondersError` en ~1 ms: `headers` y `no_responders` van en
-  CONNECT.
-- Una suscripción denegada no lanza: el aviso ya está tras DOS `flush()` (con uno, por TLS, no).
-- `sub.drain()` espera a lo que ya viaja y a que el callback termine, no a las tareas que este
-  lanzó.
+  el aviso cancela la tarea que espera la respuesta (ver `_on_denial`).
+- `no responders` llega como `NoRespondersError` en ~1 ms: `headers` y `no_responders`
+  van en CONNECT.
+- Una suscripción denegada no lanza: el aviso ya está tras DOS `flush()`. Con uno se escapa, porque
+  `nats-py` escribe el PING directo al socket y puede adelantar al SUB que sigue en el búfer.
+- `sub.drain()` espera a lo que ya viaja y a que el callback termine, no a las tareas
+  que este lanzó.
 """
 
 from __future__ import annotations
@@ -88,8 +88,8 @@ __all__ = ["RpcContext", "RpcHandler", "Responder", "RpcClient", "RpcSchemaError
 RPC_STOP_TIMEOUT_MS: Final = RPC_TIMEOUT_MAX_MS
 #: Margen tras dejar de escuchar: en un cluster el interés se propaga de forma asíncrona (A-70).
 RPC_STOP_MARGIN_S: Final = 0.025
-#: Cola de la suscripción. Llena, `nats-py` descarta y avisa por el `error_cb`: quien llama ve un
-#: timeout.
+#: Cola de la suscripción. Llena, `nats-py` descarta y avisa por el `error_cb`: quien llama
+#: ve un timeout.
 RPC_MAX_PENDING_MSGS: Final = 65_536
 RPC_MAX_PENDING_BYTES: Final = 64 * 1024 * 1024
 _RETRY_PAUSE_S: Final = 0.05
@@ -167,8 +167,8 @@ class Responder:
         max_concurrent: int,
     ) -> None:
         self.operation = operation.operation
-        #: El subject EXACTO. Nunca `rpc.<dominio>.>`: convertiría `no responders` en timeout
-        #: (A-64).
+        #: El subject EXACTO. Nunca `rpc.<dominio>.>`: convertiría `no responders`
+        #: en timeout (A-64).
         self.subject = operation.subject
         self._client = client
         self._handler = handler
@@ -183,8 +183,7 @@ class Responder:
     async def stop(self, *, timeout_ms: int = RPC_STOP_TIMEOUT_MS) -> None:
         """
         Parada ordenada (§5.5): deja de escuchar —las peticiones nuevas dan `no responders`— y
-        espera,
-        como mucho `timeout_ms`, a que lo ya aceptado termine y conteste.
+        espera, como mucho `timeout_ms`, a que lo ya aceptado termine y conteste.
         """
         if self._stopping is None:
             # Quien para desde su propio handler no puede esperarse a sí mismo.
@@ -210,8 +209,7 @@ class Responder:
                 client._log(
                     "warning",
                     f'"{self.operation}": {len(quedan)} handler(s) siguen en vuelo al vencer la '
-                    f'parada; '
-                    "quien llamó con menos plazo ya los dio por perdidos.",
+                    'parada; quien llamó con menos plazo ya los dio por perdidos.',
                 )
         await asyncio.sleep(RPC_STOP_MARGIN_S)
 
@@ -254,8 +252,8 @@ class RpcClient:
         self._denied: dict[asyncio.Task[Any], Denial] = {}
         #: (operación, lado) → `dataschema`: el bundle y las opciones no cambian tras conectar.
         self._schemas: dict[tuple[str, str], str] = {}
-        #: La denegación del inbox privado y en qué reconexión fue: `nats-py` no vuelve a
-        #: suscribirlo.
+        #: La denegación del inbox privado y en qué reconexión fue: `nats-py` no
+        #: vuelve a suscribirlo.
         self._inbox_denied: tuple[Denial, int] | None = None
         #: El reloj de la ventana de `STALE_REQUEST`.
         self._now = time.time
@@ -303,8 +301,7 @@ class RpcClient:
             return rpc_dataschema(operation, side)
         raise ValueError(
             f'no hay dataschema para la operación "{operation}" ({side}). Pasa un bundle con el '
-            f'índice '
-            "`rpc` en `validation.bundle`, o fija `schema_base_url` (connect())."
+            'índice `rpc` en `validation.bundle`, o fija `schema_base_url` (connect()).'
         )
 
     def _encode(self, event: FluxEvent[Any], what: str, operation: str) -> bytes:
@@ -420,8 +417,8 @@ class RpcClient:
         event = build_rpc_request(
             operation=p.operation,
             data=data,
-            # Una llamada hecha desde un handler continúa la cadena: el contexto gana al de
-            # connect().
+            # Una llamada hecha desde un handler continúa la cadena: el contexto gana
+            # al de connect().
             tenantid=tenant_id
             or (inherited.tenantid if inherited else None)
             or bus._opts.tenant_id
@@ -496,8 +493,8 @@ class RpcClient:
 
     async def _send(self, call: _Call) -> Msg:
         """
-        Publica y espera, lo primero que ocurra: `no responders`, una denegación, la respuesta o el
-        timeout.
+        Publica y espera, lo primero que ocurra: `no responders`, una denegación, la respuesta
+        o el timeout.
         """
         nc = self._bus._nc
         service = self._bus._opts.service
@@ -539,8 +536,7 @@ class RpcClient:
                 self._waiting.pop(call.subject, None)
             denial = self._denied.pop(task, None) if self._denied else None
             # Sustituye a lo que hubiera salido: la cancelación era nuestra. Si además cancelan
-            # desde
-            # fuera, manda esa.
+            # desde fuera, manda esa.
             if denial is not None and task.uncancel() <= cancelling:
                 raise PermissionDeniedError(
                     service,
@@ -572,9 +568,8 @@ class RpcClient:
         if operation == "publish":
             return (
                 "Quien llama necesita permiso de PUBLICACIÓN sobre el subject EXACTO de cada "
-                "operación "
-                f"concedida (`{call.subject}`; nunca `rpc.>`): la clave `calls` del manifiesto de "
-                "`gen-acl.mjs` (11-request-reply.md §7.1)."
+                f"operación concedida (`{call.subject}`; nunca `rpc.>`): la clave `calls` del "
+                "manifiesto de `gen-acl.mjs` (11-request-reply.md §7.1)."
             )
         return (
             "Quien llama necesita permiso de SUSCRIPCIÓN sobre su inbox privado "
@@ -597,8 +592,7 @@ class RpcClient:
         if not callable(handler):
             raise TypeError(
                 "respond(operation, handler): el handler debe ser una función `(data, ctx)`, y "
-                "llegó "
-                f"{type(handler).__name__}."
+                f"llegó {type(handler).__name__}."
             )
         for nombre, valor in (("max_concurrent", max_concurrent), ("max_pending", max_pending)):
             if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
@@ -608,10 +602,8 @@ class RpcClient:
         if p.operation in self._responders:
             raise InvalidRpcCallError(
                 f'ya hay un respond() de "{p.operation}" en este servicio. Dos suscripciones del '
-                f'mismo '
-                "grupo de cola en una conexión se repartirían las peticiones: regístrala una vez, "
-                "o para "
-                "el responder anterior."
+                'mismo grupo de cola en una conexión se repartirían las peticiones: regístrala una '
+                'vez, o para el responder anterior.'
             )
         request_uri = self._schema_for(p.operation, "request")
         reply_uri = self._schema_for(p.operation, "reply")
@@ -634,10 +626,9 @@ class RpcClient:
                 pending_msgs_limit=max_pending,
                 pending_bytes_limit=RPC_MAX_PENDING_BYTES,
             )
-            # Una suscripción denegada no lanza: el `-ERR` llega antes que el PONG. DOS veces, como
-            # en
-            # `pull.py`: `nats-py` escribe el PING directo al socket y puede adelantar al SUB
-            # encolado.
+            # Una suscripción denegada no lanza: el `-ERR` llega antes que el PONG. DOS veces,
+            # como en `pull.py`: `nats-py` escribe el PING directo al socket y puede adelantar
+            # al SUB encolado.
             await bus._nc.flush()
             await bus._nc.flush()
             bus._denials.check(
@@ -646,10 +637,8 @@ class RpcClient:
                 since,
                 hint=(
                     "El dueño de un dominio necesita permiso de SUSCRIPCIÓN sobre "
-                    "`rpc.<dominio>.>` (la "
-                    "clave `owns` del manifiesto de `gen-acl.mjs`). Sin él la operación parecería "
-                    "un "
-                    "servicio caído (11-request-reply.md §7.1)."
+                    "`rpc.<dominio>.>` (la clave `owns` del manifiesto de `gen-acl.mjs`). Sin él "
+                    "la operación parecería un servicio caído (11-request-reply.md §7.1)."
                 ),
             )
         except BaseException:
@@ -682,8 +671,7 @@ class RpcClient:
             self._log(
                 "error",
                 f'fallo inesperado atendiendo "{r.operation}": {type(e).__name__}: {e}. Quien '
-                f'llamó verá '
-                "un timeout.",
+                'llamó verá un timeout.',
             )
         if outcome is not None:
             self._metric("rpc_server_request", r.operation, outcome)
@@ -698,8 +686,7 @@ class RpcClient:
                 op,
                 "NO_REPLY_SUBJECT",
                 f'llegó una petición a "{op}" sin subject de respuesta (¿un `nats pub` a mano?): '
-                f'no se '
-                "atiende, porque nadie espera el resultado de una orden.",
+                'no se atiende, porque nadie espera el resultado de una orden.',
             )
             return "poison"
 
@@ -735,8 +722,7 @@ class RpcClient:
             return await fail(
                 "INVALID_RPC_CALL",
                 f'la petición llegó al subject de "{op}" con `type` {event.type[:100]!r}, y el de '
-                f'esta '
-                f"operación es {expected!r}. Quien llama debe construirla con el SDK (§5.2)",
+                f'esta operación es {expected!r}. Quien llama debe construirla con el SDK (§5.2)',
                 "poison",
             )
 
@@ -750,9 +736,8 @@ class RpcClient:
                 return await fail(
                     code,
                     f'la petición a "{op}" no pasó la verificación de su firma ({code}): con la '
-                    f'firma en '
-                    "`require` se exige una petición firmada con una clave conocida (07-signing.md "
-                    "§7)",
+                    'firma en `require` se exige una petición firmada con una clave conocida '
+                    '(07-signing.md §7)',
                     "invalid_signature",
                 )
             if verifier.mode == "require":
@@ -803,8 +788,7 @@ class RpcClient:
             return await fail(
                 "INVALID_SCHEMA",
                 f'la respuesta no es un objeto: el handler de "{op}" devolvió '
-                f'{type(result).__name__}. '
-                "El fallo es de quien responde (01-envelope.md §4)",
+                f'{type(result).__name__}. El fallo es de quien responde (01-envelope.md §4)',
                 "invalid_schema",
             )
         try:
@@ -826,8 +810,7 @@ class RpcClient:
             return await fail(
                 "INVALID_SCHEMA",
                 f"la respuesta no cumple {e.dataschema}: {', '.join(e.errors)}. El fallo es de "
-                f"quien "
-                "responde, no de quien llama",
+                "quien responde, no de quien llama",
                 "invalid_schema",
             )
         except SchemaNotFoundError:
@@ -858,8 +841,7 @@ class RpcClient:
     ) -> str:
         """
         §5.3: los errores que lanza la aplicación viajan con su código y su mensaje; los demás, con
-        un
-        mensaje genérico, porque el texto puede llevar valores de `data` o rutas del servidor.
+        un mensaje genérico, porque el texto puede llevar valores de `data` o rutas del servidor.
         """
         op = r.operation
         reserved = event.dataclassification in _REDACTED
@@ -881,8 +863,7 @@ class RpcClient:
                 self._log(
                     "warning",
                     f'el handler de "{op}" usó el código {str(e.code)[:70]!r}, que no cumple el '
-                    f'patrón '
-                    f"(04-errors.md §7): se responde con {fallback}. Petición {event.id}.",
+                    f'patrón (04-errors.md §7): se responde con {fallback}. Petición {event.id}.',
                 )
             message = str(e)
             retry_after = getattr(e, "retry_after_ms", None)
@@ -902,8 +883,8 @@ class RpcClient:
                     f'el handler de "{op}" falló con {code} en la petición {event.id}: {detail}',
                 )
             else:
-                # Sin número de entrega no hay presupuesto que acotar: solo `retryable` da
-                # `retryable`.
+                # Sin número de entrega no hay presupuesto que acotar: solo
+                # `retryable` da `retryable`.
                 klass = (
                     "retryable"
                     if c.error_class is ErrorClass.RETRYABLE and c.max_attempts is None
@@ -913,8 +894,8 @@ class RpcClient:
                 self._log(
                     "error",
                     f'el handler de "{op}" lanzó un error sin clasificar en la petición '
-                    f'{event.id}: '
-                    f"{detail}. Quien llamó recibió `{klass}` UNKNOWN con un mensaje genérico.",
+                    f'{event.id}: {detail}. Quien llamó recibió `{klass}` UNKNOWN con un mensaje '
+                    'genérico.',
                 )
         await self._send_error(reply, r, event, None, klass, code, message, retry_after)
         return klass
@@ -979,7 +960,7 @@ class RpcClient:
             self._log(
                 "error",
                 f'no se pudo publicar la respuesta de "{operation}": {e!r}. Quien llamó verá un '
-                f'timeout.',
+                'timeout.',
             )
 
     def _poison(

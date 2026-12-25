@@ -3,8 +3,7 @@ Petición/respuesta, la parte pura: nombres, sobres y comprobación de la respue
 Contrato normativo: specification/11-request-reply.md §2 a §4
 
 Sin reloj, sin UUID y sin red: `id` y `time` se pasan de fuera, y por eso los bytes se pueden
-comparar
-con los de los demás SDKs.
+comparar con los de los demás SDKs.
 """
 
 from __future__ import annotations
@@ -75,8 +74,8 @@ def parse_rpc_operation(operation: object) -> RpcOperation:
     return _parse_operation(operation)
 
 
-# Las operaciones de un servicio son pocas y cada petición las mira varias veces. Un fallo no se
-# guarda.
+# Las operaciones de un servicio son pocas y cada petición las mira varias veces. Un fallo
+# no se guarda.
 @lru_cache(maxsize=256)
 def _parse_operation(operation: str) -> RpcOperation:
     assert_not_reserved_domain(operation, "operación")
@@ -85,8 +84,7 @@ def _parse_operation(operation: str) -> RpcOperation:
         if operation != operation.lower():
             porque = (
                 "debe ir todo en minúsculas (NATS distingue mayúsculas, y una errata crea un "
-                "subject al "
-                "que nadie está suscrito, sin error)"
+                "subject al que nadie está suscrito, sin error)"
             )
         elif "*" in operation or ">" in operation:
             porque = "no admite comodines (`*`, `>`): se llama o se atiende una operación concreta"
@@ -95,14 +93,12 @@ def _parse_operation(operation: str) -> RpcOperation:
         else:
             porque = (
                 "la versión mayor es `v` y un entero de 1 a 4 dígitos sin ceros a la izquierda, y "
-                "cada "
-                "token va en kebab-case (letras minúsculas, dígitos y guiones)"
+                "cada token va en kebab-case (letras minúsculas, dígitos y guiones)"
             )
         raise InvalidRpcCallError(
             f"la operación {operation[:90]!r} no es válida: {porque}. El nombre es "
             "`<dominio>.<agregado>.v<major>.<operacion>` (el subject sin `rpc.`), con la operación "
-            "en "
-            "infinitivo: `clientes.cliente.v1.calcular-descuento` (11-request-reply.md §2.2)."
+            "en infinitivo: `clientes.cliente.v1.calcular-descuento` (11-request-reply.md §2.2)."
         )
     domain, aggregate, v, name = operation.split(".")
     return RpcOperation(operation, domain, aggregate, int(v[1:]), name)
@@ -129,8 +125,8 @@ def resolve_rpc_timeout(timeout_ms: object = _MISSING) -> int:
         raise InvalidRpcCallError(
             f"`timeout_ms` debe ser un entero entre {RPC_TIMEOUT_MIN_MS} y {RPC_TIMEOUT_MAX_MS} "
             f"(milisegundos; {RPC_TIMEOUT_DEFAULT_MS} por defecto) y llegó {llego}. No se recorta "
-            f"en "
-            "silencio. El máximo está por debajo del `ack_wait` de 30 s (11-request-reply.md §4.2)."
+            "en silencio. El máximo está por debajo del `ack_wait` de 30 s (11-request-reply.md "
+            "§4.2)."
         )
     return int(timeout_ms)  # type: ignore[arg-type]
 
@@ -173,8 +169,7 @@ def require_object(data: object, what: str) -> dict[str, Any]:
     )
     raise InvalidRpcCallError(
         f"{what} debe ser un objeto JSON en la raíz (ni array ni escalar), para poder añadir "
-        f"campos sin "
-        f"romper el contrato (01-envelope.md §4); llegó {llego}."
+        f"campos sin romper el contrato (01-envelope.md §4); llegó {llego}."
     )
 
 
@@ -399,8 +394,8 @@ def build_rpc_error(
     traceparent: str | None = None,
 ) -> FluxEvent[Any]:
     """
-    `type`, `dataschema` y `internal` son fijos; `data`, en el orden class, code, message,
-    retryAfterMs.
+    `type`, `dataschema` y `internal` son fijos; `data`, en el orden class,
+    code, message, retryAfterMs.
     """
     parse_rpc_operation(request.operation)
     problema = rpc_error_data_problem(error)
@@ -445,8 +440,8 @@ def check_rpc_reply(
     operation: str, request: FluxEvent[Any], raw: bytes
 ) -> tuple[FluxEvent[Any], bool]:
     """
-    El sobre de lo que llegó y si es un error. Lanza `RpcInvalidReplyError` si no es la respuesta a
-    ESTA petición.
+    El sobre de lo que llegó y si es un error. Lanza `RpcInvalidReplyError` si no es la respuesta
+    a ESTA petición.
     """
 
     def invalida(motivo: str, cause: BaseException | None = None) -> RpcInvalidReplyError:
@@ -468,8 +463,7 @@ def check_rpc_reply(
         visto = str(event.causationid)[:80] if event.causationid is not None else "ninguno"
         raise invalida(f"su `causationid` ({visto!r}) no es el `id` de la petición ({request.id})")
     # Única excepción (§4.3, 4): el error de una petición que quien responde no pudo leer no tiene
-    # nada
-    # que heredar; la comprobación del `causationid` sigue en pie y es la que lo atribuye.
+    # nada que heredar; la comprobación del `causationid` sigue en pie y es la que lo atribuye.
     ilegible = es_error and event.tenantid == "system" and event.correlationid == event.id
     if not ilegible:
         if event.correlationid != request.correlationid:

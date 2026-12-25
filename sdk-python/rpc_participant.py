@@ -4,13 +4,12 @@ El participante del SDK de PYTHON en los escenarios de petición/respuesta con S
 (`conformance/interop-rpc.mjs`, casos de `conformance/cases/interop-rpc.json`).
 
 Un proceso que un orquestador gobierna por stdin con UNA línea JSON por orden y que contesta por
-stdout
-con UNA línea `{"id":n,…}` por orden. Mismo protocolo que `sdk-go/cmd/rpc-participant` y
+stdout con UNA línea `{"id":n,…}` por orden. Mismo protocolo que `sdk-go/cmd/rpc-participant` y
 `sdk-rust/examples/rpc_participant.rs`. Habla con el broker solo por la API pública del SDK.
 
 Entorno: FLUX_P_URL, FLUX_P_CA, FLUX_P_SERVICE, FLUX_P_SEED, FLUX_P_TENANT (`acme`), FLUX_P_LABEL
-(el nombre de la instancia en las respuestas) y FLUX_P_SIGNING, JSON opcional
-`{ keyId, privateKey, publicKeys, verify }`.
+(el nombre de la instancia en las respuestas) y FLUX_P_SIGNING, JSON opcional `{ keyId, privateKey,
+publicKeys, verify }`.
 
 `watch` y `state_put` no están: son de la capacidad `state`.
 """
