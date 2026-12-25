@@ -56,6 +56,7 @@ ConsumeOutcome = Literal[
     "ok", "retryable", "permanent", "poison", "invalid_schema", "invalid_signature"
 ]
 DlqReason = Literal["retryable", "permanent", "poison"]
+StateWriteOutcome = Literal["ok", "stale", "conflict", "invalid_schema"]
 
 
 class ConnectionState(IntEnum):
@@ -90,6 +91,9 @@ class MetricsSink(Protocol):
 
     def connection_state(self, state: ConnectionState) -> None: ...
 
+    #: Solo con la capacidad `state` — 08-observability.md §2.4.
+    def state_write(self, contract: str, outcome: StateWriteOutcome) -> None: ...
+
 
 class NoMetrics:
     """No-op. El default: un SDK no debe imponer un backend de métricas."""
@@ -115,6 +119,9 @@ class NoMetrics:
     def connection_state(self, state: ConnectionState) -> None:
         pass
 
+    def state_write(self, contract: str, outcome: StateWriteOutcome) -> None:
+        pass
+
 
 NO_METRICS: Final[MetricsSink] = NoMetrics()
 
@@ -126,6 +133,7 @@ _COUNTERS: Final = (
     "flux_events_consumed_total",
     "flux_events_dlq_total",
     "flux_events_retried_total",
+    "flux_state_writes_total",
 )
 _GAUGES: Final = ("flux_consumer_pending", "flux_connection_state")
 _HISTOGRAM: Final = "flux_event_handler_duration_seconds"
@@ -231,6 +239,9 @@ class InMemoryMetrics:
 
     def consumer_pending(self, subject: str, consumer: str, pending: int) -> None:
         self._set("flux_consumer_pending", {"subject": subject, "consumer": consumer}, pending)
+
+    def state_write(self, contract: str, outcome: StateWriteOutcome) -> None:
+        self._inc("flux_state_writes_total", {"contract": contract, "outcome": outcome})
 
     def connection_state(self, state: ConnectionState) -> None:
         self._set("flux_connection_state", {}, int(state))
