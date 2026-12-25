@@ -127,8 +127,13 @@ def test_llamadas_mal_formadas_en_los_dos_lados():
             await _falla(a.request("rpc." + OP, {}), ReservedDomainError, "RESERVED_DOMAIN")
             await _falla(a.request("state.a.v1.b", {}), ReservedDomainError, "RESERVED_DOMAIN")
             await _falla(a.respond("dlq.a.v1.b", _eco), ReservedDomainError, "RESERVED_DOMAIN")
-            for kwargs in ({"timeout_ms": 0}, {"timeout_ms": 25001}, {"retries": -1},
-                           {"tenant_id": ""}, {"aggregate_id": 7}):
+            for kwargs in (
+                {"timeout_ms": 0},
+                {"timeout_ms": 25001},
+                {"retries": -1},
+                {"tenant_id": ""},
+                {"aggregate_id": 7},
+            ):
                 await _falla(a.request(OP, {}, **kwargs), InvalidRpcCallError, "INVALID_RPC_CALL")
             for data in ([], 3, None, {"x": object()}, {"x": float("nan")}):
                 await _falla(a.request(OP, data), InvalidRpcCallError, "INVALID_RPC_CALL")
@@ -203,8 +208,12 @@ def test_las_instancias_se_reparten_y_dos_servicios_ejecutan_los_dos():
 
             return handler
 
-        async with servidor() as srv, bus(srv, "crm-api") as b1, bus(srv, "crm-api") as b2, \
-                bus(srv) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api") as b1,
+            bus(srv, "crm-api") as b2,
+            bus(srv) as a,
+        ):
             r1 = await b1.respond(OP, quien("uno"))
             await b2.respond(OP, quien("dos"))
             for _ in range(40):
@@ -274,7 +283,11 @@ def test_los_errores_viajan_sin_filtrar_detalles_internos():
         def handler(data, ctx):
             raise errores[data["caso"]]
 
-        async with servidor() as srv, bus(srv, "crm-api", logger=registro.logger) as b, bus(srv) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", logger=registro.logger) as b,
+            bus(srv) as a,
+        ):
             await b.respond(OP, handler)
 
             async def pedir(cual, clase):
@@ -307,7 +320,11 @@ def test_con_datos_confidenciales_el_log_no_lleva_el_texto_del_error():
         def handler(data, ctx):
             raise KeyError("ES12-IBAN")
 
-        async with servidor() as srv, bus(srv, "crm-api", logger=registro.logger) as b, bus(srv) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", logger=registro.logger) as b,
+            bus(srv) as a,
+        ):
             await b.respond(OP, handler)
             await _falla(
                 a.request(OP, {}, classification="confidential"), RpcPermanentError, "UNKNOWN"
@@ -352,9 +369,12 @@ def test_cancelar_a_quien_llama_es_una_cancelacion():
 def test_lo_que_el_handler_devuelve_mal_es_invalid_schema():
     async def caso():
         async def handler(data, ctx):
-            return {"lista": [1], "nada": None, "raro": {"x": object()}, "nan": {"x": float("nan")}}[
-                data["caso"]
-            ]
+            return {
+                "lista": [1],
+                "nada": None,
+                "raro": {"x": object()},
+                "nan": {"x": float("nan")},
+            }[data["caso"]]
 
         async with servidor() as srv, bus(srv, "crm-api") as b, bus(srv) as a:
             await b.respond(OP, handler)
@@ -381,9 +401,7 @@ def test_el_tamano_en_la_peticion_y_en_la_respuesta():
                 "RPC_MESSAGE_TOO_LARGE",
             )
             assert "4096" in str(e) and not ejecutadas
-            await _falla(
-                a.request(OP, {"pide": 5000}), RpcPermanentError, "RPC_MESSAGE_TOO_LARGE"
-            )
+            await _falla(a.request(OP, {"pide": 5000}), RpcPermanentError, "RPC_MESSAGE_TOO_LARGE")
             assert ejecutadas and time.monotonic() - inicio < 2
             assert len((await a.request(OP, {"pide": 3000}))["x"]) == 3000
 
@@ -441,8 +459,11 @@ def test_lo_ilegible_se_contesta_con_su_codigo_y_sin_reply_no_se_ejecuta():
             ejecutadas.append(1)
             return {}
 
-        async with servidor() as srv, bus(srv, "crm-api", on_poison=venenos.append) as b, \
-                crudo(srv) as nc:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", on_poison=venenos.append) as b,
+            crudo(srv) as nc,
+        ):
             await b.respond(OP, handler)
 
             async def pedir(raw):
@@ -506,13 +527,15 @@ def test_l3_en_quien_llama_en_quien_responde_y_en_la_respuesta():
             ejecutadas.append(1)
             return {"total": "secreto-ES12" if data["clienteId"] == "mala" else 3}
 
-        async with servidor() as srv, bus(srv, "crm-api", validation=_l3()) as b, \
-                bus(srv, validation=_l3()) as a, bus(srv, "sin-l3") as c:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", validation=_l3()) as b,
+            bus(srv, validation=_l3()) as a,
+            bus(srv, "sin-l3") as c,
+        ):
             await b.respond(OP, handler)
             assert await a.request(OP, {"clienteId": "cli-1"}) == {"total": 3}
-            e = await _falla(
-                a.request(OP, {"clienteId": 999777}), RpcSchemaError, "INVALID_SCHEMA"
-            )
+            e = await _falla(a.request(OP, {"clienteId": 999777}), RpcSchemaError, "INVALID_SCHEMA")
             assert "quien llama" in str(e) and "999777" not in str(e)
             e = await _falla(
                 c.request(OP, {"clienteId": 999777}), RpcPermanentError, "INVALID_SCHEMA"
@@ -545,8 +568,11 @@ def test_l3_sin_esquema():
     pytest.importorskip("jsonschema")
 
     async def caso():
-        async with servidor() as srv, bus(srv, "crm-api", validation=_l3(con_respuesta=False)) as b, \
-                bus(srv, validation=_l3()) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", validation=_l3(con_respuesta=False)) as b,
+            bus(srv, validation=_l3()) as a,
+        ):
             await _falla(b.respond(OP, _eco), SchemaNotFoundError, "SCHEMA_NOT_FOUND")
             await _falla(
                 a.request("clientes.cliente.v1.otra", {}), SchemaNotFoundError, "SCHEMA_NOT_FOUND"
@@ -560,9 +586,11 @@ def test_l3_en_warn_sigue_y_lo_cuenta():
 
     async def caso():
         ma, mb, registro = InMemoryMetrics(), InMemoryMetrics(), Registro()
-        async with servidor() as srv, \
-                bus(srv, "crm-api", validation=_l3("warn"), metrics=mb, logger=registro.logger) as b, \
-                bus(srv, validation=_l3("warn"), metrics=ma, logger=registro.logger) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", validation=_l3("warn"), metrics=mb, logger=registro.logger) as b,
+            bus(srv, validation=_l3("warn"), metrics=ma, logger=registro.logger) as a,
+        ):
             await b.respond(OP, lambda d, c: {"total": 1})
             assert await a.request(OP, {"clienteId": 999777}) == {"total": 1}
             assert not registro.dice("999777")
@@ -598,9 +626,12 @@ def test_firma_en_los_dos_sentidos_y_peticion_caducada():
     async def caso():
         firmas = _firmas()
         metricas = InMemoryMetrics()
-        async with servidor() as srv, \
-                bus(srv, "crm-api", signing=firmas["crm-api"], metrics=metricas) as b, \
-                bus(srv, signing=firmas["facturacion-api"]) as a, bus(srv, "sin-firma") as c:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", signing=firmas["crm-api"], metrics=metricas) as b,
+            bus(srv, signing=firmas["facturacion-api"]) as a,
+            bus(srv, "sin-firma") as c,
+        ):
             await b.respond(OP, _eco)
             assert await a.request(OP, DATOS) == {"eco": DATOS}
             e = await _falla(c.request(OP, DATOS), RpcPermanentError, "MISSING_SIGNATURE")
@@ -623,10 +654,13 @@ def test_sin_require_no_hay_caducidad_y_una_respuesta_sin_firmar_no_pasa():
 
     async def caso():
         firmas = _firmas()
-        async with servidor() as srv, \
-                bus(srv, "crm-api", signing=replace(firmas["crm-api"], verify="warn")) as b, \
-                bus(srv, signing=replace(firmas["facturacion-api"], verify="off")) as a, \
-                bus(srv, "exigente", signing=firmas["exigente"]) as c, bus(srv, "llano") as d:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", signing=replace(firmas["crm-api"], verify="warn")) as b,
+            bus(srv, signing=replace(firmas["facturacion-api"], verify="off")) as a,
+            bus(srv, "exigente", signing=firmas["exigente"]) as c,
+            bus(srv, "llano") as d,
+        ):
             b._rpc._now = lambda: 0.0
             r = await b.respond(OP, _eco)
             assert await a.request(OP, DATOS) == {"eco": DATOS}
@@ -706,7 +740,11 @@ def test_la_parada_con_plazo_no_se_queda_colgada():
             await soltar.wait()
             return {}
 
-        async with servidor() as srv, bus(srv, "crm-api", logger=registro.logger) as b, bus(srv) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", logger=registro.logger) as b,
+            bus(srv) as a,
+        ):
             r = await b.respond(OP, handler)
             vuelo = asyncio.create_task(a.request(OP, {}, timeout_ms=5000))
             await asyncio.sleep(0.1)
@@ -725,8 +763,11 @@ def test_la_parada_con_plazo_no_se_queda_colgada():
 def test_metricas_de_los_dos_lados():
     async def caso():
         ma, mb = InMemoryMetrics(), InMemoryMetrics()
-        async with servidor() as srv, bus(srv, "crm-api", metrics=mb) as b, \
-                bus(srv, metrics=ma) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", metrics=mb) as b,
+            bus(srv, metrics=ma) as a,
+        ):
             await _falla(a.request(OP, {}), RpcUnavailableError, "RPC_UNAVAILABLE")
             await b.respond(OP, _eco)
             await a.request(OP, {})
@@ -755,8 +796,11 @@ def test_un_sumidero_sin_las_metricas_de_rpc_sigue_valiendo():
 
     async def caso():
         registro = Registro()
-        async with servidor() as srv, \
-                bus(srv, "crm-api", metrics=Viejo(), logger=registro.logger) as b, bus(srv) as a:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", metrics=Viejo(), logger=registro.logger) as b,
+            bus(srv) as a,
+        ):
             await b.respond(OP, _eco)
             assert await a.request(OP, {}) == {"eco": {}}
             assert not registro.dice("rpc_server_request")
@@ -822,10 +866,12 @@ def test_permisos_el_camino_bueno_sin_una_sola_denegacion():
             return handler
 
         async with _entorno() as env:
-            async with env.connect_as("crm-api", validation=l3) as b1, \
-                    env.connect_as("crm-api", validation=l3) as b2, \
-                    env.connect_as("pedidos-api", validation=l3) as pedidos, \
-                    env.connect_as("facturacion-api") as facturacion:
+            async with (
+                env.connect_as("crm-api", validation=l3) as b1,
+                env.connect_as("crm-api", validation=l3) as b2,
+                env.connect_as("pedidos-api", validation=l3) as pedidos,
+                env.connect_as("facturacion-api") as facturacion,
+            ):
                 await b1.respond(CALC, quien("uno"))
                 r2 = await b2.respond(CALC, quien("dos"))
                 for _ in range(20):
@@ -861,9 +907,7 @@ def test_permisos_una_operacion_no_concedida_falla_sin_esperar_al_plazo():
                     assert time.monotonic() - inicio < 2 and f"rpc.{OBTENER}" in str(e)
                     assert e.operation == "publish" and "calls" in str(e)
                 # La conexión sigue sirviendo para lo concedido.
-                await _falla(
-                    pedidos.request(CALC, PEDIDO), RpcUnavailableError, "RPC_UNAVAILABLE"
-                )
+                await _falla(pedidos.request(CALC, PEDIDO), RpcUnavailableError, "RPC_UNAVAILABLE")
 
     correr(caso)
 
@@ -903,7 +947,9 @@ def test_permisos_sin_inbox_privado_no_se_publica_a_ciegas():
         async with _entorno(variantes={"sin-inbox": sin_inbox}) as env:
             async with env.connect_as("crm-api") as b, env.connect_as("sin-inbox") as a:
                 await b.respond(CALC, handler)
-                e = await _falla(a.request(CALC, PEDIDO), PermissionDeniedError, "PERMISSION_DENIED")
+                e = await _falla(
+                    a.request(CALC, PEDIDO), PermissionDeniedError, "PERMISSION_DENIED"
+                )
                 assert e.operation == "subscribe" and "_inbox.pedidos-api." in e.subject.lower()
                 await asyncio.sleep(0.2)
                 antes = len(ejecutadas)
@@ -941,8 +987,10 @@ def test_permisos_sin_allow_responses_quien_llama_agota_el_plazo():
 
         mudo = Variante("crm-api", sin_allow_responses=True)
         async with _entorno(variantes={"mudo": mudo}) as env:
-            async with env.connect_as("mudo", logger=registro.logger) as b, \
-                    env.connect_as("pedidos-api") as a:
+            async with (
+                env.connect_as("mudo", logger=registro.logger) as b,
+                env.connect_as("pedidos-api") as a,
+            ):
                 await b.respond(CALC, handler)
                 await _falla(
                     a.request(CALC, PEDIDO, timeout_ms=500), RpcTimeoutError, "RPC_TIMEOUT"
@@ -1012,8 +1060,11 @@ def test_un_on_poison_o_un_logger_que_lanzan_no_dejan_sin_contestar():
         def on_poison(info):
             raise RuntimeError("callback roto")
 
-        async with servidor() as srv, bus(srv, "crm-api", on_poison=on_poison) as b, \
-                crudo(srv) as nc:
+        async with (
+            servidor() as srv,
+            bus(srv, "crm-api", on_poison=on_poison) as b,
+            crudo(srv) as nc,
+        ):
             await b.respond(OP, _eco)
             r = await nc.request(SUBJECT, b"no es json", timeout=2)
             assert parse_event(r.data).data["code"] == "MALFORMED_JSON"

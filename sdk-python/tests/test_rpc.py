@@ -35,7 +35,9 @@ RAIZ = Path(__file__).resolve().parents[2]
 PROTOCOLO = json.loads((RAIZ / "protocol.json").read_text("utf-8"))
 VECTORES = json.loads((RAIZ / "conformance/harness/vectors.json").read_text("utf-8"))["rpcVectors"]
 CODIGOS = {
-    k: v for k, v in PROTOCOLO["errors"]["codes"].items() if isinstance(v, dict) and v.get("capability") == "rpc"
+    k: v
+    for k, v in PROTOCOLO["errors"]["codes"].items()
+    if isinstance(v, dict) and v.get("capability") == "rpc"
 }
 OP = "clientes.cliente.v1.calcular-descuento"
 AHORA = "2026-08-20T10:41:07.318Z"
@@ -189,7 +191,9 @@ def test_el_acuse_de_un_stream_se_nombra():
 
 def test_el_error_de_una_peticion_ilegible_se_admite():
     p = _peticion()
-    d = _cambiada(_error(p), tenantid="system", correlationid="01924f91-5d11-7a62-8f0d-4e5f6a7b8c91")
+    d = _cambiada(
+        _error(p), tenantid="system", correlationid="01924f91-5d11-7a62-8f0d-4e5f6a7b8c91"
+    )
     assert check_rpc_reply(OP, p, d)[1]
 
 

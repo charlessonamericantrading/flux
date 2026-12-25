@@ -275,7 +275,22 @@ def _familias(uris: Any) -> dict[str, str]:
     return {familia: version[2] for familia, version in altas.items()}
 
 
-def _errores(validador: Any, data: Any) -> list[str]:
+def _sin_valores(e: Any) -> str:
+    """
+    Ruta y regla, SIN el valor que la incumple: el mensaje de `jsonschema` lo cita, y en estado es
+    un
+    dato personal que acabaría en logs y en `dlqerror` — 10-state.md §3.6.
+    """
+    if e.validator == "required":
+        # El nombre que falta sale del esquema, no del dato.
+        faltan = [p for p in e.validator_value if p not in e.instance]
+        return f"no tiene la propiedad obligatoria `{'`, `'.join(faltan)}`"
+    if e.validator in ("additionalProperties", "unevaluatedProperties"):
+        return "lleva propiedades que el esquema no declara"
+    return f"incumple la regla `{e.validator}`"
+
+
+def _errores(validador: Any, data: Any, redact: bool = False) -> list[str]:
     """
     TODOS los errores del payload, ordenados y estables.
 
@@ -284,38 +299,12 @@ def _errores(validador: Any, data: Any) -> list[str]:
     """
     salida = [
         f"{'/' + '/'.join(str(p) for p in e.absolute_path) if e.absolute_path else '(raíz)'} "
-        f"{e.message}"
+        f"{_sin_valores(e) if redact else e.message}"
         for e in validador.iter_errors(data)
     ]
     # Ordenados para que el mismo payload produzca el mismo mensaje en cada ejecución: un
     # mensaje que cambia de orden es un diff inútil en los logs y en los tests.
     return sorted(salida)
-
-
-def _errores_sin_valores(validador: Any, data: Any) -> list[str]:
-    """
-    Como `_errores`, pero solo con rutas y con lo que dice el ESQUEMA: el mensaje de `jsonschema` cita
-    el valor, y el de una petición o una respuesta acaba en logs ajenos (11-request-reply.md §5.2).
-    """
-    salida = []
-    for e in validador.iter_errors(data):
-        ruta = "/" + "/".join(str(p) for p in e.absolute_path) if e.absolute_path else "(raíz)"
-        regla, pide = e.validator, e.validator_value
-        if regla == "required":
-            faltan = [n for n in pide if not isinstance(e.instance, Mapping) or n not in e.instance]
-            motivo = f"le faltan propiedades obligatorias: {', '.join(faltan)}"
-        elif regla == "type":
-            motivo = f"debe ser de tipo {pide if isinstance(pide, str) else ' o '.join(pide)}"
-        elif regla in ("additionalProperties", "unevaluatedProperties"):
-            motivo = "no admite propiedades adicionales"
-        elif regla in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
-                       "minLength", "maxLength", "minItems", "maxItems", "multipleOf",
-                       "pattern", "format"):
-            motivo = f"no cumple `{regla}: {pide}`"
-        else:
-            motivo = f"no cumple `{regla}`"
-        salida.append(f"{ruta} {motivo}")
-    return sorted(set(salida))
 
 
 def create_validator(
@@ -376,7 +365,7 @@ def create_validator(
             return SchemaNotFoundError(subject, event.dataschema)
 
         try:
-            errores = (_errores_sin_valores if redact else _errores)(validador, event.data)
+            errores = _errores(validador, event.data, redact)
         except no_resoluble as cause:
             # Un `$ref` a un esquema que no está en el bundle. NO se sale a la red a
             # buscarlo: se dice qué regenerar (00-protocol.md §5).

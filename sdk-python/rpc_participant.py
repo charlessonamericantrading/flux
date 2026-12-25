@@ -3,7 +3,8 @@
 El participante del SDK de PYTHON en los escenarios de petición/respuesta con SDKs reales
 (`conformance/interop-rpc.mjs`, casos de `conformance/cases/interop-rpc.json`).
 
-Un proceso que un orquestador gobierna por stdin con UNA línea JSON por orden y que contesta por stdout
+Un proceso que un orquestador gobierna por stdin con UNA línea JSON por orden y que contesta por
+stdout
 con UNA línea `{"id":n,…}` por orden. Mismo protocolo que `sdk-go/cmd/rpc-participant` y
 `sdk-rust/examples/rpc_participant.rs`. Habla con el broker solo por la API pública del SDK.
 
