@@ -46,7 +46,8 @@ _LOGGER = logging.getLogger("flux")
 #: contrato y mayor, el MINOR más alto en **modo lector** — 05-compatibility.md §2.
 ValidationUse = Literal["write", "read"]
 
-#: Validador de eventos: `(evento, subject, uso="write") -> None`. Lanza en modo `strict`.
+#: Validador de eventos: `(evento, subject, uso="write", *, redact=False) -> None`.
+#: Lanza en modo `strict`.
 Validator = Callable[..., None]
 
 
@@ -68,6 +69,8 @@ class SchemaBundle:
     subjects: Mapping[str, str] = field(default_factory=dict)
     #: URI → JSON Schema.
     schemas: Mapping[str, Any] = field(default_factory=dict)
+    #: Contrato de estado (`clientes.cliente.v1`) → URI, como `subjects` — 10-state.md §10.
+    state: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> SchemaBundle:
@@ -78,7 +81,11 @@ class SchemaBundle:
         rechazarlas: son documentación del fichero, no del contrato, y añadir una no debe
         romper a los siete SDKs.
         """
-        return cls(subjects=dict(raw.get("subjects") or {}), schemas=dict(raw.get("schemas") or {}))
+        return cls(
+            subjects=dict(raw.get("subjects") or {}),
+            schemas=dict(raw.get("schemas") or {}),
+            state=dict(raw.get("state") or {}),
+        )
 
 
 def load_bundle(path: str | Path) -> SchemaBundle:
@@ -234,7 +241,8 @@ _VALORES = (
 def reader_schema(schema: Any) -> Any:
     """
     El mismo esquema, como lo lee quien puede recibir un MINOR posterior al suyo: acepta las
-    propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo. Todo
+    propiedades que no conoce y, en un enum con `x-extensible-enum`, cualquier valor de su tipo.
+    Todo
     lo demás se exige igual. Recorre por palabras clave: un campo de `data` puede llamarse `enum`.
     """
     if not isinstance(schema, Mapping):
@@ -268,7 +276,22 @@ def _familias(uris: Any) -> dict[str, str]:
     return {familia: version[2] for familia, version in altas.items()}
 
 
-def _errores(validador: Any, data: Any) -> list[str]:
+def _sin_valores(e: Any) -> str:
+    """
+    Ruta y regla, SIN el valor que la incumple: el mensaje de `jsonschema` lo cita, y en estado es
+    un
+    dato personal que acabaría en logs y en `dlqerror` — 10-state.md §3.6.
+    """
+    if e.validator == "required":
+        # El nombre que falta sale del esquema, no del dato.
+        faltan = [p for p in e.validator_value if p not in e.instance]
+        return f"no tiene la propiedad obligatoria `{'`, `'.join(faltan)}`"
+    if e.validator in ("additionalProperties", "unevaluatedProperties"):
+        return "lleva propiedades que el esquema no declara"
+    return f"incumple la regla `{e.validator}`"
+
+
+def _errores(validador: Any, data: Any, redact: bool = False) -> list[str]:
     """
     TODOS los errores del payload, ordenados y estables.
 
@@ -277,7 +300,7 @@ def _errores(validador: Any, data: Any) -> list[str]:
     """
     salida = [
         f"{'/' + '/'.join(str(p) for p in e.absolute_path) if e.absolute_path else '(raíz)'} "
-        f"{e.message}"
+        f"{_sin_valores(e) if redact else e.message}"
         for e in validador.iter_errors(data)
     ]
     # Ordenados para que el mismo payload produzca el mismo mensaje en cada ejecución: un
@@ -330,7 +353,9 @@ def create_validator(
             lectores[alta] = estricto.evolve(schema=reader_schema(options.bundle.schemas[alta]))
         return lectores[alta]
 
-    def validar(event: FluxEvent[Any], subject: str, use: ValidationUse = "write") -> None:
+    def validar(
+        event: FluxEvent[Any], subject: str, use: ValidationUse = "write", *, redact: bool = False
+    ) -> None:
         validador = compilados.get(event.dataschema)
         if validador is None and use == "read":
             validador = lector(event.dataschema)
@@ -341,7 +366,7 @@ def create_validator(
             return
 
         try:
-            errores = _errores(validador, event.data)
+            errores = _errores(validador, event.data, redact)
         except no_resoluble as cause:
             # Un `$ref` a un esquema que no está en el bundle. NO se sale a la red a
             # buscarlo: se dice qué regenerar (00-protocol.md §5).

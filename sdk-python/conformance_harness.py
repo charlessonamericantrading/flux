@@ -18,6 +18,12 @@ from typing import Any
 
 from flux.envelope import FluxEvent, build_event, parse_event, serialize, to_dlq_event
 from flux.signing import Signer, SigningOptions, create_signer, create_verifier
+from flux.state_protocol import (
+    build_state_event,
+    build_state_tombstone,
+    state_subject,
+    to_state_dlq_event,
+)
 
 
 def _construir(e: dict[str, Any]) -> FluxEvent[Any]:
@@ -54,6 +60,31 @@ def _firmante(signing: dict[str, Any]) -> Signer:
 
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
+
+
+def _atributos_de_estado(e: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "contract": e.get("contract"),
+        "tenant_id": e.get("tenantId"),
+        "key": e.get("key"),
+        "id": e.get("id"),
+        "source": e.get("source"),
+        "time": e.get("time"),
+        "correlationid": e.get("correlationid"),
+        "producerversion": e.get("producerversion"),
+        "causationid": e.get("causationid"),
+        "traceparent": e.get("traceparent"),
+        "tracestate": e.get("tracestate"),
+    }
+
+
+def _entrada_de_estado(e: dict[str, Any]) -> FluxEvent[Any]:
+    return build_state_event(
+        **_atributos_de_estado(e),
+        data=e.get("data"),
+        classification=e.get("classification"),
+        dataschema=e.get("dataschema"),
+    )
 
 
 def _ejecutar(entrada: dict[str, Any]) -> dict[str, Any]:
@@ -100,6 +131,38 @@ def _ejecutar(entrada: dict[str, Any]) -> dict[str, Any]:
     if op == "parse":
         parse_event(base64.b64decode(entrada["bytes"]))
         return {"ok": True}
+
+    if op == "state-subject":
+        return {
+            "ok": True,
+            "subject": state_subject(
+                entrada.get("contract"), entrada.get("tenantId"), entrada.get("key")
+            ),
+        }
+
+    if op == "state-build":
+        return {"ok": True, "bytes": _b64(serialize(_entrada_de_estado(entrada)))}
+
+    if op == "state-tombstone":
+        lapida = build_state_tombstone(
+            **_atributos_de_estado(entrada), aggregate_version=entrada.get("aggregateVersion")
+        )
+        return {"ok": True, "bytes": _b64(serialize(lapida))}
+
+    if op == "state-dlq":
+        original = entrada["original"]
+        d = entrada["dlq"]
+        muerto = to_state_dlq_event(
+            _entrada_de_estado(original),
+            key=original["key"],
+            revision=entrada["revision"],
+            reason=d["reason"],
+            attempts=d["attempts"],
+            consumer=d["consumer"],
+            error=d["error"],
+            dlqtime=d["dlqtime"],
+        )
+        return {"ok": True, "bytes": _b64(serialize(muerto))}
 
     return {"ok": False, "code": "UNSUPPORTED_OP", "detail": op}
 

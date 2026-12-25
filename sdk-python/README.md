@@ -107,6 +107,42 @@ await bus.subscribe("pedidos.pedido.v1.creado", handler)
   caso: una sola entrega). El SDK no lo manda solo a un hilo: rompería lo que está atado al hilo
   (una conexión de `sqlite3`, por ejemplo).
 
+## Estado replicado
+
+El valor **actual** de un agregado, que su dueño publica y los demás observan
+([10-state.md](../specification/10-state.md)).
+
+```python
+# El dueño (crm-api). `aggregateVersion` es obligatorio y lo pone el dueño.
+await bus.state.put(
+    "clientes.cliente.v1", "cli-1",
+    {"clienteId": "cli-1", "nombre": nombre, "email": email, "aggregateVersion": 7},
+    tenant_id="acme",
+)
+await bus.state.delete("clientes.cliente.v1", "cli-1", aggregate_version=8, tenant_id="acme")
+
+# El observador (tienda-web): foto completa y después cambios.
+async def copiar(entrada, ctx):
+    if entrada.deleted:
+        await repo.borrar(entrada.tenant_id, entrada.key, entrada.aggregate_version)
+    else:
+        await repo.upsert(entrada.tenant_id, entrada.data)  # … WHERE aggregate_version < $n
+
+await bus.state.watch("clientes.cliente.v1", copiar, on_synced=lambda: listo.set())
+entrada = await bus.state.get("clientes.cliente.v1", "cli-1", tenant_id="acme")  # o None
+```
+
+- `put` y `delete` devuelven `applied` y `outcome` (`ok` o `stale`). `stale` **no es un error**:
+  había una versión igual o posterior. Tres conflictos seguidos son `StateConflictError`.
+- **No hay tenant por defecto**: el de la llamada, el del evento en curso o el de `connect()`.
+  `watch` no mira el evento en curso, y sin tenant observa todos.
+- `data` puede llevar datos personales (el valor es borrable), pero **nunca `restricted`**.
+- Los logs y la DLQ no copian `data` ni el mensaje de una excepción ajena a flux.
+- Sin acuse, el SDK relee la clave hasta saber qué pasó; a los 60 s, `PUBLISH_UNKNOWN`, y repetir
+  el `put` es seguro.
+
+---
+
 ## La entrega, en concreto
 
 - **Lotes a la medida**: 1 al empezar, lo que quepa en ~1 s de handler, 100 como máximo.
@@ -390,6 +426,7 @@ bus = await flux.connect(..., metrics=metrics)
 | `flux_events_retried_total` | Counter | `subject`, `consumer`, `attempt` |
 | `flux_consumer_pending` | Gauge | `subject`, `consumer` |
 | `flux_connection_state` | Gauge | — |
+| `flux_state_writes_total` | Counter | `contract`, `outcome` (`ok`, `stale`, `conflict`, `invalid_schema`) |
 
 - El default es **no-op**: un SDK no debe imponer un backend. `InMemoryMetrics` es una
   comodidad sin dependencias; si ya usas `prometheus_client`, implementa `MetricsSink`
@@ -449,7 +486,7 @@ bus = await flux.connect(..., metrics=metrics)
 
 ## Qué no cumple
 
-- No hay `state` ni `rpc`.
+- No hay `rpc`.
 - `publish()` no admite `external_key`: tras un `PUBLISH_UNKNOWN` no se puede repetir con el mismo `id`.
 - No hay opción `from: "new"` al suscribirse (un durable nuevo creado por el SDK empieza por el principio).
 - Un handler que no cede el control no tiene `WIP` (ver «Consumir»).

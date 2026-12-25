@@ -87,21 +87,24 @@ class PullLoop:
         dispatch: Callable[[Msg, asyncio.Event], Awaitable[Disposition]],
         verify: Callable[[ConsumerConfig], None],
         log: Callable[..., None],
+        matches: Callable[[str], bool] | None = None,
     ) -> None:
         self._nc = nc
         self._js = js
         self._stream = stream
         self._durable = durable
         self._subject = subject
+        #: ¿Es del filtro del durable? Con comodines (estado), la igualdad no basta.
+        self._matches = matches or subject.__eq__
         self._dispatch = dispatch
         self._verify = verify
         self._log = log
         self.stopped = asyncio.Event()
+        #: La primera petición de mensajes ya ha salido: si el broker la deniega, ya puede saberse.
+        self.opened = asyncio.Event()
         self._held: deque[Msg] = deque()
         self._active: Msg | None = None
         self._request: _Request | None = None
-        #: La primera petición ya está escrita: hasta entonces no hay nada que el broker deniegue.
-        self.opened = asyncio.Event()
         self._wake = asyncio.Event()
         self._average: float | None = None
         #: Fallos seguidos sin una petición atendida: es lo que espacia las reaperturas.
@@ -147,7 +150,7 @@ class PullLoop:
         if m.reply.startswith("$JS.ACK."):
             if self.stopped.is_set() or request.closed:
                 await self._give_back(m)  # llegó tarde: que lo tome otro ya y no dentro de 30 s
-            elif m.subject != self._subject:
+            elif not self._matches(m.subject):
                 # El durable se recreó con otro filtro entre dos peticiones: no es de este handler.
                 await self._give_back(m)
                 request.fault = f"llegó un mensaje de {m.subject}, que no es {self._subject}"
