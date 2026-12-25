@@ -20,6 +20,9 @@ __all__ = [
     "PermissionDeniedError",
     "ReservedDomainError",
     "InvalidDataClassificationError",
+    "ConnectionRejectedError",
+    "InvalidCredentialsError",
+    "InvalidTlsOptionsError",
     "is_classified_error",
 ]
 
@@ -213,6 +216,41 @@ class InvalidDataClassificationError(PermanentError):
             code="INVALID_DATACLASSIFICATION",
         )
         self.classification = classification
+
+
+class ConnectionRejectedError(PermanentError):
+    """
+    El broker contestó y rechazó la PRIMERA conexión por algo que esperar no arregla — 04-errors.md §5.3.
+    `reason` es `"auth"` o `"tls"`.
+    """
+
+    def __init__(
+        self, reason: Literal["auth", "tls"], message: str, *, cause: BaseException | None = None
+    ) -> None:
+        super().__init__(message, code="CONNECTION_REJECTED", cause=cause)
+        self.reason = reason
+
+
+class InvalidCredentialsError(PermanentError):
+    """Credenciales mal formadas, y se sabe sin hablar con el broker. Nunca cita su valor."""
+
+    def __init__(self, motivo: str) -> None:
+        super().__init__(
+            f"credenciales inválidas en connect(): {motivo}. Reintentar no lo arregla: corrige lo "
+            f"que se pasa a connect() (06-security.md §2).",
+            code="INVALID_CREDENTIALS",
+        )
+
+
+class InvalidTlsOptionsError(PermanentError):
+    """Opciones TLS mal formadas, y se sabe sin red."""
+
+    def __init__(self, motivo: str) -> None:
+        super().__init__(
+            f"opciones TLS inválidas en connect(): {motivo}. Reintentar no lo arregla: corrige lo "
+            f"que se pasa a connect() (06-security.md §2).",
+            code="INVALID_TLS_OPTIONS",
+        )
 
 
 class PoisonError(FluxError):

@@ -26,6 +26,9 @@ __all__ = [
     "MAX_EVENT_BYTES",
     "RETENTION_SECONDS",
     "RESERVED_DOMAINS",
+    "SERVICE_PATTERN",
+    "InvalidServiceNameError",
+    "assert_service_name",
     "SUBJECT_PATTERN",
     "ParsedSubject",
     "InvalidSubjectError",
@@ -130,6 +133,25 @@ class ParsedSubject:
     aggregate: str
     major: int
     event: str
+
+
+#: `protocol.json` → `naming.service`. Es un token de subject: el inbox privado lo lleva dentro.
+SERVICE_PATTERN: Final = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+class InvalidServiceNameError(ValueError):
+    def __init__(self, service: object) -> None:
+        super().__init__(
+            f"nombre de servicio inválido {str(service)[:70]!r}: debe cumplir "
+            f"^{SERVICE_PATTERN.pattern}$ (minúsculas, cifras y guiones; sin puntos). Alimenta los "
+            f"durables y el inbox `_INBOX.<servicio>` (02-naming.md §4)."
+        )
+        self.service = service
+
+
+def assert_service_name(service: object) -> None:
+    if not isinstance(service, str) or not SERVICE_PATTERN.fullmatch(service):
+        raise InvalidServiceNameError(service)
 
 
 class InvalidSubjectError(ValueError):

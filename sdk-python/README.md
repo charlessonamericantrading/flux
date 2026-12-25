@@ -11,7 +11,7 @@ las piezas de plataforma que no existen igual en Python — todas anotadas más 
 
 ```bash
 pip install -e sdk-python                # requiere Python >= 3.11
-pip install -e "sdk-python[signing]"     # + firma Ed25519 (extensión opcional)
+pip install -e "sdk-python[signing]"     # + firma Ed25519, y las nkeys y `.creds` de producción
 pip install -e "sdk-python[validation]"  # + validación L3 de esquema (opt-in)
 ```
 
@@ -52,6 +52,36 @@ mano, está mal ([01-envelope.md §5](../specification/01-envelope.md)).
 > ⚠️ `aggregate_id` es el atributo `subject` de CloudEvents (`"ped-123"`), **no** el
 > subject de NATS. Son dos cosas distintas con el mismo nombre y confundirlas es el error
 > más frecuente al adoptar CloudEvents sobre NATS.
+
+## Seguridad: conectarse en producción
+
+```python
+bus = await flux.connect(
+    servers="tls://nats.interno:4222",
+    service="pedidos-api",                      # fija el inbox privado `_INBOX.pedidos-api`
+    environment="produccion",
+    version="3.4.1",
+    schema_base_url="https://schemas.internal",
+    credentials=flux.Credentials(creds="/run/secrets/pedidos-api.creds"),
+    tls=flux.TlsOptions(ca_file="/etc/flux/ca.pem"),
+    logger=logging.getLogger("flux"),           # sin él, un `ack` denegado no deja rastro
+)
+```
+
+Las nkeys y los `.creds` necesitan `cryptography`: instala el extra `signing`. No hace falta el paquete `nkeys`.
+
+- **Credenciales**, un solo método: `creds` (ruta; se relee en cada reconexión, así que rotar no exige
+  reiniciar), `creds_content`, `nkey_seed`, `token`, o `user` y `password`. Un campo en `None` es «no dado»:
+  `Credentials(creds=os.environ.get("NATS_CREDS"))` sin la variable conecta sin credenciales, y un broker
+  seguro lo rechaza.
+- **TLS**: `TlsOptions()` lo exige con las CA del sistema; `ca_file` fija la propia y `cert_file` + `key_file`
+  son mTLS. Se verifican certificado y host, y nunca se baja a texto plano.
+- **Primera conexión**: un broker que aún no está se espera sin límite. Lo que no cambia por esperar falla en
+  el acto: `CONNECTION_REJECTED` (`reason` `"auth"` o `"tls"`), `INVALID_CREDENTIALS` o `INVALID_TLS_OPTIONS`.
+- **Permisos**: los streams y los durables los crea `flux provision`, con credenciales de operación; la ACL,
+  `node scripts/gen-acl.mjs`. Falta un recurso y no se puede crear: `NOT_PROVISIONED`. El broker deniega una
+  operación: `PERMISSION_DENIED`, también `subscribe()` sin permiso de pull. Un `ack` denegado solo sale en el
+  `logger`.
 
 ## Consumir
 
@@ -404,6 +434,10 @@ bus = await flux.connect(..., metrics=metrics)
 ## Qué cambia si ya usabas este SDK
 
 - Requiere `nats-py>=2.12`.
+- `connect()` valida el nombre del servicio (`^[a-z0-9]+(-[a-z0-9]+)*$`) y usa el inbox `_INBOX.<servicio>`:
+  una ACL propia debe conceder `_INBOX.<servicio>.>`.
+- `subscribe()` consulta el durable antes de crearlo, y lo crea por `CONSUMER.CREATE.<stream>.<durable>.<filtro>`
+  (antes, `CONSUMER.DURABLE.CREATE`, que ninguna ACL concede).
 - Los streams necesitan `allow_msg_ttl` para publicar `confidential` o `restricted`: en los ya creados,
   `flux provision`. Sin ello, `NOT_PROVISIONED`.
 - El código `SCHEMA_INVALID` pasa a ser `INVALID_SCHEMA`: revisa alertas y paneles.
@@ -415,10 +449,8 @@ bus = await flux.connect(..., metrics=metrics)
 
 ## Qué no cumple
 
-- Solo declara `signing` y L3: no hay `security`, `state` ni `rpc`. Sin `security`, una denegación al
-  **consumir** o al crear un stream sale como el error de `nats-py`, sin `NOT_PROVISIONED` ni el tenant.
+- No hay `state` ni `rpc`.
 - `publish()` no admite `external_key`: tras un `PUBLISH_UNKNOWN` no se puede repetir con el mismo `id`.
-- `publish()` y `subscribe()` no rechazan los dominios reservados (`RESERVED_DOMAIN`).
 - No hay opción `from: "new"` al suscribirse (un durable nuevo creado por el SDK empieza por el principio).
 - Un handler que no cede el control no tiene `WIP` (ver «Consumir»).
 
@@ -439,6 +471,8 @@ lector que venga de Node se sorprendería.
 | `uuid` (paquete) | `flux.protocol.uuid7` | Python < 3.14 no trae `uuid.uuid7()`. Se implementa con la stdlib, con contador en `rand_a` para conservar la monotonía intra-milisegundo de la que depende [01-envelope.md §2.2](../specification/01-envelope.md). |
 | `import { connect } from "@flux/sdk"` | `flux.connect` se resuelve de forma diferida | Así los tests de naming y envelope no necesitan tener `nats-py` instalado. |
 | — | `extract_syscall_code` normaliza el prefijo `WSA` | En Windows `errno.errorcode[10054]` es `WSAECONNRESET`. Sin normalizar, el mismo corte de red sería RETRYABLE en Linux y PERMANENT en Windows. |
+| `nkeys`/`credsAuthenticator` de `@nats-io` | Firmantes propios sobre `cryptography` | El paquete `nkeys` sería otra dependencia: se usan `signature_cb` y `user_jwt_cb`. Para una `nkey_seed` hay que fijar `_public_nkey` (privado). |
+| `waitOnFirstConnect: false` en un bucle | `allow_reconnect=False` solo en la primera conexión | Con `max_reconnect_attempts=-1`, `connect()` de `nats-py` no falla nunca ante un rechazo. |
 | `node:crypto` (sin dependencias) | `cryptography`, extra `[signing]` | La stdlib de Python no trae Ed25519. Es la única pieza de la fase que no sale gratis: se importa de forma diferida, así que un servicio que no firma no la necesita instalada. |
 | `ajv/dist/2020`, dependencia opcional | `jsonschema>=4.18`, extra `[validation]` | Mismo trato: L3 es opt-in, así que su coste también. Node elige el build 2020-12 a mano; aquí se elige el validador leyendo el `$schema` de cada esquema, que resiste mejor a que alguien añada un esquema con otro draft. Los `$ref` se resuelven contra un `Registry` construido con el bundle entero, sin `retrieve` de red. |
 | `SchemaValidationError extends Error` | `SchemaValidationError(PermanentError)` | En Node la clasificación PERMANENT al consumir depende de la política del clasificador para errores desconocidos; aquí la declara el propio error. Un evento que nunca podrá validar no debe gastar reintentos antes de llegar a la DLQ ([00-protocol.md §5](../specification/00-protocol.md)). |
@@ -492,7 +526,8 @@ python -m pytest sdk-python/tests -q
 ```
 
 Las `test_broker_*` arrancan un `nats-server` por prueba: `NATS_SERVER=/ruta FLUX_REQUIRE_BROKER=1`
-(puertos en `FLUX_TEST_PORTS`, por defecto `9400-9499`); sin binario se saltan. Las demás no lo necesitan. Varios casos leen `protocol.json` directamente, de modo que una
+(puertos en `FLUX_TEST_PORTS`, por defecto `9400-9499`); sin binario se saltan. Las de seguridad (`tests/secure.py`)
+necesitan además `node`, `(cd cli && npm install)` y `cryptography`. Las demás no lo necesitan. Varios casos leen `protocol.json` directamente, de modo que una
 divergencia entre el SDK y el contrato falla en CI en vez de en producción — incluidos los
 **nombres y etiquetas de las siete métricas**, que son contrato.
 
@@ -506,6 +541,7 @@ divergencia entre el SDK y el contrato falla en CI en vez de en producción — 
 | `test_client_l3.py` | Que `publish()` **no publica** lo que no valida, y que el `dataschema` sale del bundle |
 | `test_broker_entrega.py` | Lotes, `WIP`, reapertura, parada, métricas y `ack` que fallan |
 | `test_broker_publicar.py`, `test_broker_parar.py` | Publicar sin dudas; estado de la conexión y `close()` |
+| `test_security.py`, `test_broker_security.py` | Credenciales, TLS, primera conexión, permisos generados por `gen-acl.mjs` e inbox privado |
 | `test_broker_dlq.py`, `test_broker_sensibles.py`, `test_broker_lector.py` | DLQ, `Nats-TTL`, modo lector |
 | `test_consumer_pending.py` | Las dos fuentes de `flux_consumer_pending` y que un fallo del sondeo no mata el bucle |
 

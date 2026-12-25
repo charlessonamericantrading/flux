@@ -71,7 +71,8 @@ def test_contra_un_broker_real():
             for subject, permitida in (("permitido", True), ("PROHIBIDO.Y", False)):
                 antes = time.monotonic()
                 await nc.subscribe(subject)
-                await nc.flush()
+                await nc.flush()  # saca el SUB: el PING de este puede ir por delante
+                await nc.flush()  # la barrera
                 if permitida:
                     hub.check("subscribe", subject, antes)
                 else:
