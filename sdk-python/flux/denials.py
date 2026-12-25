@@ -123,8 +123,9 @@ class DenialHub:
         self, operation: Operation, subject: str, since: float, *, hint: str | None = None
     ) -> None:
         """
-        Lanza si se ha denegado desde `since`. Tras un `await nc.flush()` es determinista: `nats-py`
-        espera al `error_cb` antes de leer el PONG, y el broker contesta en orden.
+        Lanza si se ha denegado desde `since`. Es determinista tras DOS `await nc.flush()`: `nats-py`
+        espera al `error_cb` antes de leer el PONG, pero escribe el `PING` por delante de lo que aún
+        tiene en el búfer, así que con uno solo el PONG puede adelantar al `-ERR`.
         """
         if self.seen(operation, subject, since):
             raise PermissionDeniedError(self._service, operation, subject, hint=hint)
