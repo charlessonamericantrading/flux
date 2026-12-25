@@ -40,9 +40,18 @@ const args = process.argv.slice(2);
 const flag = (f) => args.includes(f);
 const opt = (f) => (args.includes(f) ? args[args.indexOf(f) + 1] : undefined);
 
-if (flag("--ayuda") || flag("-h")) {
+if (flag("--ayuda") || flag("--help") || flag("-h")) {
   console.log(`uso: node bench/run.mjs [--rapido] [--escenario a,b,c] [--reps N] [--reintentos N] [--salida F] [--datos F] [--solo-informe] [--preparar]\nVer bench/README.md.`);
   process.exit(0);
+}
+
+// Una opción mal escrita NO empieza a medir: la corrida completa dura más de una hora y sobrescribe los datos publicados.
+const CON_VALOR = ["--escenario", "--reps", "--reintentos", "--salida", "--datos"];
+const SIN_VALOR = ["--rapido", "--solo-informe", "--preparar"];
+const desconocida = args.find((a, i) => !SIN_VALOR.includes(a) && !CON_VALOR.includes(a) && !CON_VALOR.includes(args[i - 1]));
+if (desconocida !== undefined) {
+  console.error(`opción desconocida: ${desconocida}. Las que hay: ${[...SIN_VALOR, ...CON_VALOR].join(" ")}`);
+  process.exit(2);
 }
 
 // ─── --preparar: instalar lo que falta ───────────────────────────────────────
