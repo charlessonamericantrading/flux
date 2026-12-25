@@ -1215,6 +1215,10 @@ export function natsOptionsFor(options: ConnectOptions): ConnectionOptions {
     reconnectJitterTLS: 1000,
     // Inbox PRIVADO, siempre y no configurable: ver inboxPrefixFor().
     inboxPrefix,
+    // Sin esto la librería construye DOS errores con su traza por cada petición (y uno por cada publicación), por si falla:
+    // era el 31 % de la CPU de quien llama (A-329). El fallo llega igual —mismo tipo y misma `cause`—, y el error de flux que
+    // lo envuelve se crea al fallar, con la traza `async` de quien llamó.
+    noAsyncTraces: true,
     ...(authenticator && { authenticator }),
     ...(tls && { tls }),
   };

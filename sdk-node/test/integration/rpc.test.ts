@@ -319,6 +319,22 @@ describeBroker("SDK Node: petición/respuesta bajo ACL exacta", () => {
     assert.ok(performance.now() - t0 < 100, "con una suscripción a `rpc.clientes.>` el servicio habría tenido interés y esto habría agotado su timeout");
   });
 
+  test("un fallo y un timeout señalan la línea de quien llamó, sin que la librería prepare una traza por petición (A-329)", async () => {
+    const crm = await abrir("crm-api");
+    await crm.respond(OBTENER, () => new Promise((r) => setTimeout(() => r({ clienteId: "cli-1", nombre: "Ana", email: "a@b.c" }), 300)));
+    const llama = await abrir("facturacion-api");
+    const miFuncionDeNegocio = async (op: string, datos: object) => {
+      await llama.request(op, datos, { timeoutMs: 80 });
+    };
+    for (const [op, datos, code] of [[OP, PETICION, "RPC_UNAVAILABLE"], [OBTENER, { clienteId: "cli-1" }, "RPC_TIMEOUT"]] as const) {
+      await assert.rejects(miFuncionDeNegocio(op, datos), (e: Error & { code?: string }) => {
+        assert.equal(e.code, code);
+        assert.match(e.stack ?? "", /miFuncionDeNegocio/);
+        return true;
+      });
+    }
+  });
+
   // ══════════════════════════════════════════════════════════════════════════
   // El sobre en el cable
   // ══════════════════════════════════════════════════════════════════════════

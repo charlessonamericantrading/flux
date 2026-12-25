@@ -28,6 +28,8 @@ export function canonicalTime(texto: unknown): string | null {
   if (mo < 1 || mo > 12) return null;
   if (d < 1 || d > (mo === 2 && bisiesto(y) ? 29 : DIAS[mo - 1])) return null;
   if (h > 23 || mi > 59 || s > 59) return null;
+  // Ya es canónico, que es lo normal: lo escribió un SDK. Reconstruirlo daría el mismo texto y cuesta dos `Date` por evento.
+  if (texto.length === 24 && texto[10] === "T" && texto[23] === "Z") return texto;
   const ms = Number(`${m[7] ?? ""}000`.slice(0, 3));
   let desfaseMin = 0;
   if (m[8] !== undefined) {
