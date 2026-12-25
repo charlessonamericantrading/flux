@@ -19,8 +19,9 @@ from flux.context import context_from_event, current_context, use_context  # noq
 from flux.envelope import parse_event  # noqa: E402
 from flux.errors import (  # noqa: E402
     PermanentError,
-    RetryableError,
+    PermissionDeniedError,
     ReservedDomainError,
+    RetryableError,
 )
 from flux.metrics import InMemoryMetrics  # noqa: E402
 from flux.rpc import RpcSchemaError  # noqa: E402
@@ -779,5 +780,242 @@ def test_el_contexto_del_handler_es_el_de_la_peticion():
         contexto, evento = visto[0]
         assert contexto.correlationid == "corr-9" == evento.correlationid
         assert evento.causationid == padre.id and evento.tenantid == "acme"
+
+    correr(caso)
+
+
+# ─── con los permisos que genera gen-acl.mjs ─────────────────────────────────
+
+CALC = "clientes.cliente.v1.calcular-descuento"
+OBTENER = "clientes.cliente.v1.obtener"
+PEDIDO = {"clienteId": "cli-1", "totalCents": 9990, "moneda": "EUR"}
+DESCUENTO = {"descuentoCents": 500, "moneda": "EUR"}
+
+
+def _entorno(**opciones):
+    pytest.importorskip("cryptography")
+    from secure import entorno
+
+    return entorno(provisionar=False, **opciones)
+
+
+def _validacion():
+    pytest.importorskip("jsonschema")
+    from pathlib import Path
+
+    from flux.validation import load_bundle
+
+    ruta = Path(__file__).resolve().parents[2] / "schemas" / "bundle.json"
+    return ValidationOptions(mode="strict", bundle=load_bundle(str(ruta)))
+
+
+def test_permisos_el_camino_bueno_sin_una_sola_denegacion():
+    async def caso():
+        l3 = _validacion()
+        atendidas = {"uno": 0, "dos": 0}
+
+        def quien(nombre):
+            async def handler(data, ctx):
+                atendidas[nombre] += 1
+                return DESCUENTO
+
+            return handler
+
+        async with _entorno() as env:
+            async with env.connect_as("crm-api", validation=l3) as b1, \
+                    env.connect_as("crm-api", validation=l3) as b2, \
+                    env.connect_as("pedidos-api", validation=l3) as pedidos, \
+                    env.connect_as("facturacion-api") as facturacion:
+                await b1.respond(CALC, quien("uno"))
+                r2 = await b2.respond(CALC, quien("dos"))
+                for _ in range(20):
+                    assert await pedidos.request(CALC, PEDIDO) == DESCUENTO
+                assert min(atendidas.values()) > 0 and sum(atendidas.values()) == 20
+                # Concedida y sin nadie que la atienda: `no responders`, no un permiso.
+                await _falla(
+                    facturacion.request(OBTENER, {"clienteId": "c"}),
+                    RpcUnavailableError,
+                    "RPC_UNAVAILABLE",
+                )
+                await r2.stop()
+                antes = atendidas["dos"]
+                for _ in range(5):
+                    await pedidos.request(CALC, PEDIDO)
+                assert atendidas["dos"] == antes
+            assert env.denegaciones() == []
+
+    correr(caso)
+
+
+def test_permisos_una_operacion_no_concedida_falla_sin_esperar_al_plazo():
+    async def caso():
+        async with _entorno() as env:
+            async with env.connect_as("pedidos-api") as pedidos:
+                for _ in range(2):
+                    inicio = time.monotonic()
+                    e = await _falla(
+                        pedidos.request(OBTENER, {"clienteId": "c"}),
+                        PermissionDeniedError,
+                        "PERMISSION_DENIED",
+                    )
+                    assert time.monotonic() - inicio < 2 and f"rpc.{OBTENER}" in str(e)
+                    assert e.operation == "publish" and "calls" in str(e)
+                # La conexión sigue sirviendo para lo concedido.
+                await _falla(
+                    pedidos.request(CALC, PEDIDO), RpcUnavailableError, "RPC_UNAVAILABLE"
+                )
+
+    correr(caso)
+
+
+def test_permisos_una_denegada_no_tumba_a_las_que_van_a_la_vez():
+    async def caso():
+        async def lento(data, ctx):
+            await asyncio.sleep(0.3)
+            return DESCUENTO
+
+        async with _entorno() as env:
+            async with env.connect_as("crm-api") as b, env.connect_as("pedidos-api") as pedidos:
+                await b.respond(CALC, lento)
+                buena = asyncio.create_task(pedidos.request(CALC, PEDIDO))
+                await asyncio.sleep(0.05)
+                await _falla(
+                    pedidos.request(OBTENER, {"clienteId": "c"}),
+                    PermissionDeniedError,
+                    "PERMISSION_DENIED",
+                )
+                assert await buena == DESCUENTO
+
+    correr(caso)
+
+
+def test_permisos_sin_inbox_privado_no_se_publica_a_ciegas():
+    from secure import Variante
+
+    async def caso():
+        ejecutadas = []
+
+        def handler(data, ctx):
+            ejecutadas.append(1)
+            return DESCUENTO
+
+        sin_inbox = Variante("pedidos-api", suscribe=["_INBOX.otro.>"])
+        async with _entorno(variantes={"sin-inbox": sin_inbox}) as env:
+            async with env.connect_as("crm-api") as b, env.connect_as("sin-inbox") as a:
+                await b.respond(CALC, handler)
+                e = await _falla(a.request(CALC, PEDIDO), PermissionDeniedError, "PERMISSION_DENIED")
+                assert e.operation == "subscribe" and "_inbox.pedidos-api." in e.subject.lower()
+                await asyncio.sleep(0.2)
+                antes = len(ejecutadas)
+                await _falla(a.request(CALC, PEDIDO), PermissionDeniedError, "PERMISSION_DENIED")
+                await asyncio.sleep(0.2)
+                assert len(ejecutadas) == antes  # la segunda ni se publica
+
+    correr(caso)
+
+
+def test_permisos_un_dueno_sin_suscripcion_se_entera_al_registrar():
+    from secure import Variante
+
+    async def caso():
+        sin_sub = Variante("crm-api", quitar=("rpc.clientes.>",))
+        async with _entorno(variantes={"sin-sub": sin_sub}) as env:
+            async with env.connect_as("sin-sub") as b, env.connect_as("pedidos-api") as a:
+                e = await _falla(b.respond(CALC, _eco), PermissionDeniedError, "PERMISSION_DENIED")
+                assert e.operation == "subscribe" and "owns" in str(e)
+                await _falla(a.request(CALC, PEDIDO), RpcUnavailableError, "RPC_UNAVAILABLE")
+
+    correr(caso)
+
+
+def test_permisos_sin_allow_responses_quien_llama_agota_el_plazo():
+    from secure import Variante
+
+    async def caso():
+        registro = Registro()
+        ejecutadas = []
+
+        def handler(data, ctx):
+            ejecutadas.append(1)
+            return DESCUENTO
+
+        mudo = Variante("crm-api", sin_allow_responses=True)
+        async with _entorno(variantes={"mudo": mudo}) as env:
+            async with env.connect_as("mudo", logger=registro.logger) as b, \
+                    env.connect_as("pedidos-api") as a:
+                await b.respond(CALC, handler)
+                await _falla(
+                    a.request(CALC, PEDIDO, timeout_ms=500), RpcTimeoutError, "RPC_TIMEOUT"
+                )
+                assert ejecutadas and env.denegaciones()
+                # Quien responde se entera por el log, con la causa.
+                await until(lambda: registro.dice("sin `allow_responses`"))
+
+    correr(caso)
+
+
+def test_permisos_parada_con_peticiones_en_marcha():
+    async def caso():
+        empezadas = []
+
+        async def lento(data, ctx):
+            empezadas.append(1)
+            await asyncio.sleep(0.3)
+            return DESCUENTO
+
+        async with _entorno() as env:
+            async with env.connect_as("crm-api") as b, env.connect_as("pedidos-api") as a:
+                await b.respond(CALC, lento)
+                vuelos = [asyncio.create_task(a.request(CALC, PEDIDO)) for _ in range(5)]
+                await until(lambda: len(empezadas) == 5)
+                await b.close()
+                assert await asyncio.gather(*vuelos) == [DESCUENTO] * 5
+                await _falla(a.request(CALC, PEDIDO), RpcUnavailableError, "RPC_UNAVAILABLE")
+            assert env.denegaciones() == []
+
+    correr(caso)
+
+
+def test_si_quien_responde_muere_con_la_peticion_es_un_timeout_y_luego_no_hay_nadie():
+    async def caso():
+        empezada = asyncio.Event()
+
+        async def handler(data, ctx):
+            empezada.set()
+            await asyncio.sleep(1)
+            return {}
+
+        async with servidor() as srv, bus(srv, "crm-api") as b, bus(srv) as a:
+            await b.respond(OP, handler)
+            vuelo = asyncio.create_task(a.request(OP, {}, timeout_ms=800))
+            await empezada.wait()
+            await b._nc.close()  # sin drenar: como un proceso que muere
+            await _falla(vuelo, RpcTimeoutError, "RPC_TIMEOUT")
+            await _falla(a.request(OP, {}), RpcUnavailableError, "RPC_UNAVAILABLE")
+
+    correr(caso)
+
+
+def test_un_stream_sin_acuse_sobre_rpc_esconde_que_no_hay_nadie():
+    async def caso():
+        async with servidor() as srv, bus(srv) as a, crudo(srv) as nc:
+            await nc.jetstream().add_stream(
+                StreamConfig(name="MUDO", subjects=["rpc.>"], no_ack=True)
+            )
+            await _falla(a.request(OP, {}, timeout_ms=200), RpcTimeoutError, "RPC_TIMEOUT")
+
+    correr(caso)
+
+
+def test_un_on_poison_o_un_logger_que_lanzan_no_dejan_sin_contestar():
+    async def caso():
+        def on_poison(info):
+            raise RuntimeError("callback roto")
+
+        async with servidor() as srv, bus(srv, "crm-api", on_poison=on_poison) as b, \
+                crudo(srv) as nc:
+            await b.respond(OP, _eco)
+            r = await nc.request(SUBJECT, b"no es json", timeout=2)
+            assert parse_event(r.data).data["code"] == "MALFORMED_JSON"
 
     correr(caso)

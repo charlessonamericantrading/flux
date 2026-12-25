@@ -10,7 +10,7 @@ Medido con `nats-py` 2.17 contra nats-server 2.14.5:
 - `nc.request` a un subject denegado agota su plazo: la denegación solo llega al `error_cb`. Por eso el
   aviso cancela la tarea que espera la respuesta (ver `_on_denial`).
 - `no responders` llega como `NoRespondersError` en ~1 ms: `headers` y `no_responders` van en CONNECT.
-- Una suscripción denegada no lanza: el aviso ya está tras un `flush()`.
+- Una suscripción denegada no lanza: el aviso ya está tras DOS `flush()` (con uno, por TLS, no).
 - `sub.drain()` espera a lo que ya viaja y a que el callback termine, no a las tareas que este lanzó.
 """
 
@@ -601,7 +601,9 @@ class RpcClient:
                 pending_msgs_limit=max_pending,
                 pending_bytes_limit=RPC_MAX_PENDING_BYTES,
             )
-            # Una suscripción denegada no lanza: el `-ERR` llega antes que el PONG.
+            # Una suscripción denegada no lanza: el `-ERR` llega antes que el PONG. DOS veces, como en
+            # `pull.py`: `nats-py` escribe el PING directo al socket y puede adelantar al SUB encolado.
+            await bus._nc.flush()
             await bus._nc.flush()
             bus._denials.check(
                 "subscribe",
