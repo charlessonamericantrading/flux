@@ -105,8 +105,6 @@ class PullLoop:
         self._held: deque[Msg] = deque()
         self._active: Msg | None = None
         self._request: _Request | None = None
-        #: La primera petición ya está escrita: hasta entonces no hay nada que el broker deniegue.
-        self.opened = asyncio.Event()
         self._wake = asyncio.Event()
         self._average: float | None = None
         #: Fallos seguidos sin una petición atendida: es lo que espacia las reaperturas.

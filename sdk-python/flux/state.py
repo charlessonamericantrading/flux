@@ -19,13 +19,9 @@ from nats.js.api import (
     AckPolicy,
     ConsumerConfig,
     DeliverPolicy,
-    DiscardPolicy,
     ReplayPolicy,
-    RetentionPolicy,
-    StorageType,
-    StreamConfig,
 )
-from nats.js.errors import APIError, NoStreamResponseError, NotFoundError
+from nats.js.errors import APIError, NoStreamResponseError
 
 from . import publish
 from .client import ConsumerConfigMismatchError, DlqInfo, PoisonInfo, _run_handler
@@ -96,7 +92,6 @@ _PUBLISH_TIMEOUT_S: Final = 5.0
 #: Cada cuánto se vuelve a preguntar si un `watch` está al día, hasta que lo está.
 _SYNC_POLL_S: float = 2.0
 _STORE_FAILED: Final = 10077
-_STREAM_NOT_FOUND: Final = 10059
 _SIGNATURE_CODES: Final = frozenset(
     {"MISSING_SIGNATURE", "UNKNOWN_SIGNING_KEY", "INVALID_SIGNATURE", "SIGNING_KEY_MISMATCH"}
 )
@@ -577,8 +572,17 @@ class StateClient:
                     [("deliver_policy", requested.deliver_policy, config.deliver_policy)],
                 )
 
-        info = await self._ensure_consumer(stream, durable, requested)
-        verify(info.config)
+        note = ""
+        if tenant is not None:
+            note = (
+                f' Es el durable del tenant "{tenant}": se declara en `watches[].tenants` del '
+                f"manifiesto (06-security.md §3.8)."
+            )
+        verify(await bus._ensure_consumer(stream, requested, note))
+        # No hace falta `STREAM.INFO` del estado, que listaría todas las claves.
+        info = await bus._denials.guard_publish(
+            bus._js.consumer_info(stream, durable), f"$JS.API.CONSUMER.INFO.{stream}.{durable}"
+        )
 
         partes = filtro.split(".")
         loop = PullLoop(
@@ -619,18 +623,11 @@ class StateClient:
         if info.num_pending == 0 and info.num_ack_pending == 0:
             w.sync.nothing_pending()
 
-        pull = f"$JS.API.CONSUMER.MSG.NEXT.{stream}.{durable}"
         since = time.monotonic()
         bus._loops.add(loop)
         loop.start()
         try:
-            # Una petición de mensajes denegada no lanza: el `watch` quedaría mudo y parecería sano.
-            await asyncio.wait_for(loop.opened.wait(), publish.CONNECT_WAIT_S)
-            await bus._nc.flush()
-            bus._denials.check("publish", pull, since)
-        except (asyncio.TimeoutError, TimeoutError, nats.errors.Error) as e:
-            # Sin conexión no se sabe: el bucle seguirá intentándolo.
-            bus._log("warning", "[flux] no se pudo comprobar el pull de %s: %s", durable, e)
+            await bus._ensure_pull_allowed(loop, stream, durable, since, note)
         except BaseException:
             await stop()
             raise
@@ -841,46 +838,6 @@ class StateClient:
             subject,
         )
 
-    async def _ensure_consumer(self, stream: str, durable: str, requested: ConsumerConfig) -> Any:
-        """
-        Toma el durable si existe y, solo si no, lo crea (desarrollo). No hace falta
-        `STREAM.INFO` del estado, que lista todas las claves: `CONSUMER.INFO` ya distingue «no hay
-        consumidor» de «no hay stream».
-        """
-        bus = self._bus
-        info_api = f"$JS.API.CONSUMER.INFO.{stream}.{durable}"
-
-        async def info() -> Any:
-            return await bus._denials.guard_publish(
-                bus._js.consumer_info(stream, durable), info_api
-            )
-
-        try:
-            return await info()
-        except NotFoundError as e:
-            if e.err_code == _STREAM_NOT_FOUND:
-                raise self._not_provisioned(stream, info_api) from e
-        create_api = f"$JS.API.CONSUMER.CREATE.{stream}.{durable}.{requested.filter_subject}"
-        try:
-            return await bus._denials.guard_publish(
-                bus._js.add_consumer(stream, config=requested), create_api
-            )
-        except PermissionDeniedError as e:
-            raise NotProvisionedError(
-                f'el consumidor durable "{durable}" de "{stream}" no existe y "{bus._opts.service}" '
-                f'no puede crearlo (denegado "{create_api}"). Aprovisiónalo con `flux provision`; '
-                f"con un durable por tenant, el tenant va en `watches` del manifiesto "
-                f"(04-errors.md §5).",
-                cause=e,
-            ) from e
-        except APIError:
-            # Otra instancia pudo crearlo entre la pregunta y la creación.
-            try:
-                return await info()
-            except NotFoundError:
-                pass
-            raise
-
     async def _ensure_dlq(self, domain: str) -> None:
         """
         `DLQ_<DOM>` debe capturar `dlq.state.<dom>.>`. Ampliar uno existente es cosa de
@@ -890,44 +847,22 @@ class StateClient:
         name = dlq_stream_name(domain)
         if name in self._dlq_checked:
             return
-        try:
-            info = await bus._denials.guard_publish(
-                bus._js.stream_info(name), f"$JS.API.STREAM.INFO.{name}"
+        await bus._add_stream_if_absent(
+            name,
+            [f"dlq.{domain}.>", f"dlq.state.{domain}.>"],
+            max_age=seconds(STREAM_DEFAULTS.dlq_max_age_ms),
+        )
+        info = await bus._js.stream_info(name)
+        sample = f"dlq.state.{domain}.x.v1"
+        if not any(_captures(s, sample) for s in info.config.subjects or []):
+            bus._log(
+                "warning",
+                '[flux] %s no captura "dlq.state.%s.>": una entrada de estado que muera no se '
+                "podrá guardar. Lo amplía `flux provision` y lo audita `flux doctor` "
+                "(10-state.md §6).",
+                name,
+                domain,
             )
-            sample = f"dlq.state.{domain}.x.v1"
-            if not any(_captures(s, sample) for s in info.config.subjects or []):
-                bus._log(
-                    "warning",
-                    '[flux] %s no captura "dlq.state.%s.>": una entrada de estado que muera no se '
-                    "podrá guardar. Lo amplía `flux provision` y lo audita `flux doctor` "
-                    "(10-state.md §6).",
-                    name,
-                    domain,
-                )
-        except NotFoundError:
-            api = f"$JS.API.STREAM.CREATE.{name}"
-            try:
-                await bus._denials.guard_publish(
-                    bus._js.add_stream(
-                        config=StreamConfig(
-                            name=name,
-                            subjects=[f"dlq.{domain}.>", f"dlq.state.{domain}.>"],
-                            storage=StorageType.FILE,
-                            retention=RetentionPolicy.LIMITS,
-                            discard=DiscardPolicy.OLD,
-                            max_age=seconds(STREAM_DEFAULTS.dlq_max_age_ms),
-                            # La comparten los eventos muertos, que sí caducan por mensaje.
-                            allow_msg_ttl=True,
-                        )
-                    ),
-                    api,
-                )
-            except PermissionDeniedError as e:
-                raise NotProvisionedError(
-                    f'el stream "{name}" no existe y "{bus._opts.service}" no puede crearlo '
-                    f'(denegado "{api}"). Aprovisiónalo con `flux provision` (04-errors.md §5).',
-                    cause=e,
-                ) from e
         self._dlq_checked.add(name)
 
     # ─── tenant, esquema y errores ────────────────────────────────────────────
