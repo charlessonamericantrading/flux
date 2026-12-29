@@ -56,6 +56,7 @@ from flux import (
 # `context_from_event` es interno al SDK (el de Node tampoco lo exporta en index.ts),
 # pero se testea porque es donde se decide que el `id` entrante pasa a ser el
 # `causationid` saliente.
+from flux import ReservedDomainError
 from flux.context import context_from_event
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -111,6 +112,13 @@ class TestSubject:
         # 02-naming.md §1: el tope de 4 dígitos es el de protocol.json; v10000 no es un subject.
         assert parse_subject("pedidos.pedido.v9999.creado").major == 9999
         assert not is_valid_subject("pedidos.pedido.v10000.creado")
+
+    @pytest.mark.parametrize("dominio", PROTOCOL["naming"]["reservedDomains"]["names"])
+    def test_rechaza_los_dominios_reservados_antes_que_la_forma(self, dominio):
+        for subject in (f"{dominio}.pedido.v1.creado", f"{dominio}.pedidos.pedido.v1.creado"):
+            with pytest.raises(ReservedDomainError) as e:
+                parse_subject(subject)
+            assert e.value.code == "RESERVED_DOMAIN"
 
     def test_las_mayusculas_dan_un_mensaje_sobre_el_subject_fantasma(self):
         # El mensaje importa: NATS acepta el publish sin error y el evento simplemente

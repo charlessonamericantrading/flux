@@ -56,6 +56,7 @@ public class ProtocolTests
     [InlineData("pedidos.pedido_x.v1.creado")]   // guion bajo prohibido
     [InlineData("pedidos..v1.creado")]           // token vacío
     [InlineData("pedidos.pedido.v1.-creado")]    // kebab mal formado
+    [InlineData("pedidos.pedido.v1.creado\n")]
     public void ParseSubjectRechazaFormatosInvalidos(string subject)
     {
         Assert.Throws<InvalidSubjectException>(() => Protocol.ParseSubject(subject));

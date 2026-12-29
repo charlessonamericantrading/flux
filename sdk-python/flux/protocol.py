@@ -14,7 +14,9 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
+
+from .errors import ReservedDomainError
 
 __all__ = [
     "CONSUMER_DEFAULTS",
@@ -23,10 +25,15 @@ __all__ = [
     "MAX_MESSAGE_BYTES",
     "MAX_EVENT_BYTES",
     "RETENTION_SECONDS",
+    "RESERVED_DOMAINS",
+    "SERVICE_PATTERN",
+    "InvalidServiceNameError",
+    "assert_service_name",
     "SUBJECT_PATTERN",
     "ParsedSubject",
     "InvalidSubjectError",
     "seconds",
+    "assert_not_reserved_domain",
     "parse_subject",
     "is_valid_subject",
     "subject_to_type",
@@ -128,6 +135,25 @@ class ParsedSubject:
     event: str
 
 
+#: `protocol.json` → `naming.service`. Es un token de subject: el inbox privado lo lleva dentro.
+SERVICE_PATTERN: Final = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+class InvalidServiceNameError(ValueError):
+    def __init__(self, service: object) -> None:
+        super().__init__(
+            f"nombre de servicio inválido {str(service)[:70]!r}: debe cumplir "
+            f"^{SERVICE_PATTERN.pattern}$ (minúsculas, cifras y guiones; sin puntos). Alimenta los "
+            f"durables y el inbox `_INBOX.<servicio>` (02-naming.md §4)."
+        )
+        self.service = service
+
+
+def assert_service_name(service: object) -> None:
+    if not isinstance(service, str) or not SERVICE_PATTERN.fullmatch(service):
+        raise InvalidServiceNameError(service)
+
+
 class InvalidSubjectError(ValueError):
     def __init__(self, subject: str, reason: str) -> None:
         super().__init__(f'subject inválido "{subject}": {reason}')
@@ -135,8 +161,23 @@ class InvalidSubjectError(ValueError):
         self.reason = reason
 
 
+#: Espacios de nombres del protocolo: un dominio que se llame igual colisiona con ellos en el broker —
+#: 10-state.md §2.7.
+RESERVED_DOMAINS: Final = ("dlq", "state", "rpc", "system")
+
+
+def assert_not_reserved_domain(
+    name: str, what: Literal["subject", "contrato", "operación"] = "subject"
+) -> None:
+    """Se comprueba ANTES que la forma: «debe tener cuatro tokens» no diría qué pasa de verdad."""
+    domain = name.split(".", 1)[0]
+    if domain in RESERVED_DOMAINS:
+        raise ReservedDomainError(domain, what)
+
+
 def parse_subject(subject: str) -> ParsedSubject:
     """Valida y descompone un subject de NATS. Lanza `InvalidSubjectError` si no cumple."""
+    assert_not_reserved_domain(subject)
     if subject != subject.lower():
         # Se comprueba antes que el patrón para dar un mensaje útil: los subjects de NATS
         # son case-sensitive y una mayúscula crea un subject fantasma SIN ningún error.
@@ -145,7 +186,7 @@ def parse_subject(subject: str) -> ParsedSubject:
             "debe ir todo en minúsculas — NATS es case-sensitive y una mayúscula crea "
             "un subject al que nadie está suscrito, sin producir error",
         )
-    if not SUBJECT_PATTERN.match(subject):
+    if not SUBJECT_PATTERN.fullmatch(subject):  # `match` + `$` aceptaría un salto de línea al final
         n = len(subject.split("."))
         raise InvalidSubjectError(
             subject,
@@ -164,7 +205,7 @@ def is_valid_subject(subject: str) -> bool:
     try:
         parse_subject(subject)
         return True
-    except InvalidSubjectError:
+    except (InvalidSubjectError, ReservedDomainError):
         return False
 
 

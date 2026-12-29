@@ -26,7 +26,7 @@
         "maxDigits": 4,
         "max": 9999,
         "leadingZeros": false,
-        "$comment": "La version mayor son de 1 a 4 digitos: v1...v9999 (02-naming.md §1). Sin tope, Node escribia `v100000000000000000000` en el type (el numero pasaba por `Number`) y Rust rechazaba lo que no cupiese en un `u32`: el mismo subject, dos veredictos. Cada patron de este fichero que lleva la version (subject, type, estado, operacion, ACL) lleva el tope `[1-9][0-9]{0,3}`; check-protocol-json.mjs lo comprueba en todos. Los ejemplos `valid`/`invalid` de abajo NO incluyen v10000; cada SDK lo prueba en su propio test (`v9999` se acepta, `v99999` y `v10000` se rechazan). Los siete SDKs llevan el tope en su patron de subject (Python, Go, Java, .NET y PHP solo ahi: el resto de lo decidido al medir Node contra Rust esta pendiente en esos cinco, Fase 6)."
+        "$comment": "La version mayor son de 1 a 4 digitos: v1...v9999 (02-naming.md §1). Sin tope, Node escribia `v100000000000000000000` en el type (el numero pasaba por `Number`) y Rust rechazaba lo que no cupiese en un `u32`: el mismo subject, dos veredictos. Cada patron de este fichero que lleva la version (subject, type, estado, operacion, ACL) lleva el tope `[1-9][0-9]{0,3}`; check-protocol-json.mjs lo comprueba en todos. Los ejemplos `valid`/`invalid` de abajo NO incluyen v10000; cada SDK lo prueba en su propio test (`v9999` se acepta, `v99999` y `v10000` se rechazan). Los siete SDKs llevan el tope; conformance/ajustes.mjs comprueba en los siete el resto de lo decidido al medir Node contra Rust."
       },
       "valid": [
         "pedidos.pedido.v1.creado",
@@ -35,7 +35,8 @@
       "invalid": [
         "pedidos.crear-pedido",
         "Pedidos.Pedido.V1.Creado",
-        "pedidos.pedido.v1.creado.retry"
+        "pedidos.pedido.v1.creado.retry",
+        "pedidos.pedido.v1.creado\n"
       ]
     },
     "type": {
@@ -529,7 +530,7 @@
     },
     "codePattern": "^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$",
     "codes": {
-      "$comment": "Codigos de error ESTABLES de las capacidades opcionales (specification/04-errors.md §5). El codigo agrupa el panel (flux_events_dlq_total{code}) y encabeza dlqerror, asi que la aplicacion NO puede sustituirlo. Cada uno declara su capacidad: scripts/check-sdk-codes.mjs comprueba que todo SDK que la declara (capabilities.sdks) lo contiene en su codigo. Los codigos de la firma estan en signing.poisonCodes. Los tres con phase=connect son los de connect() (04-errors.md §5.3, security.sdk.firstConnect.stableCodes): los dos SDKs que declaran security los emiten, y todos son PERMANENT. Los siete codigos de la capacidad state (specification/04-errors.md §6) son una lista CERRADA: un caso que no encaje en ninguno es un hueco de la spec, no un codigo nuevo que cada SDK inventa. Los SEIS codigos de la capacidad rpc (specification/04-errors.md §7) son una lista CERRADA: un caso que no encaje en ninguno es un hueco de la spec, no un codigo nuevo que cada SDK inventa. Los que un SDK de rpc REUTILIZA sin definirlos aqui: INVALID_SCHEMA, RESERVED_DOMAIN, PERMISSION_DENIED, INVALID_DATACLASSIFICATION, los de la firma (signing.poisonCodes) y los del sobre (01-envelope.md §3.1).",
+      "$comment": "Codigos de error ESTABLES de las capacidades opcionales (specification/04-errors.md §5). El codigo agrupa el panel (flux_events_dlq_total{code}) y encabeza dlqerror, asi que la aplicacion NO puede sustituirlo. Cada uno declara su capacidad: scripts/check-sdk-codes.mjs comprueba que todo SDK que la declara (capabilities.sdks) lo contiene en su codigo. Los codigos de la firma estan en signing.poisonCodes. Los tres con phase=connect son los de connect() (04-errors.md §5.3, security.sdk.firstConnect.stableCodes): los emite todo SDK que declara security, y todos son PERMANENT. Los siete codigos de la capacidad state (specification/04-errors.md §6) son una lista CERRADA: un caso que no encaje en ninguno es un hueco de la spec, no un codigo nuevo que cada SDK inventa. Los SEIS codigos de la capacidad rpc (specification/04-errors.md §7) son una lista CERRADA: un caso que no encaje en ninguno es un hueco de la spec, no un codigo nuevo que cada SDK inventa. Los que un SDK de rpc REUTILIZA sin definirlos aqui: INVALID_SCHEMA, RESERVED_DOMAIN, PERMISSION_DENIED, INVALID_DATACLASSIFICATION, los de la firma (signing.poisonCodes) y los del sobre (01-envelope.md §3.1).",
       "NOT_PROVISIONED": {
         "class": "permanent",
         "capability": "security",
@@ -754,7 +755,7 @@
         "emittedWhen": "un subject o un contrato usa un dominio de naming.reservedDomains",
         "failsBeforeNetwork": true,
         "appliesToEverySdk": true,
-        "$commentScope": "El rechazo en publish() lo exige la Fase 6 a los siete SDKs; hoy solo lo comprueba check-sdk-codes.mjs en quien declara `state`, porque el codigo cuelga de esa capacidad.",
+        "$commentScope": "publish() lo rechaza en los siete SDKs. check-sdk-codes.mjs lo comprueba en quien declara `state`, porque el codigo cuelga de esa capacidad.",
         "messageMustName": [
           "domain",
           "reserved-list"
@@ -1334,8 +1335,26 @@
       },
       "python": {
         "capabilities": [
-          "signing"
-        ]
+          "signing",
+          "security",
+          "state",
+          "rpc"
+        ],
+        "evidence": {
+          "security": [
+            "sdk-python/tests/test_broker_security.py",
+            "sdk-python/tests/test_security.py"
+          ],
+          "state": [
+            "sdk-python/tests/test_broker_state.py",
+            "sdk-python/tests/test_broker_state_semantics.py",
+            "sdk-python/tests/test_state.py"
+          ],
+          "rpc": [
+            "sdk-python/tests/test_broker_rpc.py",
+            "sdk-python/tests/test_rpc.py"
+          ]
+        }
       },
       "go": {
         "capabilities": [
@@ -1451,7 +1470,7 @@
         }
       }
     },
-    "$commentSdks": "Todos menos Python declaran `security`, `state` y `rpc`: Python usa el inbox por defecto y no acepta CA propia (plan v1.1, fase 6), no replica estado y no hace ni atiende peticiones (en el job `cross-sdk` sus vectores de estado y de rpc salen N/A). `signing` la declaran los siete: los siete tienen su arnes en conformance/harnesses.json y el job `cross-sdk` compara sus operaciones sign y verify byte a byte."
+    "$commentSdks": "Los siete declaran `signing`, `security`, `state` y `rpc`. Los siete tienen su arnes en conformance/harnesses.json y el job `cross-sdk` compara sus operaciones sign y verify byte a byte."
   },
   "outOfScopeV1": [
     "sagas",

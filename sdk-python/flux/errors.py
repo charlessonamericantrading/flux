@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 __all__ = [
     "ErrorClass",
@@ -18,6 +18,11 @@ __all__ = [
     "PoisonError",
     "NotProvisionedError",
     "PermissionDeniedError",
+    "ReservedDomainError",
+    "InvalidDataClassificationError",
+    "ConnectionRejectedError",
+    "InvalidCredentialsError",
+    "InvalidTlsOptionsError",
     "is_classified_error",
 ]
 
@@ -73,6 +78,8 @@ class Classification:
     #: sabemos transitorios (ECONNRESET, HTTP 503), que deben conservar sus 6 intentos.
     #: Ver 04-errors.md §2.1.
     max_attempts: int | None = None
+    #: `False` si ninguna regla lo reconoció y manda la política de lo desconocido.
+    recognized: bool = True
 
 
 class FluxError(Exception):
@@ -142,10 +149,110 @@ class NotProvisionedError(PermanentError):
 
 
 class PermissionDeniedError(PermanentError):
-    """El broker deniega la operación por permisos — 04-errors.md §5. El código es fijo."""
+    """
+    El broker denegó una operación por permisos — 04-errors.md §5. Reintentar da la misma denegación. El
+    código es fijo.
+    """
 
-    def __init__(self, message: str, *, cause: BaseException | None = None) -> None:
-        super().__init__(message, code="PERMISSION_DENIED", cause=cause)
+    def __init__(
+        self,
+        service: str,
+        operation: Literal["publish", "subscribe"],
+        subject: str,
+        *,
+        hint: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        accion = "publicar en" if operation == "publish" else "suscribirse a"
+        if hint is None:
+            hint = (
+                "Es un permiso de JetStream y se concede exacto por durable: genera la ACL con "
+                "`node scripts/gen-acl.mjs`."
+                if subject.upper().startswith("$JS.")
+                else "Revisa la ACL del servicio."
+            )
+        super().__init__(
+            f'el broker denegó {accion} "{subject}" a "{service}": su ACL no concede ese permiso. '
+            f"{hint} (06-security.md §3)",
+            code="PERMISSION_DENIED",
+            cause=cause,
+        )
+        self.service = service
+        self.operation = operation
+        self.subject = subject
+
+
+class ReservedDomainError(PermanentError):
+    """Un subject, un contrato o una operación usa un dominio del protocolo — 10-state.md §2.7."""
+
+    def __init__(self, domain: str, what: Literal["subject", "contrato", "operación"]) -> None:
+        texto = (
+            f'el dominio "{domain}" está reservado al protocolo (reservados: dlq, state, rpc, system) y '
+            f"no puede usarse en {'una' if what == 'operación' else 'un'} {what}. Elige otro dominio "
+            f"(10-state.md §2.7)."
+        )
+        if what == "operación" and domain == "rpc":
+            texto += (
+                " Si lo que escribiste es el subject de NATS (`rpc.clientes.cliente.v1.obtener`), quita el "
+                "prefijo `rpc.`: lo pone el SDK (11-request-reply.md §2.2)."
+            )
+        super().__init__(texto, code="RESERVED_DOMAIN")
+        self.domain = domain
+        self.what = what
+
+
+class InvalidDataClassificationError(PermanentError):
+    """
+    La clasificación que da quien llama no vale: fuera del enum o, en estado, `restricted`. Es PERMANENT; en
+    un mensaje que LLEGA, el mismo código es POISON.
+    """
+
+    def __init__(self, classification: object, scope: Literal["estado", "rpc"]) -> None:
+        super().__init__(
+            f"la clasificación {str(classification)[:70]!r} no es válida: public, internal, confidential o "
+            f"restricted (01-envelope.md §3.1)."
+            if scope == "rpc"
+            else f"la clasificación {str(classification)[:70]!r} no se admite en estado: solo public, "
+            f"internal o confidential. `restricted` caduca a las 24 h y no cabe en un almacén que no "
+            f"caduca (10-state.md §7).",
+            code="INVALID_DATACLASSIFICATION",
+        )
+        self.classification = classification
+
+
+class ConnectionRejectedError(PermanentError):
+    """
+    El broker contestó y rechazó la PRIMERA conexión por algo que esperar no arregla — 04-errors.md §5.3.
+    `reason` es `"auth"` o `"tls"`.
+    """
+
+    def __init__(
+        self, reason: Literal["auth", "tls"], message: str, *, cause: BaseException | None = None
+    ) -> None:
+        super().__init__(message, code="CONNECTION_REJECTED", cause=cause)
+        self.reason = reason
+
+
+class InvalidCredentialsError(PermanentError):
+    """Credenciales mal formadas, y se sabe sin hablar con el broker. Nunca cita su valor."""
+
+    def __init__(self, motivo: str) -> None:
+        super().__init__(
+            f"credenciales inválidas en connect(): {motivo}. Reintentar no lo arregla: corrige lo "
+            f"que se pasa a connect() (06-security.md §2).",
+            code="INVALID_CREDENTIALS",
+        )
+
+
+class InvalidTlsOptionsError(PermanentError):
+    """Opciones TLS mal formadas, y se sabe sin red."""
+
+    def __init__(self, motivo: str) -> None:
+        super().__init__(
+            f"opciones TLS inválidas en connect(): {motivo}. Reintentar no lo arregla: corrige lo "
+            f"que se pasa a connect() (06-security.md §2).",
+            code="INVALID_TLS_OPTIONS",
+        )
 
 
 class PoisonError(FluxError):

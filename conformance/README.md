@@ -177,8 +177,8 @@ S21 a S29 miden el broker con clientes en bruto. Lo que importa de verdad es que
 se ve con ellos conectados: lo que se mide es lo que el SDK hace con SU conexión (qué suscripciones abre, qué permisos usa, cuánto
 tarda en decir `no responders`). Por eso el vocabulario gana una operación, `sdk_script`
 ([`security/sdk-escenario.mjs`](security/sdk-escenario.mjs)): lanza **cada instancia como un proceso** con un SDK real —
-[`security/participante-node.mjs`](security/participante-node.mjs) y [`sdk-rust/examples/rpc_participant.rs`](../sdk-rust/examples/rpc_participant.rs),
-que hablan el **mismo protocolo** por stdin/stdout y solo usan la API pública del SDK—, con la nkey de un servicio del manifiesto (o de
+[`security/participante-node.mjs`](security/participante-node.mjs), [`sdk-rust/examples/rpc_participant.rs`](../sdk-rust/examples/rpc_participant.rs),
+[`sdk-go/cmd/rpc-participant`](../sdk-go/cmd/rpc-participant) y [`sdk-python/rpc_participant.py`](../sdk-python/rpc_participant.py), que hablan el **mismo protocolo** por stdin/stdout y solo usan la API pública del SDK—, con la nkey de un servicio del manifiesto (o de
 una **variante** suya con un permiso de menos), y les da órdenes en el orden de un guion. Cada paso del guion compara lo que el agente
 contestó, más lo que el orquestador mira por su cuenta —las violaciones de permiso que el `nats-server` anotó (`serverViolations`) y las
 suscripciones reales de cada conexión por su puerto de monitorización (`broker_subs`, `/connz`)—, con su `expect`.
@@ -192,26 +192,26 @@ suscripciones reales de cada conexión por su puerto de monitorización (`broker
   suscripción de la conexión casa con el `reply`: el buzón único de la librería. Se mide, no se lee.
 - **S34 (Node)**: `allow_responses { max: 1 }` con un responder «tramposo» (su conexión publica dos veces cada respuesta): la segunda se
   deniega y el SDK lo registra. Solo Node: el SDK de Rust no expone la conexión.
-- **I1 a I5** ([`interop-rpc.mjs`](interop-rpc.mjs)): el SDK de Node llama a Rust y al revés (y los dos de control: cada caso con `matrix`
-  se expande en cuatro) —el sobre, los tenants distintos, el `aggregateId`, el UTF-8; los errores `retryable` y `permanent` con su `code`; lo
+- **I1 a I5** ([`interop-rpc.mjs`](interop-rpc.mjs)): Node, Rust, Go y Python se llaman entre sí (y cada uno a sí mismo, de control: cada caso con
+  `matrix` se expande en dieciséis) —el sobre, los tenants distintos, el `aggregateId`, el UTF-8; los errores `retryable` y `permanent` con su `code`; lo
   desconocido con un mensaje genérico; la respuesta que no cabe; la firma `require` y sus tres códigos; la parada ordenada; y que un
   reintento reutiliza el `id`—. Comparte el entorno con la suite de seguridad ([`security/entorno.mjs`](security/entorno.mjs)): los mismos
   permisos generados, no una ACL escrita a mano.
 
 ```bash
 (cd conformance && npm install) && (cd cli && npm install) && (cd sdk-node && npm install && npm run build)
-NATS_SERVER=/ruta/a/nats-server node conformance/interop-rpc.mjs            # 5 casos × 4 combinaciones (~30 s)
+NATS_SERVER=/ruta/a/nats-server node conformance/interop-rpc.mjs            # 5 casos × 16 combinaciones
 node conformance/interop-rpc.mjs --only "I2[node→rust]" -v                   # una combinación, con lo observado
 node conformance/security.mjs --only S30,S31,S32,S33,S34 -v
-node conformance/security/mutantes-sdk.mjs                                   # 11 mutantes de SDK: los casos DEBEN fallar con cada uno
+node conformance/security/mutantes-sdk.mjs                                   # 19 mutantes de SDK: los casos DEBEN fallar con cada uno
 node conformance/security/mutantes-sdk.mjs --no-rust                         # sin los que compilan Rust (~1 min cada uno)
 node conformance/security/mutantes.mjs --sdk                                 # un GENERADOR estropeado también debe romper S30 y S34
 ```
 
-`mutantes-sdk.mjs` es el equivalente de `mutantes.mjs` para el **SDK**: copia `sdk-node/dist` (o `sdk-rust`) a un temporal, le aplica UN
-cambio de texto —que abra una suscripción `_INBOX.<servicio>.>` en `connect()`, en el pull o en el `watch` (A-101), una respuesta que no hereda
+`mutantes-sdk.mjs` es el equivalente de `mutantes.mjs` para el **SDK**: copia `sdk-node/dist` (o `sdk-rust`, `sdk-go` o
+`sdk-python`) a un temporal, le aplica UN cambio de texto —que abra una suscripción `_INBOX.<servicio>.>` en `connect()`, en el pull o en el `watch` (A-101), una respuesta que no hereda
 el tenant, el texto de una excepción desconocida reenviado, un reintento con otro `id`, un responder que no verifica la firma— y ejecuta los
-casos con `FLUX_SDK_NODE_DIST` / `FLUX_SDK_RUST_DIR` apuntando a la copia. Cada mutante declara los casos que DEBEN fallar (y que solo
+casos con `FLUX_SDK_NODE_DIST` / `FLUX_SDK_RUST_DIR` / `FLUX_SDK_GO_DIR` / `FLUX_SDK_PYTHON_DIR` apuntando a la copia. Cada mutante declara los casos que DEBEN fallar (y que solo
 fallan los suyos: el del pull no rompe el `watch`), y antes se comprueba que sin mutar pasan.
 
 `scripts/verify-acl.mjs` **se queda**: no es redundante con esta suite. Verifica el generador (sus
@@ -282,7 +282,7 @@ de límites, UTF-8 literal, versión, orden de validación (§3.6) y un **contro
 bytes). Reglas del runner:
 
 - Las operaciones de estado se ejecutan **solo en los SDKs que declaran `state`** en `protocol.json` →
-  `capabilities` (hoy, todos menos Python). Para los demás imprime **`N/A: no declara state`** en el resumen y
+  `capabilities` (hoy, los siete). Para uno que no la declare imprime **`N/A: no declara state`** en el resumen y
   una `–` en cada fila: nunca un salto silencioso.
 - Un SDK que **declara** `state` y no tiene la operación en su arnés **falla** (`UNSUPPORTED_OP`), y también
   si no tiene arnés registrado.
@@ -293,7 +293,7 @@ bytes). Reglas del runner:
 operaciones `rpc-request`, `rpc-reply`, `rpc-error`, `rpc-operation` y `rpc-timeout`: con los **cuatro ejemplos de §3.5**
 (su SHA-256 y su longitud), los 20 vectores de operación y los 14 de timeout de
 [`cross-sdk-rpc-envelope.json`](cases/cross-sdk-rpc-envelope.json), y 62 más (`rpcVectors` en `vectors.json`).
-Las mismas reglas, con `rpc` en lugar de `state`: la ejecuta **quien la declara** (hoy, todos menos Python), los demás salen
+Las mismas reglas, con `rpc` en lugar de `state`: la ejecuta **quien la declara** (hoy, los siete), los demás salen
 **`N/A: no declara rpc`**, y quien la declara y no la cumple **falla**. El runner además **aborta** si la spec
 (§3.5), el caso, los vectores y `protocol.json` → `rpc` dejan de decir lo mismo.
 

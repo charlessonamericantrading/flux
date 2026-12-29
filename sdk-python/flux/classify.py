@@ -242,6 +242,7 @@ def create_classifier(
             error_class=unknown_class,
             code=syscall or "UNKNOWN",
             max_attempts=unknown_budget,
+            recognized=False,
         )
 
     return classify

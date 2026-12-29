@@ -274,7 +274,7 @@ fuente es `protocol.json`.
 | **declara** la capacidad y **no tiene arnés registrado** (o figura en `pending`) | **FALLO**, aunque se ejecute con `--only` que lo excluya: sin arnés no hay evidencia |
 | **no declara** la capacidad | no la ejecuta, la marca `–` en la tabla e imprime **`N/A: no declara state`** (o `rpc`) en el resumen. No es un fallo; tampoco es un salto silencioso |
 
-Hoy declaran `state` y `rpc` todos menos Python, que sale `N/A` en las dos.
+Hoy declaran `state` y `rpc` los siete.
 
 `--exigir state,rpc` añade lo que un «N/A» verde no demuestra: **falla** si ningún SDK de los activos ejecutó esa
 capacidad (porque `protocol.json` dejó de declararla, o porque un `--only` dejó fuera a quien la declara). CI lo
@@ -331,7 +331,7 @@ con un dominio reservado: `states` no es `state`, `State` no lo es y es una oper
 
 **`ajustesVectors`** (93) fijan lo decidido en «Ajustes». Son de **cualquier** operación de estado o de petición/respuesta (`state-*`,
 `rpc-*`: la operación manda, no la capacidad) y los ejecuta **`conformance/ajustes.mjs`**, un runner aparte de `cross-sdk.mjs`, para los SDKs de
-`ajustesSdks` (hoy todos menos Python). Dicen qué esperan como los de estado (`sha256`, `expectSubject`, `expect`, `differsFrom`) y los que coinciden con
+`ajustesSdks` (los siete). Dicen qué esperan como los de estado (`sha256`, `expectSubject`, `expect`, `differsFrom`) y los que coinciden con
 la spec llevan **su** SHA-256. Un vector con **`dataTexto`** quiere que `data` llegue como **texto crudo** (con espacios, escapes
 o una clave repetida: lo que un objeto JSON no puede expresar): el runner lo inyecta sin reserializar.
 
@@ -363,7 +363,7 @@ node conformance/cross-sdk.mjs --only node,rust --mutant rust-rpc-un-byte   # DE
 | `rust-tenant-cambiado` | (b) Rust intercambia los tenants `acme` y `globex` | **falla**: bytes y subjects distintos (`"tenantid":"acme"` ≠ `"globex"`) |
 | `rust-ignora-tenant` | (b) Rust escribe siempre `acme`, vaya el tenant que vaya | **falla**, y el **control** `state-put-control-tenant` lo dice por sí solo: «los bytes son IGUALES a los de `state-put-minimo`» |
 | `rust-sin-state-subject` | (c) Rust declara `state` y su arnés no implementa `state-subject` | **falla**: `declara state … pero su arnés no implementa state-subject (UNSUPPORTED_OP)` |
-| `python-declara-state` | (c) Python pasa a declarar `state` sin ninguna de las cuatro operaciones | **falla**: todos sus vectores de estado dan `UNSUPPORTED_OP` en el arnés **real** |
+| `python-sin-state` | (c) Python declara `state` y su arnés no implementa **ninguna** de las cuatro operaciones | **falla**: todos sus vectores de estado dan `UNSUPPORTED_OP` |
 | `rust-sin-arnes-registrado` | (c) Rust declara `state` y `rpc` y su arnés desaparece de `harnesses.json` | **falla**: sin arnés no hay evidencia (una vez por capacidad) |
 | `rust-no-declara-state` | (d) Rust deja de declarar `state` | **pasa** (exit 0) e imprime `N/A: no declara state — rust` |
 | `rust-rpc-un-byte` | (a) el arnés de Rust devuelve los bytes de **rpc** con un byte cambiado | **falla**: los 4 ejemplos de la spec (SHA-256) y todos los demás vectores de bytes |
@@ -371,7 +371,7 @@ node conformance/cross-sdk.mjs --only node,rust --mutant rust-rpc-un-byte   # DE
 | `rust-rpc-dominio-reservado-aceptado` | (f) Rust **no rechaza** un dominio reservado: construye el subject o el sobre | **falla**: los vectores `RESERVED_DOMAIN` de `rpc-operation` y de `rpc-request` |
 | `rust-rpc-correlationid-de-la-peticion` | (g) Rust escribe en la respuesta y en el error el `id` de la petición como `correlationid` | **falla** en `rpc-reply-hereda-correlationid` y `rpc-error-hereda-correlationid`, y en **ninguno más**: los ejemplos de la spec no lo detectan (allí el `correlationid` y el `id` valen lo mismo) |
 | `rust-sin-rpc-operation` | (c) Rust declara `rpc` y su arnés no implementa `rpc-operation` | **falla**: `declara rpc … pero su arnés no implementa rpc-operation (UNSUPPORTED_OP)` |
-| `python-declara-rpc` | (c) Python pasa a declarar `rpc` sin ninguna de las cinco operaciones | **falla**: todos sus vectores de rpc dan `UNSUPPORTED_OP` en el arnés **real** |
+| `python-sin-rpc` | (c) Python declara `rpc` y su arnés no implementa **ninguna** de las cinco operaciones | **falla**: todos sus vectores de rpc dan `UNSUPPORTED_OP` |
 | `rust-no-declara-rpc` | (d) Rust deja de declarar `rpc` | **pasa** (exit 0) e imprime `N/A: no declara rpc — rust` |
 
 CI los ejecuta todos (`.github/workflows/spec.yml`, job `cross-sdk`): los que **deben fallar** y los que
@@ -385,7 +385,7 @@ Explorando los arneses de Node y de Rust con **361 entradas** fuera de los vecto
 abajo) aparecieron **157** salidas distintas. Cada una se clasificó: **(a)** un SDK incumple la spec → se arregla; **(b)** la
 spec calla o es ambigua → se decide, se escribe en la spec y `protocol.json`, y se arreglan los dos; **(c)** es una diferencia
 de lenguaje que ningún SDK puede evitar → se documenta como norma («Lo que no se admite»). Lo decidido tiene su vector en
-`ajustesVectors` (93 vectores), que ejecuta `node conformance/ajustes.mjs` para los SDKs de `ajustesSdks` —hoy todos menos Python— y que **pasan idénticos**:
+`ajustesVectors` (93 vectores), que ejecuta `node conformance/ajustes.mjs` para los SDKs de `ajustesSdks` —los siete— y que **pasan idénticos**:
 
 | Entrada | Node antes | Rust antes | Decisión | Ahora | Spec |
 |---|---|---|---|---|---|
@@ -418,10 +418,8 @@ alineado todavía: lo comprueban los tests unitarios de Node (`sdk-node/test/aju
 
 ### Qué SDKs llevan lo decidido
 
-`ajustesSdks` es hoy **todos menos Python** (y `flux call` para §4.3.4 y la versión mayor). Python no declara `state` ni `rpc`,
-y estos vectores son de esas operaciones: lleva el **tope de 1 a 4 dígitos de la versión mayor en su patrón de subject**
-(`SUBJECT_PATTERN`), con un caso `v99999` rechazado y `v9999` aceptado en su test de unidad. Al declararlas, se añade a
-`ajustesSdks`.
+**Los siete** (`ajustesSdks`), y `flux call` para §4.3.4 y la versión mayor. Un SDK nuevo se añade a `ajustesSdks` al declarar
+`state` y `rpc`: estos vectores son de esas operaciones.
 
 ### Lo que no se admite
 

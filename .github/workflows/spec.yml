@@ -246,8 +246,12 @@ jobs:
           GOBIN="$PWD/bin" go install github.com/nats-io/nats-server/v2@v2.14.5
           echo "NATS_SERVER=$PWD/bin/nats-server" >> "$GITHUB_ENV"
       # Los participantes de Rust (`--example rpc_participant --features signing`) y de Go (`go build ./cmd/rpc-participant`) los compila el
-      # propio runner.
+      # propio runner. El de Python (`sdk-python/rpc_participant.py`) solo necesita el SDK instalado.
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -e "sdk-python[signing]"
       - run: npm install --no-audit --no-fund
         working-directory: conformance
       - run: npm install --no-audit --no-fund
@@ -264,7 +268,7 @@ jobs:
       # Una prueba que solo se ha visto en verde no demuestra nada: se estropea el SDK a propósito —que abra una suscripción a su
       # inbox por la conexión con la que pide (A-101: `RPC_UNAVAILABLE` pasa a ser un timeout) en `connect()`, en el pull o en el
       # `watch`; una respuesta que no hereda el tenant; que reenvíe el texto de una excepción desconocida; un reintento con otro
-      # `id`; un responder que no verifica la firma— y los casos DEBEN fallar con cada uno de los 15 mutantes (11 de Node y Rust y 4 de Go). Sin mutar, pasan.
+      # `id`; un responder que no verifica la firma— y los casos DEBEN fallar con cada uno de los 19 mutantes (11 de Node y Rust, 4 de Go y 4 de Python). Sin mutar, pasan.
       - name: Los casos detectan un SDK estropeado (deben FALLAR)
         env:
           FLUX_REQUIRE_BROKER: '1'
@@ -633,13 +637,24 @@ jobs:
   # que nadie ejecutó hasta días después, porque el CI solo corría Node.
 
   sdk-python:
-    name: SDK Python — tests
+    name: SDK Python — tests y NATS real con los permisos que genera gen-acl.mjs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # Las pruebas de seguridad montan los permisos que genera `scripts/gen-acl.mjs` y `flux provision` (CLI de Node), y las de
+      # estado intercambian claves con el SDK de Node.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+        working-directory: cli
+      - run: npm install --no-audit --no-fund
+        working-directory: sdk-node
+      - run: npm run build
+        working-directory: sdk-node
       # nats-server 2.14.5 exige Go 1.25 (su go.mod): se compila la versión que la spec dice haber medido.
       - uses: actions/setup-go@v5
         with:
@@ -1015,13 +1030,13 @@ jobs:
       # Los 93 vectores de «Ajustes» (conformance/harness/vectors.json → ajustesVectors): lo que se decidió donde la
       # spec callaba o discrepaba (dlqerror en bytes, `maxLength` en puntos de código, versión mayor de 1 a 4
       # dígitos, `id`/`source` vacíos, `time` canónico, `data` canónico). Son de CUALQUIER operación de estado o de
-      # rpc y de seis SDKs (`ajustesSdks`), por eso los ejecuta su propio runner y no cross-sdk.mjs.
-      - name: Los ajustes (93 vectores) dan lo decidido en los seis SDKs que declaran `state` y `rpc`
+      # rpc y de los siete SDKs (`ajustesSdks`), por eso los ejecuta su propio runner y no cross-sdk.mjs.
+      - name: Los ajustes (93 vectores) dan lo decidido en los siete SDKs
         run: node conformance/ajustes.mjs
 
       # Las operaciones de estado (state-build, state-tombstone, state-subject, state-dlq) y de petición/respuesta
       # (rpc-request, rpc-reply, rpc-error, rpc-operation, rpc-timeout) las ejecutan SOLO los SDKs que declaran
-      # `state` o `rpc` en protocol.json (todos menos Python, que sale «N/A: no declara …») en el paso de
+      # `state` o `rpc` en protocol.json (hoy, los siete; los demás saldrían «N/A: no declara …») en el paso de
       # arriba. Un runner que solo se ha visto en verde no demuestra que detecte nada: cada mutante estropea a
       # propósito lo que un SDK entrega o declara (un byte, un tenant, un timeout fuera de rango aceptado, un
       # dominio reservado que no se rechaza, un `correlationid` que no se hereda, una operación ausente, un arnés
@@ -1030,10 +1045,10 @@ jobs:
         run: |
           for par in rust-un-byte:node,rust rust-tenant-cambiado:node,rust rust-ignora-tenant:node,rust \
                      rust-sin-state-subject:node,rust rust-sin-arnes-registrado:node,rust \
-                     python-declara-state:node,python \
+                     python-sin-state:node,python \
                      rust-rpc-un-byte:node,rust rust-rpc-timeout-recortado:node,rust \
                      rust-rpc-dominio-reservado-aceptado:node,rust rust-rpc-correlationid-de-la-peticion:node,rust \
-                     rust-sin-rpc-operation:node,rust python-declara-rpc:node,python; do
+                     rust-sin-rpc-operation:node,rust python-sin-rpc:node,python; do
             mutante="${par%%:*}"
             solo="${par#*:}"
             # Debe terminar con 1 (una divergencia detectada), no con 2: un mutante mal escrito, o unos vectores

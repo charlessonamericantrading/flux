@@ -8,10 +8,10 @@
  *   node conformance/security/mutantes-sdk.mjs --list
  *
  * `security/mutantes.mjs` estropea el GENERADOR de permisos y comprueba que los casos de seguridad lo notan. Esto estropea el
- * SDK: copia `sdk-node/dist` (o `sdk-rust`, o `sdk-go`) a un temporal, le aplica UN cambio de texto —el que haría un error real: que el SDK
+ * SDK: copia `sdk-node/dist` (o `sdk-rust`, `sdk-go` o `sdk-python`) a un temporal, le aplica UN cambio de texto —el que haría un error real: que el SDK
  * abra una suscripción al inbox por la conexión con la que pide, en `connect()`, en el pull de `subscribe()` o en `state.watch()`
  * (A-101: el broker deja de mandar `no responders` y `RPC_UNAVAILABLE` pasa a ser un timeout)— y ejecuta la suite con
- * `FLUX_SDK_NODE_DIST` / `FLUX_SDK_RUST_DIR` / `FLUX_SDK_GO_DIR` apuntando a la copia. Cada mutante declara qué casos DEBEN fallar. Antes, esos mismos
+ * `FLUX_SDK_NODE_DIST` / `FLUX_SDK_RUST_DIR` / `FLUX_SDK_GO_DIR` / `FLUX_SDK_PYTHON_DIR` apuntando a la copia. Cada mutante declara qué casos DEBEN fallar. Antes, esos mismos
  * casos se ejecutan SIN mutar y tienen que pasar: si no, un fallo no probaría nada.
  *
  * El repo real no se toca: el mutante vive en `os.tmpdir()` y se borra al terminar. El de Rust se compila en una COPIA del `target/`
@@ -193,6 +193,46 @@ export const MUTANTES = [
     a: 'if err := error(nil); err != nil {\n\t\t\tcode := "INVALID_SIGNATURE"\n\t\t\tvar pe *PoisonError\n\t\t\tif errors.As(err, &pe) && pe.Code != "" {\n\t\t\t\tcode = pe.Code\n\t\t\t}\n\t\t\tb.logf(',
     debenFallar: ["I3[node→go]", "I3[go→go]"],
   },
+  {
+    nombre: "python-respuesta-sin-tenant",
+    sdk: "python",
+    runner: "interop",
+    que: "la respuesta del SDK de Python no hereda el `tenantid` de la petición (pone `system`)",
+    archivo: "flux/rpc_protocol.py",
+    de: "        tenantid=request.tenantid,\n",
+    a: '        tenantid="system",\n',
+    debenFallar: ["I1[node→python]", "I1[python→python]"],
+  },
+  {
+    nombre: "python-error-desconocido-con-texto",
+    sdk: "python",
+    runner: "interop",
+    que: "el SDK de Python reenvía el TEXTO de una excepción desconocida a quien llama",
+    archivo: "flux/rpc.py",
+    de: 'code, message = "UNKNOWN", "error interno del servicio"',
+    a: 'code, message = "UNKNOWN", str(e)',
+    debenFallar: ["I2[node→python]", "I2[python→python]"],
+  },
+  {
+    nombre: "python-reintento-con-id-nuevo",
+    sdk: "python",
+    runner: "interop",
+    que: "un reintento del SDK de Python construye una petición NUEVA (otro `id`): quien responde no puede reconocer la orden repetida",
+    archivo: "flux/rpc.py",
+    de: "                    result = await self._attempt(call)\n",
+    a: "                    if attempt > 1:\n                        call = self._prepare(\n                            operation, data, timeout_ms, aggregate_id, tenant_id, classification, retries\n                        )\n                    result = await self._attempt(call)\n",
+    debenFallar: ["I5[python→node]", "I5[python→python]"],
+  },
+  {
+    nombre: "python-responder-no-verifica-la-firma",
+    sdk: "python",
+    runner: "interop",
+    que: "el SDK de Python, con la firma en `require`, atiende una petición SIN firma: ejecuta lo que debía rechazar",
+    archivo: "flux/rpc.py",
+    de: 'verifier.check(event)\n            except PoisonError as e:\n                code = e.code or "INVALID_SIGNATURE"\n',
+    a: 'pass\n            except PoisonError as e:\n                code = e.code or "INVALID_SIGNATURE"\n',
+    debenFallar: ["I3[node→python]", "I3[python→python]"],
+  },
 ];
 
 // ─── Argumentos ──────────────────────────────────────────────────────────────
@@ -217,7 +257,7 @@ for (const n of o.only ?? []) {
   }
 }
 if (o.list) {
-  for (const m of MUTANTES) console.log(`${m.nombre.padEnd(36)} ${m.lento ? "[rust] " : m.sdk === "go" ? "[go]   " : "       "}${m.que}  → debe fallar ${m.debenFallar.join(", ")}`);
+  for (const m of MUTANTES) console.log(`${m.nombre.padEnd(36)} ${m.lento ? "[rust] " : m.sdk === "go" ? "[go]   " : m.sdk === "python" ? "[py]   " : "       "}${m.que}  → debe fallar ${m.debenFallar.join(", ")}`);
   process.exit(0);
 }
 const elegidos = MUTANTES.filter((m) => (o.only ? o.only.has(m.nombre) : !(o.noRust && m.sdk === "rust")));
@@ -284,6 +324,12 @@ async function prepararMutante(m) {
     await cp(path.join(ROOT, "sdk-go"), path.join(dir, "sdk-go"), { recursive: true });
     ruta = path.join(dir, "sdk-go", m.archivo);
     env = { FLUX_SDK_GO_DIR: path.join(dir, "sdk-go") };
+  } else if (m.sdk === "python") {
+    // El participante importa `flux` de su propio directorio: el de la copia.
+    await cp(path.join(ROOT, "sdk-python", "flux"), path.join(dir, "sdk-python", "flux"), { recursive: true });
+    await cp(path.join(ROOT, "sdk-python", "rpc_participant.py"), path.join(dir, "sdk-python", "rpc_participant.py"));
+    ruta = path.join(dir, "sdk-python", m.archivo);
+    env = { FLUX_SDK_PYTHON_DIR: path.join(dir, "sdk-python"), PYTHONDONTWRITEBYTECODE: "1" };
   } else {
     await cp(path.join(ROOT, "sdk-rust"), path.join(dir, "sdk-rust"), {
       recursive: true,

@@ -189,7 +189,7 @@ public static class Protocol
 
     /// <summary>Valida <c>&lt;dominio&gt;.&lt;agregado&gt;.v&lt;major&gt;.&lt;evento&gt;</c> — 02-naming.md §1.</summary>
     public static readonly Regex SubjectPattern = new(
-        @"^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]{0,3}\.[a-z0-9]+(-[a-z0-9]+)*$",
+        @"^[a-z0-9]+(-[a-z0-9]+)*\.[a-z0-9]+(-[a-z0-9]+)*\.v[1-9][0-9]{0,3}\.[a-z0-9]+(-[a-z0-9]+)*\z",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     /// <summary>
@@ -201,7 +201,7 @@ public static class Protocol
     /// de consumidor en una herramienta — protocol.json <c>naming.service</c>.
     /// </remarks>
     public static readonly Regex ServicePattern = new(
-        @"^[a-z0-9]+(-[a-z0-9]+)*$",
+        @"^[a-z0-9]+(-[a-z0-9]+)*\z",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     /// <summary>Los cuatro tokens de un subject ya validado.</summary>

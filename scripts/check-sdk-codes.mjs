@@ -283,8 +283,10 @@ function mutaciones(real) {
   caso("el README quita `security` a Node", (m) => {
     m.readme = m.readme.replace(filaDe(m.readme, "node"), (f) => f.replace("`security`", ""));
   }, ["node"]);
-  caso("el README añade `security` a Python", (m) => {
-    m.readme = m.readme.replace(filaDe(m.readme, "python"), (f) => f.replace(/\s*\|\s*$/, " `security` |"));
+  caso("Python deja de declarar `security` y el README la conserva", (m) => {
+    const p = m.protocol.capabilities.sdks.python;
+    p.capabilities = p.capabilities.filter((c) => c !== "security");
+    delete p.evidence.security;
   }, ["python"]);
   caso("el README sin la columna «Capacidades»", (m) => { m.readme = m.readme.replaceAll("Capacidades", "Otra cosa"); }, ["Capacidades"]);
 

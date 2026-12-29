@@ -18,11 +18,11 @@ import json
 import logging
 import math
 import random
-import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Final, Mapping, Sequence
+from functools import cached_property
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Final, Mapping, Sequence
 
 import nats
 import nats.errors
@@ -55,18 +55,27 @@ from .envelope import (
     to_dlq_event,
 )
 from .dlq import dlq_limit, dlq_msg_id, fit_dlq_event, store_in_dlq
-from .errors import Classification, ErrorClass, NotProvisionedError, PoisonError
+from .denials import DenialHub
+from .errors import (
+    Classification,
+    ErrorClass,
+    NotProvisionedError,
+    PermissionDeniedError,
+    PoisonError,
+)
 from .metrics import NO_METRICS, ConnectionState, ConsumeOutcome, MetricsSink
 from . import publish
 from .publish import publish_until_known
 from .user_code import isolate, unwrapped_sink
 from .pull import Disposition, PullLoop
+from .rpc import Responder, RpcClient, RpcHandler
 from .protocol import (
     CONSUMER_DEFAULTS,
     DEFAULT_PENDING_POLL_MS,
     MAX_EVENT_BYTES,
     RETENTION_SECONDS,
     STREAM_DEFAULTS,
+    assert_service_name,
     dlq_stream_name,
     dlq_subject,
     durable_name,
@@ -85,6 +94,7 @@ from .signing import (
     create_verifier,
     signing_key_service,
 )
+from .security import Credentials, TlsOptions, build_auth, build_tls, first_connect
 from .tenant import TenantIsolation, TenantIsolationError, resolve_tenant_filter
 from .validation import (
     SchemaBundle,
@@ -94,8 +104,12 @@ from .validation import (
     schema_uri_for,
 )
 
+if TYPE_CHECKING:
+    from .state import StateClient
+
 __all__ = [
     "Credentials",
+    "TlsOptions",
     "ConnectOptions",
     "HandlerContext",
     "Handler",
@@ -130,24 +144,11 @@ _SIGNING_CODES: Final[frozenset[str]] = frozenset(
 _SCHEMA_CODES: Final[frozenset[str]] = frozenset({"INVALID_SCHEMA", "SCHEMA_NOT_FOUND"})
 
 
-#: El texto del `-ERR` del broker ante una publicación denegada.
-_DENEGADA: Final = re.compile(r'permissions violation for publish to "([^"]+)"', re.IGNORECASE)
-
 
 #: Tope del cierre de la conexión: con el broker parado, el socket puede no terminar de cerrarse.
 _CLOSE_WAIT_S: Final = 5.0
 
 # ─── Opciones ────────────────────────────────────────────────────────────────
-
-
-@dataclass(frozen=True)
-class Credentials:
-    """Credenciales NATS. NUNCA versionadas — 06-security.md §2."""
-
-    creds: str | None = None
-    token: str | None = None
-    user: str | None = None
-    password: str | None = None
 
 
 @dataclass(frozen=True)
@@ -176,8 +177,9 @@ class ConnectOptions:
     environment: str
     #: SemVer del servicio. Va en `producerversion`.
     version: str
-    #: Tenant por defecto de los eventos publicados, y filtro por defecto al consumir.
-    tenant_id: str = "system"
+    #: Tenant por defecto de los eventos publicados (sin él, `system`), y filtro por defecto al
+    #: consumir. `None` es «no dicho»: en estado no hay tenant por defecto — 10-state.md §2.4.
+    tenant_id: str | None = None
     #: Aislamiento entre tenants — 09-multitenancy.md §3.
     #:
     #: `"strict"`: toda suscripción filtra por tenant, y suscribirse sin tenant
@@ -219,6 +221,7 @@ class ConnectOptions:
     #: Política de clasificación de errores. Ver classify.py.
     classifier: ClassifierOptions | None = None
     credentials: Credentials | None = None
+    tls: TlsOptions | None = None
     #: Se invoca ante un POISON. Es el único caso que debe despertar a alguien.
     on_poison: Callable[[PoisonInfo], None] | None = None
     #: Se invoca al enrutar cualquier evento a la DLQ.
@@ -375,15 +378,14 @@ class FluxBus:
         nc: nats.NATS,
         js: JetStreamContext,
         options: ConnectOptions,
-        denied: dict[str, float] | None = None,
+        denials: DenialHub | None = None,
     ) -> None:
         self._nc = nc
         # En `nats-py` el contexto de JetStream hereda de `JetStreamManager`, así que
         # no hay dos objetos como en Node (`js` + `jsm`): este único `js` sirve para
         # publicar y para administrar streams y consumidores.
         self._js = js
-        #: subject → cuándo lo denegó el broker. Solo llega por el aviso de la conexión.
-        self._denied = denied if denied is not None else {}
+        self._denials = denials or DenialHub(options.service, self._log)
         self._closing = asyncio.Event()
         options = isolate(options)
         self._opts = options
@@ -407,6 +409,68 @@ class FluxBus:
         self._validation = options.validation or ValidationOptions()
         self._validate: Validator | None = create_validator(self._validation, options.logger)
         self._metrics.connection_state(ConnectionState.CONNECTED)
+        self._rpc = RpcClient(self)
+
+    # ─── petición/respuesta ───────────────────────────────────────────────────
+
+    async def request(
+        self,
+        operation: str,
+        data: Mapping[str, Any],
+        *,
+        timeout_ms: int | None = None,
+        aggregate_id: str | None = None,
+        tenant_id: str | None = None,
+        classification: DataClassification | None = None,
+        retries: int = 0,
+    ) -> dict[str, Any]:
+        """
+        Una orden o un cálculo con respuesta inmediata (11-request-reply.md). Devuelve el `data` de
+        la respuesta. `operation` es `<dominio>.<agregado>.v<major>.<operacion>`, sin `rpc.`.
+
+        `timeout_ms` es el de UN intento (5000 por defecto, 25000 como máximo). `retries` repite solo
+        ante `RPC_UNAVAILABLE` y `RPC_TIMEOUT`, con el mismo `id`: quien responde debe deduplicar.
+        """
+        return await self._rpc.request(
+            operation,
+            data,
+            timeout_ms=timeout_ms,
+            aggregate_id=aggregate_id,
+            tenant_id=tenant_id,
+            classification=classification,
+            retries=retries,
+        )
+
+    async def respond(
+        self,
+        operation: str,
+        handler: RpcHandler,
+        *,
+        classification: DataClassification | None = None,
+        max_concurrent: int = 256,
+        max_pending: int = 65_536,
+    ) -> Responder:
+        """
+        Atiende una operación con `handler(data, ctx)`, síncrono o `async`, que devuelve un objeto.
+        `RetryableError`/`PermanentError` contestan un error con su código. Las instancias del mismo
+        servicio se reparten las peticiones.
+
+        Un handler síncrono corre en el bucle de eventos: lo lento, `async` con `asyncio.to_thread`.
+        """
+        return await self._rpc.respond(
+            operation,
+            handler,
+            classification=classification,
+            max_concurrent=max_concurrent,
+            max_pending=max_pending,
+        )
+
+    @cached_property
+    def state(self) -> "StateClient":
+        """Estado replicado: `put`, `delete`, `get` y `watch` — 10-state.md."""
+        from .state import StateClient  # `state.py` importa de este módulo
+
+        return StateClient(self)
 
     # ─── publish ──────────────────────────────────────────────────────────────
 
@@ -487,13 +551,14 @@ class FluxBus:
             # duplicate_window. NO deduplica reentregas de consumo — 03-delivery.md §3.
             headers = {"Nats-Msg-Id": publicado.id, **_ttl_headers(publicado.dataclassification)}
             await publish_until_known(
-                lambda timeout: self._js.publish(
-                    subject, payload, timeout=timeout, headers=dict(headers)
+                lambda timeout: self._denials.guard_publish(
+                    self._js.publish(subject, payload, timeout=timeout, headers=dict(headers)),
+                    subject,
                 ),
                 subject=subject,
                 connected=lambda: self.connected,
                 closing=self._closing,
-                denied_since=lambda s, t: self._denied.get(s, -1.0) >= t,
+                denials=self._denials,
                 log=self._log,
             )
         except Exception as e:
@@ -585,6 +650,9 @@ class FluxBus:
         stream = stream_name(parsed.domain)
 
         requested = ConsumerConfig(
+            # Con `name`, `nats-py` usa `CONSUMER.CREATE.<S>.<d>.<filtro>`: sin él, la API antigua
+            # `DURABLE.CREATE`, que ninguna ACL concede (06-security.md §3.5).
+            name=durable,
             durable_name=durable,
             filter_subject=subject,
             ack_policy=AckPolicy.EXPLICIT,
@@ -599,26 +667,15 @@ class FluxBus:
             replay_policy=ReplayPolicy.INSTANT,
         )
 
-        # Se mira ANTES de crear: `add_consumer` le cambiaría el filtro a un durable de otro
-        # subject, y su suscripción dejaría de recibir sin que nada fallara (A-262).
-        try:
-            previo = (await self._js.consumer_info(stream, durable)).config
-        except NotFoundError:
-            previo = None
-        if previo is not None and not _only_filter(previo, subject):
-            raise ConsumerConfigMismatchError(
-                durable,
-                [("filter_subject", subject, previo.filter_subject or previo.filter_subjects)],
+        nota = ""
+        if tenant_filter is not None and durable == durable_name(
+            self._opts.service, subject, tenant_filter
+        ):
+            nota = (
+                f' Es el durable del tenant "{tenant_filter}": se declara en `consumes[].tenants` '
+                f"del manifiesto (06-security.md §3.0)."
             )
-
-        try:
-            effective = (await self._js.add_consumer(stream, config=requested)).config
-        except Exception:
-            # El consumidor ya existe con otra config: el servidor rechaza el add. Se
-            # lee la que hay para que el mismatch se reporte con detalle en vez de con
-            # un error opaco del broker.
-            effective = (await self._js.consumer_info(stream, durable)).config
-
+        effective = await self._ensure_consumer(stream, requested, nota)
         self._assert_config_honored(durable, requested, effective)
         self._labels[durable] = etiqueta
 
@@ -635,7 +692,14 @@ class FluxBus:
             log=self._log,
         )
         self._loops.add(loop)
+        desde = time.monotonic()
         loop.start()
+        try:
+            await self._ensure_pull_allowed(loop, stream, durable, desde, nota)
+        except BaseException:
+            await loop.stop()
+            self._loops.discard(loop)
+            raise
 
         # Sondeo de num_pending. Sin él, `flux_consumer_pending` solo se alimenta de los
         # metadatos de los mensajes entregados — y si el bucle muere dejan de llegar
@@ -661,6 +725,107 @@ class FluxBus:
                 sondeo.cancel()
 
         return Subscription(subject, durable, stop)
+
+    async def _ensure_consumer(
+        self, stream: str, requested: ConsumerConfig, note: str = ""
+    ) -> ConsumerConfig:
+        """
+        La configuración efectiva del durable, creándolo solo si falta o difiere. Primero se
+        consulta: en producción lo crea `flux provision` y el servicio no tiene `CREATE`
+        (06-security.md §3.4). `NOT_PROVISIONED` exige la pareja «crear denegado» y «no existe».
+        """
+        durable, subject = requested.durable_name or "", requested.filter_subject or ""
+        consulta = f"$JS.API.CONSUMER.INFO.{stream}.{durable}"
+        hint = (
+            f'El SDK intentaba consultar el consumidor "{durable}" del stream "{stream}". '
+            f"Genera la ACL con `node scripts/gen-acl.mjs`.{note}"
+        )
+
+        async def consultar() -> ConsumerConfig | None:
+            try:
+                info = await self._denials.guard_publish(
+                    self._js.consumer_info(stream, durable), consulta, hint=hint
+                )
+            except NotFoundError as e:
+                if e.err_code == 10059:  # falta el stream, no el consumidor
+                    raise self._not_provisioned(f'el stream "{stream}"', consulta, note) from e
+                return None
+            return info.config
+
+        previo = await consultar()
+        # `add_consumer` le cambiaría el filtro a un durable de otro subject, y su suscripción
+        # dejaría de recibir sin que nada fallara (A-262).
+        if previo is not None:
+            if not _only_filter(previo, subject):
+                raise ConsumerConfigMismatchError(
+                    durable,
+                    [("filter_subject", subject, previo.filter_subject or previo.filter_subjects)],
+                )
+            try:
+                self._assert_config_honored(durable, requested, previo)
+                return previo
+            except ConsumerConfigMismatchError:
+                pass  # se intenta actualizar; sin permiso, quien llama verá la diferencia
+
+        creacion = f"$JS.API.CONSUMER.CREATE.{stream}.{durable}".lower()
+        try:
+            return (
+                await self._denials.guard(
+                    self._js.add_consumer(stream, config=requested),
+                    lambda d: d.operation == "publish"
+                    and (d.subject == creacion or d.subject.startswith(creacion + ".")),
+                    subject=f"$JS.API.CONSUMER.CREATE.{stream}.{durable}.{subject}",
+                )
+            ).config
+        except PermissionDeniedError as e:
+            actual = previo or await consultar()
+            if actual is None:
+                raise self._not_provisioned(
+                    f'el consumidor "{durable}" del stream "{stream}"', e.subject, note
+                ) from e
+            return actual
+        except Exception:
+            # El servidor rechazó el `add`: se lee lo que hay para decir en qué difiere.
+            actual = await consultar()
+            if actual is None:
+                raise
+            return actual
+
+    async def _ensure_pull_allowed(
+        self, loop: PullLoop, stream: str, durable: str, since: float, note: str = ""
+    ) -> None:
+        """
+        Un pull denegado no da error: el consumidor se queda mudo (A-20). Tras la primera petición,
+        un PING/PONG: el `-ERR` llega antes que el PONG y `nats-py` lo atiende antes de seguir.
+        """
+        try:
+            await asyncio.wait_for(loop.opened.wait(), 2)
+            # Dos: `nats-py` puede escribir el `PING` por delante de lo que aún tiene en el búfer.
+            await self._nc.flush(timeout=2)
+            await self._nc.flush(timeout=2)
+        except (asyncio.TimeoutError, TimeoutError, nats.errors.Error) as e:
+            self._log(
+                "warning",
+                '[flux] no se pudo comprobar el permiso de pull de "%s" (%r): sin él no recibirá '
+                "nada y solo lo dirá este logger",
+                durable,
+                e,
+            )
+        self._denials.check(
+            "publish",
+            f"$JS.API.CONSUMER.MSG.NEXT.{stream}.{durable}",
+            since,
+            hint=f'Es el permiso de PEDIR MENSAJES del consumidor "{durable}" del stream '
+            f'"{stream}": sin él no recibiría nada.{note}',
+        )
+
+    def _not_provisioned(self, que: str, denegado: str, note: str = "") -> NotProvisionedError:
+        return NotProvisionedError(
+            f'{que} no existe y "{self._opts.service}" no tiene permiso para crearlo (el broker '
+            f'denegó publicar en "{denegado}" o no hay quien lo cree). En producción se aprovisiona '
+            f"con `flux provision <services.json>`, con credenciales de operación, no las del "
+            f"servicio (06-security.md §3).{note}"
+        )
 
     def _assert_config_honored(
         self, durable: str, requested: ConsumerConfig, effective: ConsumerConfig
@@ -999,11 +1164,15 @@ class FluxBus:
         self, subject: str, payload: bytes, msg_id: str, classification: str
     ) -> None:
         """La copia caduca como el evento: 90 días de un dato que se prometió borrar a los 7 es la misma fuga."""
+        destino = dlq_subject(subject)
         try:
-            await self._js.publish(
-                dlq_subject(subject),
-                payload,
-                headers={"Nats-Msg-Id": msg_id, **_ttl_headers(classification)},
+            await self._denials.guard_publish(
+                self._js.publish(
+                    destino,
+                    payload,
+                    headers={"Nats-Msg-Id": msg_id, **_ttl_headers(classification)},
+                ),
+                destino,
             )
         except Exception as e:
             if _ttl_disabled(e):
@@ -1076,21 +1245,32 @@ class FluxBus:
     async def _add_stream_if_absent(
         self, name: str, subjects: list[str], **extra: Any
     ) -> None:
+        consulta = f"$JS.API.STREAM.INFO.{name}"
         try:
-            await self._js.stream_info(name)
-        except NotFoundError:
-            await self._js.add_stream(
-                config=StreamConfig(
-                    name=name,
-                    subjects=subjects,
-                    storage=StorageType.FILE,
-                    retention=RetentionPolicy.LIMITS,
-                    discard=DiscardPolicy.OLD,
-                    # Sin esto el broker rechaza un evento `confidential` — 06-security.md §5.
-                    allow_msg_ttl=True,
-                    **extra,
-                )
+            await self._denials.guard_publish(
+                self._js.stream_info(name),
+                consulta,
+                hint=f'El SDK intentaba abrir el stream "{name}". Genera la ACL con '
+                f"`node scripts/gen-acl.mjs`.",
             )
+            return
+        except NotFoundError:
+            pass
+        config = StreamConfig(
+            name=name,
+            subjects=subjects,
+            storage=StorageType.FILE,
+            retention=RetentionPolicy.LIMITS,
+            discard=DiscardPolicy.OLD,
+            # Sin esto el broker rechaza un evento `confidential` — 06-security.md §5.
+            allow_msg_ttl=True,
+            **extra,
+        )
+        creacion = f"$JS.API.STREAM.CREATE.{name}"
+        try:
+            await self._denials.guard_publish(self._js.add_stream(config=config), creacion)
+        except PermissionDeniedError as e:
+            raise self._not_provisioned(f'el stream "{name}"', creacion) from e
 
     # ─── ciclo de vida ────────────────────────────────────────────────────────
 
@@ -1100,6 +1280,8 @@ class FluxBus:
         return self._nc.is_connected and not self._nc.is_closed
 
     async def close(self) -> None:
+        # Primero quien responde: deja terminar lo aceptado, con la conexión todavía abierta.
+        await self._rpc.stop_all()
         self._closing.set()
         await asyncio.gather(*(loop.stop() for loop in list(self._loops)))
         self._loops.clear()
@@ -1137,7 +1319,7 @@ async def connect(
     service: str,
     environment: str,
     version: str,
-    tenant_id: str = "system",
+    tenant_id: str | None = None,
     tenant_isolation: TenantIsolation = "off",
     classification: DataClassification = "internal",
     schemas: Mapping[str, str] | None = None,
@@ -1148,12 +1330,15 @@ async def connect(
     metrics: MetricsSink | None = None,
     pending_poll_ms: float = DEFAULT_PENDING_POLL_MS,
     credentials: Credentials | None = None,
+    tls: TlsOptions | None = None,
     on_poison: Callable[[PoisonInfo], None] | None = None,
     on_dlq: Callable[[DlqInfo], None] | None = None,
     logger: logging.Logger | None = None,
 ) -> FluxBus:
     """
-    Conecta al bus. Reconecta indefinidamente: sin reconexión, un reinicio del cluster
+    Conecta al bus. Espera sin límite a un broker que aún no está, y falla en el acto con
+    `CONNECTION_REJECTED`, `INVALID_CREDENTIALS` o `INVALID_TLS_OPTIONS` ante lo que no cambia
+    por esperar (03-delivery.md §6.1). Una vez conectado, reconecta indefinidamente: sin reconexión, un reinicio del cluster
     obliga a reiniciar todos los servicios — 03-delivery.md §6.
 
     Sobre el jitter: `nats-py` no expone un parámetro para él (el cliente de Node sí,
@@ -1178,12 +1363,17 @@ async def connect(
         metrics=metrics if metrics is not None else NO_METRICS,
         pending_poll_ms=pending_poll_ms,
         credentials=credentials,
+        tls=tls,
         on_poison=on_poison,
         on_dlq=on_dlq,
         logger=logger,
     )
 
-    # Antes de abrir la conexión: es un error de configuración — 07-signing.md §5.2.
+    # Antes de abrir la conexión: son errores de configuración.
+    assert_service_name(service)
+    auth = build_auth(credentials)
+    contexto_tls = build_tls(tls)
+    # — 07-signing.md §5.2.
     if (
         signing
         and signing.private_key_pem
@@ -1220,41 +1410,46 @@ async def connect(
         _estado(ConnectionState.DISCONNECTED, "info", "conexión cerrada")
 
     nc_ref: list[nats.NATS] = []
-    creds = credentials or Credentials()
-    auth: dict[str, Any] = {}
-    if creds.creds:
-        auth["user_credentials"] = creds.creds
-    if creds.token:
-        auth["token"] = creds.token
-    if creds.user:
-        auth["user"] = creds.user
-    if creds.password:
-        auth["password"] = creds.password
 
-    denied: dict[str, float] = {}
+    def _log(level: str, message: str, *args: Any) -> None:
+        if logger is not None:
+            getattr(logger, level)(message, *args)
+
+    denials = DenialHub(service, _log)
+    fallos = 0
 
     async def _aviso(e: Exception) -> None:
-        texto = str(e)
-        encontrado = _DENEGADA.search(texto)
-        if encontrado:
-            denied[encontrado.group(1)] = time.monotonic()
-        if logger is not None:
-            logger.warning("[flux] aviso de la conexión: %s", texto or type(e).__name__)
+        nonlocal fallos
+        if denials.handle(e):
+            return
+        if not nc_ref:
+            # Mientras se espera al broker, un aviso cada diez intentos.
+            fallos += 1
+            if fallos % 10 != 1:
+                return
+        _log("warning", "[flux] aviso de la conexión: %s", str(e) or type(e).__name__)
 
-    nc = await nats.connect(
-        servers=list(servers) if not isinstance(servers, str) else servers,
-        name=f"{service}@{environment}",
-        max_reconnect_attempts=-1,
-        reconnect_time_wait=1.0 + random.random() * 0.5,
-        allow_reconnect=True,
-        # Sin conexión, `nats-py` guarda lo publicado y lo envía al volver aunque `publish()` ya
-        # hubiera fallado. Con 0 lo rechaza en el acto.
-        pending_size=0,
-        error_cb=_aviso,
-        disconnected_cb=_reconectando,
-        reconnected_cb=_reconectado,
-        closed_cb=_cerrada,
-        **auth,
+    nc = await first_connect(
+        servers=servers,
+        auth=auth,
+        tls=contexto_tls,
+        con_cert=tls is not None and tls.cert_file is not None,
+        log=_log,
+        options=dict(
+            name=f"{service}@{environment}",
+            # Las respuestas y las entregas viajan por el inbox: el común lo lee cualquiera
+            # (06-security.md §3.3). No es una opción.
+            inbox_prefix=f"_INBOX.{service}",
+            max_reconnect_attempts=-1,
+            reconnect_time_wait=1.0 + random.random() * 0.5,
+            # Sin conexión, `nats-py` guarda lo publicado y lo envía al volver aunque `publish()`
+            # ya hubiera fallado. Con 0 lo rechaza en el acto.
+            pending_size=0,
+            error_cb=_aviso,
+            disconnected_cb=_reconectando,
+            reconnected_cb=_reconectado,
+            closed_cb=_cerrada,
+        ),
     )
     nc_ref.append(nc)
-    return FluxBus(nc, nc.jetstream(), options, denied)
+    return FluxBus(nc, nc.jetstream(), options, denials)

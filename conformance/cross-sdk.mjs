@@ -116,10 +116,11 @@ const MUTANTES = {
         ? { ok: false, code: "UNSUPPORTED_OP", detail: "state-subject" }
         : r,
   },
-  "python-declara-state": {
+  "python-sin-state": {
     esperado: "falla",
-    que: "Python pasa a declarar `state` sin tener ninguna de las operaciones en su arnés (el arnés real responde UNSUPPORTED_OP)",
-    declara: (sdk, cap) => (sdk === "python" && cap === "state" ? true : undefined),
+    que: "Python declara `state` pero su arnés no implementa NINGUNA de las operaciones (responde UNSUPPORTED_OP)",
+    salida: (sdk, op, r) =>
+      sdk === "python" ? { ok: false, code: "UNSUPPORTED_OP", detail: op.entrada.op } : r,
   },
   "rust-sin-arnes-registrado": {
     esperado: "falla",
@@ -180,10 +181,12 @@ const MUTANTES = {
         ? { ok: false, code: "UNSUPPORTED_OP", detail: "rpc-operation" }
         : r,
   },
-  "python-declara-rpc": {
+  "python-sin-rpc": {
+    capacidad: "rpc",
     esperado: "falla",
-    que: "Python pasa a declarar `rpc` sin tener ninguna de las cinco operaciones en su arnés (el arnés real responde UNSUPPORTED_OP)",
-    declara: (sdk, cap) => (sdk === "python" && cap === "rpc" ? true : undefined),
+    que: "Python declara `rpc` pero su arnés no implementa NINGUNA de las cinco operaciones (responde UNSUPPORTED_OP)",
+    salida: (sdk, op, r) =>
+      sdk === "python" ? { ok: false, code: "UNSUPPORTED_OP", detail: op.entrada.op } : r,
   },
   "rust-no-declara-rpc": {
     esperado: "pasa",

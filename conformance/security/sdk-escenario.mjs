@@ -58,7 +58,7 @@ export function validarEscenario(paso, donde) {
   for (const a of paso.agents) {
     for (const k of Object.keys(a)) if (!CAMPOS_AGENTE.includes(k)) throw new Error(`${donde}: campo de agente desconocido «${k}». Admite: ${CAMPOS_AGENTE.join(", ")}`);
     for (const k of ["id", "sdk", "as"]) if (a[k] === undefined) throw new Error(`${donde}: un agente sin \`${k}\``);
-    if (!["node", "rust", "go"].includes(a.sdk) && !/^\{\w+\}$/.test(a.sdk)) throw new Error(`${donde}: sdk «${a.sdk}» desconocido (node | rust | go)`);
+    if (!["node", "rust", "go", "python"].includes(a.sdk) && !/^\{\w+\}$/.test(a.sdk)) throw new Error(`${donde}: sdk «${a.sdk}» desconocido (node | rust | go | python)`);
     if (ids.has(a.id)) throw new Error(`${donde}: dos agentes con el id «${a.id}»`);
     ids.add(a.id);
   }

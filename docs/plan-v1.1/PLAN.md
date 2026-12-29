@@ -899,20 +899,21 @@ pasa su test en CI.
 ### Fase 6 — Paridad de SDKs
 
 Estado, petición/respuesta, `id` determinista y los permisos de la Fase 1 (inbox
-privado, TLS, credenciales, `NOT_PROVISIONED`) en los cinco SDKs restantes. Cuatro PRs, en
-este orden:
+privado, TLS, credenciales, `NOT_PROVISIONED`) en los cinco SDKs restantes, en este orden:
 
 1. Go
 2. Java y .NET
 3. PHP
 4. Python — el último, por decisión del dueño
 
+**Hecho en los siete.** Lo medido con cada librería está en el README de su SDK y en el Apéndice A.
+
 Cada uno: arnés ampliado con las operaciones nuevas, vectores cruzados en verde, test de
 integración contra NATS bajo la configuración segura, columna de capacidades en el
 `README.md`.
 
 **Seguridad (Fase 1) en Go, Java, .NET, PHP y Python — dos cosas más que el inbox privado, TLS
-y credenciales.** Node y Rust ya las cumplen; los otros cinco las tienen **sin hacer ni medir**:
+y credenciales.** Lo que se pidió a los cinco, y ya cumplen:
 
 - **(a) Medir si su primera conexión se cuelga.** El agente de la spec midió que
   `waitOnFirstConnect` (Node, A-24) deja `connect()` esperando para siempre ante un certificado
@@ -1271,6 +1272,12 @@ A-180 a A-189 los reproducen `examples/ecosistema/test/ecosistema.test.mjs` (A-1
 | A-330 | Las respuestas de `respond()`: una escritura de red cada una, o agrupadas por vuelta del bucle de eventos con un tope de 4, de 8 o sin tope (µs de CPU por petición sumando los tres procesos) | La librería solo agrupa lo que se publica en la misma microtarea. Concurrencia 16: suelto **156** µs y 15 900 peticiones/s; tope 4, 143 y 15 100; **tope 8, 125 y 16 000**; sin tope, 129 pero **9 900/s** y p50 de 0.97 a 1.70 ms, porque quien llama espera a la última. Llegadas a ritmo fijo de 8 000/s: suelto 185–191, tope 8, 162; a 500/s no hay diferencia. Se eligió **8**. Agrupar igual los `ack` no se hizo: los eventos se atienden de uno en uno y un handler que espera a su base de datos no deja nada que agrupar |
 | A-331 | Dar a `subscribe()` de Node el handler y las opciones cambiados de sitio (desde JavaScript, sin el compilador de TypeScript) | **No fallaba**: creaba el durable, cada evento daba `RETRYABLE UNKNOWN` dos veces y **la historia entera iba a la DLQ**. El aviso no decía el motivo («handler is not a function») en ninguno de los siete SDKs. Ahora `subscribe()` y `state.watch()` (y `subscribe()` de Python) lo rechazan antes de crear nada, y el aviso de un reintento lleva el motivo, salvo en un evento `confidential` o `restricted`, donde solo va el tipo de error |
 | A-332 | El escenario C de `bench/` con A-329 y A-330 aplicadas: la versión anterior y la nueva intercaladas (3–5 repeticiones), y la malla oficial del escenario (`--escenario c --reps 3`), con la máquina tranquila | **CPU por petición** (los tres procesos): concurrencia 16, de 181 a **148 µs (−18 %)** con el mismo ritmo; 256, de 122 a **89 µs (−27 %)** y de 20 700 a **29 000 peticiones/s (+40 %)**; con una sola petición en vuelo, sin diferencia apreciable (487 y 475). **Contra HTTP con keep-alive** (malla oficial, concurrencia 1, 16 y 256): la CPU por llamada de flux es **3.6×, 2.2× y 1.2×** la de HTTP, y HTTP hace **3.0× y 2.0×** más llamadas por segundo con 1 y 16; **con 256 las hace flux (1.28×)**. Lo que queda es sobre todo `nats-server` y el salto de más: NATS sin el SDK ya cuesta 2.4×, 1.2× y 0.65× |
+| A-333 | Un subject o un nombre de servicio con un **salto de línea al final** (`pedidos.pedido.v1.creado\n`), y un dominio reservado (`rpc.pedidos.v1.creado`), en los siete SDKs | **Python, PHP y .NET aceptaban el salto de línea**: su `$` casa también antes de un `\n` final. Python aceptaba además los cuatro dominios reservados en `publish()` y `subscribe()`. Corregido con coincidencia completa (`fullmatch`, `/D` y `\z`); el caso está en `protocol.json` → `naming.subject.invalid`, que leen los siete |
+| A-334 | `nats-py` 2.12 y 2.17: la **primera** conexión con `max_reconnect_attempts=-1` ante una credencial rechazada, una CA ajena, un host fuera de los SAN, TLS contra un broker sin TLS (2.17) y mTLS sin certificado | **No falla nunca**: reintenta sin fin (cortado a los 4 s). Con `allow_reconnect=False` es un error en 0.6–10 ms, y a un broker caído lo sigue esperando. El SDK conecta así la primera vez y activa la reconexión después |
+| A-335 | `nats-py` 2.12 con `tls=` contra un broker **sin TLS**; y qué hace cuando caduca el JWT del usuario | **Conecta en texto plano** y manda ahí las credenciales, sin avisar (2.17 da error). El SDK lo corta antes de enviar el `CONNECT`. Al caducar el JWT, 2.12 **cierra la conexión para siempre**; 2.17 reconecta. El SDK reconecta con las dos |
+| A-336 | Saber si una suscripción se ha denegado en `nats-py` 2.17: 1 500 suscripciones sin permiso y, tras cada una, uno o dos `flush()` | Con **un** `flush()`, **346 de 1 500 denegaciones pasan sin verse**; con dos, 0. La librería escribe el `PING` directo al socket y puede adelantar al `SUB` que sigue en su búfer. Además pasa a minúsculas el texto entero del aviso, así que el subject denegado se compara sin distinguirlas |
+| A-337 | El SDK de Python en la suite de interoperabilidad (I1 a I5, dieciséis combinaciones de Node, Rust, Go y Python) y en los vectores cruzados de los siete SDKs | **80 de 80** casos; 33 vectores básicos, 87 de estado, 100 de petición/respuesta y 93 de ajustes, idénticos. Los cuatro mutantes de Python (`mutantes-sdk.mjs`) se detectan |
+| A-338 | Coste de `bus.request` en Python (3.13, `nats-py` 2.17, concurrencia 16, dos procesos, broker local sin TLS, 20 000 peticiones, tres pasadas alternas) frente a `nats-py` a pelo con un cuerpo de 600 bytes | flux: **4 700–5 300 peticiones/s y 219–305 µs de CPU** por petición (quien llama, quien responde y el broker); a pelo, 14 700–16 300 y 68–74 µs. La diferencia es construir, serializar y validar los dos sobres en Python. Medido con un guion aparte, no con `bench/`; sin TLS, firma ni L3 |
 A-19 a A-27 los reproduce `sdk-node/test/integration/` (`acl.test.ts`, `auth.test.ts`,
 `tls.test.ts`), contra nats-server 2.14.5 y `@nats-io/*` 3.4.0. A-28 a A-30 los reproduce
 `sdk-rust/tests/security.rs`, contra nats-server 2.14.5 y `async-nats` 0.50. A-77 y A-78 los reproducen
